@@ -1,0 +1,1059 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/go-chi/chi/v5"
+
+	"ceci/internal/auth"
+	"ceci/internal/config"
+	"ceci/internal/store"
+)
+
+var collNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+var labelKeyRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+func collResource(env, coll string) string   { return "env/" + env + "/kv/" + coll }
+func keyResource(env, coll, k string) string { return collResource(env, coll) + "/" + k }
+
+type Collection struct {
+	ID          int64  `json:"id"`
+	EnvID       int64  `json:"-"`
+	Env         string `json:"env"`
+	Name        string `json:"name"`
+	Mode        string `json:"mode"`
+	DefaultTTL  string `json:"default_ttl"`
+	MaxTTL      string `json:"max_ttl"`
+	ValueType   string `json:"value_type"`
+	Encrypted   bool   `json:"encrypted"`
+	AuditReads  string `json:"audit_reads"`
+	Description string `json:"description"`
+	CreatedAt   int64  `json:"created_at"`
+	Keys        int64  `json:"keys"`
+
+	defaultTTL, maxTTL time.Duration
+}
+
+const collSelect = `SELECT c.id, c.env_id, e.name, c.name, c.mode, c.default_ttl, c.max_ttl, c.value_type, c.encrypted,
+	c.audit_reads, c.description, c.created_at,
+	(SELECT COUNT(*) FROM kv k WHERE k.coll_id = c.id AND (k.expires_at IS NULL OR k.expires_at > ?))
+	FROM collections c JOIN environments e ON e.id = c.env_id`
+
+func scanColl(sc interface{ Scan(...any) error }) (*Collection, error) {
+	c := &Collection{}
+	var dt, mt int64
+	if err := sc.Scan(&c.ID, &c.EnvID, &c.Env, &c.Name, &c.Mode, &dt, &mt, &c.ValueType, &c.Encrypted, &c.AuditReads,
+		&c.Description, &c.CreatedAt, &c.Keys); err != nil {
+		return nil, err
+	}
+	c.defaultTTL, c.maxTTL = time.Duration(dt)*time.Millisecond, time.Duration(mt)*time.Millisecond
+	c.DefaultTTL, c.MaxTTL = config.FormatDuration(c.defaultTTL), config.FormatDuration(c.maxTTL)
+	return c, nil
+}
+
+func getColl(ctx context.Context, q store.Querier, env, name string) (*Collection, error) {
+	c, err := scanColl(q.QueryRowContext(ctx, collSelect+" WHERE e.name = ? AND c.name = ?", store.Now(), env, name))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errStatus(404, "collection %s not found in %s", name, env)
+	}
+	return c, err
+}
+
+func (s *Server) listColls(r *http.Request, where string, args ...any) ([]*Collection, error) {
+	rows, err := s.st.R.QueryContext(r.Context(), collSelect+where+" ORDER BY e.position, e.id, c.name",
+		append([]any{store.Now()}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	p := principal(r)
+	out := []*Collection{}
+	for rows.Next() {
+		c, err := scanColl(rows)
+		if err != nil {
+			return nil, err
+		}
+		if p.Can(auth.PermRead, collResource(c.Env, c.Name)) {
+			out = append(out, c)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Server) handleListAllCollections(w http.ResponseWriter, r *http.Request) {
+	list, err := s.listColls(r, "")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, list)
+}
+
+func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
+	env := chi.URLParam(r, "env")
+	if _, err := getEnv(r.Context(), s.st.R, env); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	list, err := s.listColls(r, " WHERE e.name = ?", env)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, list)
+}
+
+func (s *Server) handleGetCollection(w http.ResponseWriter, r *http.Request) {
+	env, name := chi.URLParam(r, "env"), chi.URLParam(r, "coll")
+	if !s.authorize(w, r, auth.PermRead, collResource(env, name), env) {
+		return
+	}
+	c, err := getColl(r.Context(), s.st.R, env, name)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, c)
+}
+
+type collInput struct {
+	Name        string  `json:"name"`
+	Mode        string  `json:"mode"`
+	DefaultTTL  *string `json:"default_ttl"`
+	MaxTTL      *string `json:"max_ttl"`
+	ValueType   string  `json:"value_type"`
+	Encrypted   *bool   `json:"encrypted"`
+	AuditReads  *string `json:"audit_reads"`
+	Description *string `json:"description"`
+}
+
+func validateTTLs(mode string, def, max time.Duration) error {
+	switch mode {
+	case "persistent":
+		if def != 0 || max != 0 {
+			return errStatus(400, "persistent collections cannot have TTLs")
+		}
+	case "expiring":
+		if def <= 0 {
+			return errStatus(400, "expiring collections need a default_ttl")
+		}
+	case "mixed":
+	default:
+		return errStatus(400, "mode must be persistent, expiring or mixed")
+	}
+	if def < 0 || max < 0 {
+		return errStatus(400, "TTLs must be positive")
+	}
+	if max > 0 && def > max {
+		return errStatus(400, "default_ttl cannot exceed max_ttl")
+	}
+	return nil
+}
+
+func validAuditReads(v string) bool { return v == "" || v == "sampled" || v == "all" || v == "none" }
+
+func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) {
+	envName := chi.URLParam(r, "env")
+	var in collInput
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if !collNameRe.MatchString(in.Name) {
+		problem(w, 400, "collection name: letters, digits, '.', '_', '-' (max 64)")
+		return
+	}
+	res := collResource(envName, in.Name)
+	if !s.authorize(w, r, auth.PermAdmin, res, envName) {
+		return
+	}
+	if in.Mode == "" {
+		in.Mode = "persistent"
+	}
+	if in.ValueType == "" {
+		in.ValueType = "json"
+	}
+	if in.ValueType != "json" && in.ValueType != "string" && in.ValueType != "bytes" {
+		problem(w, 400, "value_type must be json, string or bytes")
+		return
+	}
+	var def, max time.Duration
+	var err error
+	if in.DefaultTTL != nil {
+		if def, err = config.ParseDuration(*in.DefaultTTL); err != nil {
+			problem(w, 400, "default_ttl: "+err.Error())
+			return
+		}
+	}
+	if in.MaxTTL != nil {
+		if max, err = config.ParseDuration(*in.MaxTTL); err != nil {
+			problem(w, 400, "max_ttl: "+err.Error())
+			return
+		}
+	}
+	if err := validateTTLs(in.Mode, def, max); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	enc := true
+	if in.Encrypted != nil {
+		enc = *in.Encrypted
+	}
+	ar, desc := "", ""
+	if in.AuditReads != nil {
+		ar = *in.AuditReads
+	}
+	if !validAuditReads(ar) {
+		problem(w, 400, "audit_reads must be '', sampled, all or none")
+		return
+	}
+	if in.Description != nil {
+		desc = *in.Description
+	}
+	var out *Collection
+	err = s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		env, err := getEnv(r.Context(), tx, envName)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(r.Context(), `INSERT INTO collections(env_id, name, mode, default_ttl, max_ttl, value_type,
+			encrypted, audit_reads, description, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			env.ID, in.Name, in.Mode, def.Milliseconds(), max.Milliseconds(), in.ValueType, enc, ar, desc, store.Now())
+		if err != nil {
+			if strings.Contains(err.Error(), "UNIQUE") {
+				return errStatus(409, "collection %s already exists in %s", in.Name, envName)
+			}
+			return err
+		}
+		if out, err = getColl(r.Context(), tx, envName, in.Name); err != nil {
+			return err
+		}
+		e := s.ev(r, "collection.create", res, envName)
+		e.Detail = map[string]any{"mode": in.Mode, "default_ttl": out.DefaultTTL, "max_ttl": out.MaxTTL,
+			"value_type": in.ValueType, "encrypted": enc}
+		return s.audit.LogTx(r.Context(), tx, e)
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 201, out)
+}
+
+func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) {
+	envName, name := chi.URLParam(r, "env"), chi.URLParam(r, "coll")
+	res := collResource(envName, name)
+	if !s.authorize(w, r, auth.PermAdmin, res, envName) {
+		return
+	}
+	var in collInput
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if (in.Name != "" && in.Name != name) || in.Mode != "" || in.ValueType != "" || in.Encrypted != nil {
+		problem(w, 400, "name, mode, value_type and encrypted cannot be changed after creation")
+		return
+	}
+	var out *Collection
+	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		c, err := getColl(r.Context(), tx, envName, name)
+		if err != nil {
+			return err
+		}
+		def, max := c.defaultTTL, c.maxTTL
+		changes := map[string]any{}
+		if in.DefaultTTL != nil {
+			if def, err = config.ParseDuration(*in.DefaultTTL); err != nil {
+				return errStatus(400, "default_ttl: %v", err)
+			}
+			changes["default_ttl"] = *in.DefaultTTL
+		}
+		if in.MaxTTL != nil {
+			if max, err = config.ParseDuration(*in.MaxTTL); err != nil {
+				return errStatus(400, "max_ttl: %v", err)
+			}
+			changes["max_ttl"] = *in.MaxTTL
+		}
+		if err := validateTTLs(c.Mode, def, max); err != nil {
+			return err
+		}
+		ar, desc := c.AuditReads, c.Description
+		if in.AuditReads != nil {
+			if !validAuditReads(*in.AuditReads) {
+				return errStatus(400, "audit_reads must be '', sampled, all or none")
+			}
+			ar = *in.AuditReads
+			changes["audit_reads"] = ar
+		}
+		if in.Description != nil {
+			desc = *in.Description
+			changes["description"] = desc
+		}
+		if _, err := tx.ExecContext(r.Context(), `UPDATE collections SET default_ttl = ?, max_ttl = ?, audit_reads = ?,
+			description = ? WHERE id = ?`, def.Milliseconds(), max.Milliseconds(), ar, desc, c.ID); err != nil {
+			return err
+		}
+		if out, err = getColl(r.Context(), tx, envName, name); err != nil {
+			return err
+		}
+		e := s.ev(r, "collection.update", res, envName)
+		e.Detail = map[string]any{"changes": changes}
+		return s.audit.LogTx(r.Context(), tx, e)
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) handleDeleteCollection(w http.ResponseWriter, r *http.Request) {
+	envName, name := chi.URLParam(r, "env"), chi.URLParam(r, "coll")
+	res := collResource(envName, name)
+	if !s.authorize(w, r, auth.PermAdmin, res, envName) {
+		return
+	}
+	if r.URL.Query().Get("confirm") != name {
+		problem(w, 400, "deleting a collection removes all its keys; pass ?confirm=<name>")
+		return
+	}
+	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		c, err := getColl(r.Context(), tx, envName, name)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(r.Context(), "DELETE FROM collections WHERE id = ?", c.ID); err != nil {
+			return err
+		}
+		e := s.ev(r, "collection.delete", res, envName)
+		e.Detail = map[string]any{"keys": c.Keys}
+		return s.audit.LogTx(r.Context(), tx, e)
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+// ---------------- KV items ----------------
+
+type Item struct {
+	Key       string            `json:"key"`
+	Value     any               `json:"value,omitempty"`
+	Rev       int64             `json:"rev"`
+	Labels    map[string]string `json:"labels"`
+	Owner     string            `json:"owner"`
+	ExpiresAt *int64            `json:"expires_at"`
+	CreatedAt int64             `json:"created_at"`
+	UpdatedAt int64             `json:"updated_at"`
+}
+
+type itemRow struct {
+	Item
+	raw, dek []byte
+	ownerID  sql.NullInt64
+}
+
+func keyParam(r *http.Request) (string, error) {
+	k := chi.URLParam(r, "key")
+	if r.URL.RawPath != "" {
+		var err error
+		if k, err = url.PathUnescape(k); err != nil {
+			return "", errStatus(400, "invalid key encoding")
+		}
+	}
+	if k == "" || len(k) > 512 || !utf8.ValidString(k) || strings.ContainsFunc(k, func(c rune) bool { return c < 0x20 || c == 0x7f }) {
+		return "", errStatus(400, "key must be 1-512 bytes of printable UTF-8")
+	}
+	return k, nil
+}
+
+func kvAAD(collID int64, key string) []byte { return []byte(fmt.Sprintf("kv/%d/%s", collID, key)) }
+
+const itemSelect = `SELECT k.key, k.value, k.dek, k.rev, k.labels, k.owner_id, COALESCE(p.name, ''), k.expires_at,
+	k.created_at, k.updated_at FROM kv k LEFT JOIN principals p ON p.id = k.owner_id`
+
+func scanItem(sc interface{ Scan(...any) error }) (*itemRow, error) {
+	it := &itemRow{}
+	var labels string
+	var exp sql.NullInt64
+	if err := sc.Scan(&it.Key, &it.raw, &it.dek, &it.Rev, &labels, &it.ownerID, &it.Owner, &exp, &it.CreatedAt, &it.UpdatedAt); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(labels), &it.Labels)
+	if it.Labels == nil {
+		it.Labels = map[string]string{}
+	}
+	if exp.Valid {
+		it.ExpiresAt = &exp.Int64
+	}
+	return it, nil
+}
+
+// getItem returns the live (non-expired) item or nil.
+func getItem(ctx context.Context, q store.Querier, collID int64, key string) (*itemRow, error) {
+	it, err := scanItem(q.QueryRowContext(ctx, itemSelect+` WHERE k.coll_id = ? AND k.key = ?
+		AND (k.expires_at IS NULL OR k.expires_at > ?)`, collID, key, store.Now()))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return it, err
+}
+
+// decodeValue turns the stored bytes into the API representation.
+func (s *Server) decodeValue(c *Collection, it *itemRow) (any, error) {
+	b := it.raw
+	if c.Encrypted {
+		var err error
+		if b, err = s.kr.Open(it.raw, it.dek, kvAAD(c.ID, it.Key)); err != nil {
+			return nil, fmt.Errorf("decrypt %s: %w", it.Key, err)
+		}
+	}
+	switch c.ValueType {
+	case "json":
+		return json.RawMessage(b), nil
+	case "string":
+		return string(b), nil
+	default:
+		return base64.StdEncoding.EncodeToString(b), nil
+	}
+}
+
+// encodeValue validates an API value and returns the bytes to store.
+func encodeValue(c *Collection, v json.RawMessage, maxSize int) ([]byte, error) {
+	if len(v) == 0 {
+		return nil, errStatus(400, "value is required")
+	}
+	var out []byte
+	switch c.ValueType {
+	case "json":
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, v); err != nil {
+			return nil, errStatus(400, "value must be valid JSON")
+		}
+		out = buf.Bytes()
+	case "string":
+		var str string
+		if err := json.Unmarshal(v, &str); err != nil {
+			return nil, errStatus(400, "value must be a JSON string in a string collection")
+		}
+		out = []byte(str)
+	case "bytes":
+		var str string
+		if err := json.Unmarshal(v, &str); err != nil {
+			return nil, errStatus(400, "value must be a base64 string in a bytes collection")
+		}
+		b, err := base64.StdEncoding.DecodeString(str)
+		if err != nil {
+			return nil, errStatus(400, "value is not valid base64")
+		}
+		out = b
+	}
+	if len(out) > maxSize {
+		return nil, errStatus(413, "value is larger than %d bytes", maxSize)
+	}
+	return out, nil
+}
+
+// ttlArg is a parsed "ttl" field: absent, null (no expiry) or a duration.
+type ttlArg struct {
+	set  bool
+	null bool
+	d    time.Duration
+}
+
+func parseTTL(raw json.RawMessage) (ttlArg, error) {
+	if len(raw) == 0 {
+		return ttlArg{}, nil
+	}
+	if string(raw) == "null" {
+		return ttlArg{set: true, null: true}, nil
+	}
+	var n float64
+	if err := json.Unmarshal(raw, &n); err == nil {
+		return ttlArg{set: true, d: time.Duration(n * float64(time.Second))}, nil
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err != nil {
+		return ttlArg{}, errStatus(400, "ttl must be seconds, a duration like \"30m\"/\"7d\", or null")
+	}
+	d, err := config.ParseDuration(str)
+	if err != nil {
+		return ttlArg{}, errStatus(400, "ttl: %v", err)
+	}
+	return ttlArg{set: true, d: d}, nil
+}
+
+// expiry computes the new expires_at. keep is the current value (for "unchanged").
+func expiry(c *Collection, t ttlArg, keep *int64, isNew, replace bool) (*int64, error) {
+	if c.Mode == "persistent" {
+		if t.set && !t.null {
+			return nil, errStatus(400, "collection %s is persistent: ttl is not allowed", c.Name)
+		}
+		return nil, nil
+	}
+	if !t.set {
+		if !isNew && !replace {
+			return keep, nil
+		}
+		if c.defaultTTL == 0 {
+			return nil, nil
+		}
+		t = ttlArg{set: true, d: c.defaultTTL}
+	}
+	if t.null {
+		if c.Mode == "expiring" {
+			return nil, errStatus(400, "collection %s is expiring: every key needs a ttl", c.Name)
+		}
+		return nil, nil
+	}
+	if t.d <= 0 {
+		return nil, errStatus(400, "ttl must be positive")
+	}
+	if c.maxTTL > 0 && t.d > c.maxTTL {
+		return nil, errStatus(400, "ttl exceeds the collection max_ttl (%s)", c.MaxTTL)
+	}
+	e := store.Now() + t.d.Milliseconds()
+	return &e, nil
+}
+
+func validateLabels(l map[string]string) error {
+	if len(l) > 32 {
+		return errStatus(400, "at most 32 labels")
+	}
+	for k, v := range l {
+		if !labelKeyRe.MatchString(k) || len(v) > 256 {
+			return errStatus(400, "invalid label %q", k)
+		}
+	}
+	return nil
+}
+
+func etag(rev int64) string { return strconv.Quote(strconv.FormatInt(rev, 10)) }
+
+func parseETag(h string) (int64, bool) {
+	h = strings.TrimPrefix(strings.TrimSpace(h), "W/")
+	if u, err := strconv.Unquote(h); err == nil {
+		h = u
+	}
+	n, err := strconv.ParseInt(h, 10, 64)
+	return n, err == nil
+}
+
+// kvCtx resolves env/collection/key and checks perm.
+func (s *Server) kvCtx(w http.ResponseWriter, r *http.Request, perm auth.Perm, withKey bool) (*Collection, string, bool) {
+	envName, collName := chi.URLParam(r, "env"), chi.URLParam(r, "coll")
+	key := ""
+	res := collResource(envName, collName)
+	if withKey {
+		var err error
+		if key, err = keyParam(r); err != nil {
+			s.fail(w, r, err)
+			return nil, "", false
+		}
+		res = keyResource(envName, collName, key)
+	}
+	if !s.authorize(w, r, perm, res, envName) {
+		return nil, "", false
+	}
+	c, err := getColl(r.Context(), s.st.R, envName, collName)
+	if err != nil {
+		s.fail(w, r, err)
+		return nil, "", false
+	}
+	return c, key, true
+}
+
+func (s *Server) readEvent(r *http.Request, c *Collection, action, res string, detail map[string]any) {
+	e := s.ev(r, action, res, c.Env)
+	if detail != nil {
+		if e.Detail == nil {
+			e.Detail = map[string]any{}
+		}
+		for k, v := range detail {
+			e.Detail[k] = v
+		}
+	}
+	s.audit.Read(r.Context(), e, c.AuditReads)
+}
+
+func (s *Server) handleKVList(w http.ResponseWriter, r *http.Request) {
+	c, _, ok := s.kvCtx(w, r, auth.PermRead, false)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	withValues := q.Get("values") != "0"
+	sqlq := itemSelect + " WHERE k.coll_id = ? AND (k.expires_at IS NULL OR k.expires_at > ?)"
+	args := []any{c.ID, store.Now()}
+	if pfx := q.Get("prefix"); pfx != "" {
+		sqlq += " AND k.key >= ? AND substr(k.key, 1, ?) = ?"
+		args = append(args, pfx, utf8.RuneCountInString(pfx), pfx)
+	}
+	if cur := q.Get("cursor"); cur != "" {
+		sqlq += " AND k.key > ?"
+		args = append(args, cur)
+	}
+	for _, l := range q["label"] {
+		k, v, ok := strings.Cut(l, "=")
+		if !ok || !labelKeyRe.MatchString(k) {
+			problem(w, 400, "label filter must be key=value")
+			return
+		}
+		sqlq += ` AND json_extract(k.labels, '$."` + k + `"') = ?`
+		args = append(args, v)
+	}
+	sqlq += " ORDER BY k.key LIMIT ?"
+	args = append(args, limit+1)
+	rows, err := s.st.R.QueryContext(r.Context(), sqlq, args...)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	defer rows.Close()
+	items := []Item{}
+	for rows.Next() {
+		it, err := scanItem(rows)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		if withValues {
+			if it.Value, err = s.decodeValue(c, it); err != nil {
+				s.fail(w, r, err)
+				return
+			}
+		}
+		items = append(items, it.Item)
+	}
+	next := ""
+	if len(items) > limit {
+		items = items[:limit]
+		next = items[limit-1].Key
+	}
+	if withValues {
+		s.readEvent(r, c, "kv.list", collResource(c.Env, c.Name), map[string]any{"returned": len(items)})
+	}
+	writeJSON(w, 200, map[string]any{"items": items, "next_cursor": next})
+}
+
+func (s *Server) handleKVGet(w http.ResponseWriter, r *http.Request) {
+	c, key, ok := s.kvCtx(w, r, auth.PermRead, true)
+	if !ok {
+		return
+	}
+	it, err := getItem(r.Context(), s.st.R, c.ID, key)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	res := keyResource(c.Env, c.Name, key)
+	if it == nil {
+		problem(w, 404, "key not found")
+		return
+	}
+	if it.Value, err = s.decodeValue(c, it); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.readEvent(r, c, "kv.get", res, nil)
+	w.Header().Set("ETag", etag(it.Rev))
+	if inm := r.Header.Get("If-None-Match"); inm != "" {
+		if rev, ok := parseETag(inm); ok && rev == it.Rev {
+			w.WriteHeader(304)
+			return
+		}
+	}
+	writeJSON(w, 200, it.Item)
+}
+
+type kvWrite struct {
+	Op     string             `json:"op,omitempty"` // batch only: put | delete
+	Key    string             `json:"key,omitempty"`
+	Value  json.RawMessage    `json:"value"`
+	TTL    json.RawMessage    `json:"ttl"`
+	Labels *map[string]string `json:"labels"`
+	IfRev  *int64             `json:"if_rev,omitempty"` // 0 = must not exist
+}
+
+// applyPut writes one key inside tx. replace=true for PUT semantics.
+func (s *Server) applyPut(ctx context.Context, tx *store.Tx, c *Collection, key string, in kvWrite, ownerID int64, replace bool) (*itemRow, bool, error) {
+	cur, err := getItem(ctx, tx, c.ID, key)
+	if err != nil {
+		return nil, false, err
+	}
+	if in.IfRev != nil {
+		if (*in.IfRev == 0 && cur != nil) || (*in.IfRev != 0 && (cur == nil || cur.Rev != *in.IfRev)) {
+			return nil, false, errStatus(412, "precondition failed for key %q", key)
+		}
+	}
+	if cur == nil && !replace && len(in.Value) == 0 {
+		return nil, false, errStatus(404, "key not found")
+	}
+	t, err := parseTTL(in.TTL)
+	if err != nil {
+		return nil, false, err
+	}
+	var keep *int64
+	if cur != nil {
+		keep = cur.ExpiresAt
+	}
+	exp, err := expiry(c, t, keep, cur == nil, replace)
+	if err != nil {
+		return nil, false, err
+	}
+	labels := map[string]string{}
+	if cur != nil { // labels are kept unless given, also on PUT
+		labels = cur.Labels
+	}
+	if in.Labels != nil {
+		if err := validateLabels(*in.Labels); err != nil {
+			return nil, false, err
+		}
+		labels = *in.Labels
+	}
+	lj, _ := json.Marshal(labels)
+	var stored, dek []byte
+	if len(in.Value) > 0 {
+		val, err := encodeValue(c, in.Value, s.cfg.KV.MaxValueSize)
+		if err != nil {
+			return nil, false, err
+		}
+		stored = val
+		if c.Encrypted {
+			if stored, dek, err = s.kr.Seal(val, kvAAD(c.ID, key)); err != nil {
+				return nil, false, err
+			}
+		}
+	} else {
+		stored, dek = cur.raw, cur.dek
+	}
+	now := store.Now()
+	rev := int64(1)
+	created := now
+	owner := any(nil)
+	if ownerID > 0 {
+		owner = ownerID
+	}
+	if cur != nil {
+		rev, created = cur.Rev+1, cur.CreatedAt
+		if cur.ownerID.Valid {
+			owner = cur.ownerID.Int64
+		}
+	}
+	// INSERT OR REPLACE also overwrites an expired-but-not-yet-swept row.
+	_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO kv(coll_id, key, value, dek, rev, owner_id, labels, expires_at,
+		created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, c.ID, key, stored, dek, rev, owner, string(lj), exp, created, now)
+	if err != nil {
+		return nil, false, err
+	}
+	it := &itemRow{Item: Item{Key: key, Rev: rev, Labels: labels, ExpiresAt: exp, CreatedAt: created, UpdatedAt: now}}
+	return it, cur == nil, nil
+}
+
+func (s *Server) writeKV(w http.ResponseWriter, r *http.Request, replace bool) {
+	c, key, ok := s.kvCtx(w, r, auth.PermWrite, true)
+	if !ok {
+		return
+	}
+	var in kvWrite
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if in.Op != "" || in.Key != "" || in.IfRev != nil {
+		problem(w, 400, "op, key and if_rev are only valid in _batch; use If-Match / If-None-Match headers")
+		return
+	}
+	if replace && len(in.Value) == 0 {
+		problem(w, 400, "value is required")
+		return
+	}
+	if inm := r.Header.Get("If-None-Match"); inm == "*" {
+		zero := int64(0)
+		in.IfRev = &zero
+	}
+	if im := r.Header.Get("If-Match"); im != "" {
+		rev, ok := parseETag(im)
+		if !ok {
+			problem(w, 400, "If-Match must be a revision ETag")
+			return
+		}
+		in.IfRev = &rev
+	}
+	res := keyResource(c.Env, c.Name, key)
+	var it *itemRow
+	var created bool
+	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		var err error
+		it, created, err = s.applyPut(r.Context(), tx, c, key, in, principal(r).ID, replace)
+		if err != nil {
+			return err
+		}
+		action := "kv.update"
+		if created {
+			action = "kv.create"
+		}
+		e := s.ev(r, action, res, c.Env)
+		if e.Detail == nil {
+			e.Detail = map[string]any{}
+		}
+		e.Detail["rev"], e.Detail["expires_at"] = it.Rev, it.ExpiresAt
+		return s.audit.LogTx(r.Context(), tx, e)
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.Header().Set("ETag", etag(it.Rev))
+	status := 200
+	if created {
+		status = 201
+	}
+	writeJSON(w, status, it.Item)
+}
+
+func (s *Server) handleKVPut(w http.ResponseWriter, r *http.Request)   { s.writeKV(w, r, true) }
+func (s *Server) handleKVPatch(w http.ResponseWriter, r *http.Request) { s.writeKV(w, r, false) }
+
+func (s *Server) handleKVDelete(w http.ResponseWriter, r *http.Request) {
+	c, key, ok := s.kvCtx(w, r, auth.PermWrite, true)
+	if !ok {
+		return
+	}
+	var ifRev *int64
+	if im := r.Header.Get("If-Match"); im != "" {
+		rev, ok := parseETag(im)
+		if !ok {
+			problem(w, 400, "If-Match must be a revision ETag")
+			return
+		}
+		ifRev = &rev
+	}
+	res := keyResource(c.Env, c.Name, key)
+	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		cur, err := getItem(r.Context(), tx, c.ID, key)
+		if err != nil {
+			return err
+		}
+		if cur == nil {
+			return errStatus(404, "key not found")
+		}
+		if ifRev != nil && cur.Rev != *ifRev {
+			return errStatus(412, "precondition failed: key is at rev %d", cur.Rev)
+		}
+		if _, err := tx.ExecContext(r.Context(), "DELETE FROM kv WHERE coll_id = ? AND key = ?", c.ID, key); err != nil {
+			return err
+		}
+		e := s.ev(r, "kv.delete", res, c.Env)
+		if e.Detail == nil {
+			e.Detail = map[string]any{}
+		}
+		e.Detail["rev"] = cur.Rev
+		return s.audit.LogTx(r.Context(), tx, e)
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (s *Server) handleKVIncr(w http.ResponseWriter, r *http.Request) {
+	c, key, ok := s.kvCtx(w, r, auth.PermWrite, true)
+	if !ok {
+		return
+	}
+	if c.ValueType == "bytes" {
+		problem(w, 400, "incr is not supported on bytes collections")
+		return
+	}
+	var in struct {
+		By  *int64          `json:"by"`
+		TTL json.RawMessage `json:"ttl"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(r, &in); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+	}
+	by := int64(1)
+	if in.By != nil {
+		by = *in.By
+	}
+	res := keyResource(c.Env, c.Name, key)
+	var it *itemRow
+	var newVal int64
+	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		cur, err := getItem(r.Context(), tx, c.ID, key)
+		if err != nil {
+			return err
+		}
+		var n int64
+		if cur != nil {
+			v, err := s.decodeValue(c, cur)
+			if err != nil {
+				return err
+			}
+			var str string
+			switch x := v.(type) {
+			case json.RawMessage:
+				str = string(x)
+			case string:
+				str = x
+			}
+			if n, err = strconv.ParseInt(strings.TrimSpace(str), 10, 64); err != nil {
+				return errStatus(409, "current value is not an integer")
+			}
+		}
+		newVal = n + by
+		var raw json.RawMessage
+		if c.ValueType == "json" {
+			raw = json.RawMessage(strconv.FormatInt(newVal, 10))
+		} else {
+			raw, _ = json.Marshal(strconv.FormatInt(newVal, 10))
+		}
+		it, _, err = s.applyPut(r.Context(), tx, c, key, kvWrite{Value: raw, TTL: in.TTL}, principal(r).ID, false)
+		if err != nil {
+			return err
+		}
+		e := s.ev(r, "kv.incr", res, c.Env)
+		if e.Detail == nil {
+			e.Detail = map[string]any{}
+		}
+		e.Detail["by"], e.Detail["rev"] = by, it.Rev
+		return s.audit.LogTx(r.Context(), tx, e)
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.Header().Set("ETag", etag(it.Rev))
+	it.Value = newVal
+	writeJSON(w, 200, it.Item)
+}
+
+func (s *Server) handleKVBatch(w http.ResponseWriter, r *http.Request) {
+	c, _, ok := s.kvCtx(w, r, auth.PermWrite, false)
+	if !ok {
+		return
+	}
+	var in struct {
+		Ops []kvWrite `json:"ops"`
+	}
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if len(in.Ops) == 0 || len(in.Ops) > 100 {
+		problem(w, 400, "ops must contain 1-100 operations")
+		return
+	}
+	p := principal(r)
+	for i, op := range in.Ops {
+		if !p.Can(auth.PermWrite, keyResource(c.Env, c.Name, op.Key)) {
+			problem(w, 403, fmt.Sprintf("op %d: no write permission on key %q", i, op.Key))
+			return
+		}
+	}
+	results := make([]Item, 0, len(in.Ops))
+	keys := make([]string, 0, len(in.Ops))
+	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		for i, op := range in.Ops {
+			if op.Key == "" || len(op.Key) > 512 {
+				return errStatus(400, "op %d: key is required", i)
+			}
+			keys = append(keys, op.Key)
+			switch op.Op {
+			case "put", "":
+				it, _, err := s.applyPut(r.Context(), tx, c, op.Key, op, p.ID, true)
+				if err != nil {
+					return fmt.Errorf("op %d: %w", i, err)
+				}
+				results = append(results, it.Item)
+			case "delete":
+				cur, err := getItem(r.Context(), tx, c.ID, op.Key)
+				if err != nil {
+					return err
+				}
+				if op.IfRev != nil && (cur == nil || cur.Rev != *op.IfRev) {
+					return errStatus(412, "op %d: precondition failed for key %q", i, op.Key)
+				}
+				if _, err := tx.ExecContext(r.Context(), "DELETE FROM kv WHERE coll_id = ? AND key = ?", c.ID, op.Key); err != nil {
+					return err
+				}
+				results = append(results, Item{Key: op.Key})
+			default:
+				return errStatus(400, "op %d: op must be put or delete", i)
+			}
+		}
+		e := s.ev(r, "kv.batch", collResource(c.Env, c.Name), c.Env)
+		if e.Detail == nil {
+			e.Detail = map[string]any{}
+		}
+		e.Detail["ops"], e.Detail["keys"] = len(in.Ops), keys
+		return s.audit.LogTx(r.Context(), tx, e)
+	})
+	if err != nil {
+		var he *httpError
+		if errors.As(err, &he) {
+			problem(w, he.status, err.Error())
+			return
+		}
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"results": results})
+}
+
+// runSweeper deletes expired keys in batches.
+func (s *Server) runSweeper(ctx context.Context) {
+	t := time.NewTicker(s.cfg.KV.SweepInterval.D())
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			total := int64(0)
+			for {
+				res, err := s.st.W.ExecContext(ctx, `DELETE FROM kv WHERE (coll_id, key) IN (SELECT coll_id, key FROM kv
+					WHERE expires_at IS NOT NULL AND expires_at <= ? LIMIT 1000)`, store.Now())
+				if err != nil {
+					if ctx.Err() == nil {
+						s.log.Error("kv sweep failed", "err", err)
+					}
+					break
+				}
+				n, _ := res.RowsAffected()
+				total += n
+				if n < 1000 {
+					break
+				}
+			}
+			if total > 0 {
+				s.log.Debug("kv sweep", "expired_deleted", total)
+			}
+		}
+	}
+}

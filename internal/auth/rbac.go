@@ -1,0 +1,181 @@
+// Package auth handles principals, passwords, sessions, API tokens and RBAC.
+package auth
+
+import (
+	"strings"
+)
+
+// Perm is a permission checked against a resource path.
+type Perm string
+
+const (
+	PermRead   Perm = "read"   // list and read non-secret data (configs masked)
+	PermReveal Perm = "reveal" // read secret values (raw config content)
+	PermWrite  Perm = "write"  // create/update/delete configs, KV
+	PermAdmin  Perm = "admin"  // environments, collections, principals, tokens, settings
+	PermAudit  Perm = "audit"  // read the audit log
+)
+
+// Roles and the permissions they grant.
+var Roles = map[string][]Perm{
+	"owner":   {PermRead, PermReveal, PermWrite, PermAdmin, PermAudit},
+	"admin":   {PermRead, PermReveal, PermWrite, PermAdmin, PermAudit},
+	"editor":  {PermRead, PermReveal, PermWrite},
+	"viewer":  {PermRead},
+	"service": {PermRead, PermReveal, PermWrite},
+	"auditor": {PermAudit},
+}
+
+func ValidRole(r string) bool { _, ok := Roles[r]; return ok }
+
+type Binding struct {
+	Role  string `json:"role"`
+	Scope string `json:"scope"`
+}
+
+// Scope restricts an API token: Glob + Perm, written "env/test/**:read".
+type Scope struct {
+	Glob string
+	Perm Perm
+}
+
+func ParseScope(s string) (Scope, bool) {
+	i := strings.LastIndex(s, ":")
+	if i <= 0 {
+		return Scope{}, false
+	}
+	p := Perm(s[i+1:])
+	switch p {
+	case PermRead, PermReveal, PermWrite, PermAdmin, PermAudit:
+	default:
+		return Scope{}, false
+	}
+	return Scope{Glob: s[:i], Perm: p}, ValidGlob(s[:i])
+}
+
+func ValidGlob(g string) bool {
+	if g == "" {
+		return false
+	}
+	for _, seg := range strings.Split(g, "/") {
+		if seg == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// Match reports whether resource path matches glob. "*" matches one segment,
+// "**" matches any number of segments (including zero). A glob matches its
+// own prefix-children only via "**".
+func Match(glob, path string) bool {
+	if glob == "*" || glob == "**" {
+		return true
+	}
+	return matchSegs(strings.Split(glob, "/"), strings.Split(path, "/"))
+}
+
+func matchSegs(g, p []string) bool {
+	for len(g) > 0 {
+		if g[0] == "**" {
+			if len(g) == 1 {
+				return true
+			}
+			for i := 0; i <= len(p); i++ {
+				if matchSegs(g[1:], p[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(p) == 0 || (g[0] != "*" && g[0] != p[0]) {
+			return false
+		}
+		g, p = g[1:], p[1:]
+	}
+	return len(p) == 0
+}
+
+// Principal is the authenticated caller of a request.
+type Principal struct {
+	ID          int64     `json:"id"`
+	Kind        string    `json:"kind"` // user | service
+	Name        string    `json:"name"`
+	DisplayName string    `json:"display_name"`
+	Method      string    `json:"auth_method"` // session | token
+	Bindings    []Binding `json:"bindings"`
+	TokenScopes []Scope   `json:"-"`
+	TokenID     string    `json:"-"`
+	SessionHash string    `json:"-"`
+	CSRF        string    `json:"-"`
+}
+
+// Can reports whether the principal has perm on resource.
+func (p *Principal) Can(perm Perm, resource string) bool {
+	if p == nil {
+		return false
+	}
+	granted := false
+	for _, b := range p.Bindings {
+		if Match(b.Scope, resource) || isAncestorScope(b.Scope, resource) {
+			for _, rp := range Roles[b.Role] {
+				if rp == perm {
+					granted = true
+					break
+				}
+			}
+		}
+		if granted {
+			break
+		}
+	}
+	if !granted {
+		return false
+	}
+	if len(p.TokenScopes) == 0 {
+		return true
+	}
+	for _, s := range p.TokenScopes {
+		if s.Perm == perm && (Match(s.Glob, resource) || isAncestorScope(s.Glob, resource)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAncestorScope lets a binding like "env/test/**" also cover the
+// environment object itself ("env/test").
+func isAncestorScope(glob, resource string) bool {
+	return strings.HasSuffix(glob, "/**") && Match(strings.TrimSuffix(glob, "/**"), resource)
+}
+
+// CanAny reports whether the principal has perm anywhere (used to show/hide UI areas).
+func (p *Principal) CanAny(perm Perm) bool {
+	if p == nil {
+		return false
+	}
+	for _, b := range p.Bindings {
+		for _, rp := range Roles[b.Role] {
+			if rp == perm {
+				if len(p.TokenScopes) == 0 {
+					return true
+				}
+				for _, s := range p.TokenScopes {
+					if s.Perm == perm {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (p *Principal) IsOwner() bool {
+	for _, b := range p.Bindings {
+		if b.Role == "owner" && (b.Scope == "*" || b.Scope == "**") {
+			return true
+		}
+	}
+	return false
+}

@@ -1,0 +1,667 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+
+	"ceci/internal/auth"
+	"ceci/internal/configs"
+	"ceci/internal/crypto"
+	"ceci/internal/store"
+)
+
+var configNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+const maxConfigSize = 4 << 20
+
+func configResource(env, name string) string { return "env/" + env + "/config/" + name }
+
+type ConfigFile struct {
+	ID          int64    `json:"id"`
+	Env         string   `json:"env"`
+	Name        string   `json:"name"`
+	Format      string   `json:"format"`
+	SecretKeys  []string `json:"secret_keys"`
+	HeadVersion int      `json:"head_version"`
+	Size        int      `json:"size"`
+	SHA256      string   `json:"sha256"`
+	CreatedAt   int64    `json:"created_at"`
+	UpdatedAt   int64    `json:"updated_at"`
+	UpdatedBy   string   `json:"updated_by"`
+}
+
+type ConfigVersion struct {
+	Version   int    `json:"version"`
+	SHA256    string `json:"sha256"`
+	Size      int    `json:"size"`
+	Author    string `json:"author"`
+	Message   string `json:"message"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+const configSelect = `SELECT f.id, e.name, f.name, f.format, f.secret_keys, f.head_version, f.created_at, f.updated_at,
+	COALESCE(v.size, 0), COALESCE(v.sha256, ''), COALESCE(v.author, '')
+	FROM config_files f JOIN environments e ON e.id = f.env_id
+	LEFT JOIN config_versions v ON v.file_id = f.id AND v.version = f.head_version`
+
+func scanConfig(sc interface{ Scan(...any) error }) (*ConfigFile, error) {
+	c := &ConfigFile{}
+	var sk string
+	if err := sc.Scan(&c.ID, &c.Env, &c.Name, &c.Format, &sk, &c.HeadVersion, &c.CreatedAt, &c.UpdatedAt,
+		&c.Size, &c.SHA256, &c.UpdatedBy); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(sk), &c.SecretKeys)
+	if c.SecretKeys == nil {
+		c.SecretKeys = []string{}
+	}
+	return c, nil
+}
+
+func getConfig(ctx context.Context, q store.Querier, env, name string) (*ConfigFile, error) {
+	c, err := scanConfig(q.QueryRowContext(ctx, configSelect+" WHERE e.name = ? AND f.name = ?", env, name))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errStatus(404, "config %s not found in %s", name, env)
+	}
+	return c, err
+}
+
+func listConfigs(ctx context.Context, q store.Querier, where string, args ...any) ([]*ConfigFile, error) {
+	rows, err := q.QueryContext(ctx, configSelect+where+" ORDER BY e.position, e.id, f.name", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*ConfigFile{}
+	for rows.Next() {
+		c, err := scanConfig(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func versionAAD(fileID int64, version int) []byte {
+	return []byte(fmt.Sprintf("config/%d/%d", fileID, version))
+}
+
+func (s *Server) loadVersion(ctx context.Context, q store.Querier, fileID int64, version int) ([]byte, *ConfigVersion, error) {
+	var ct, dek []byte
+	v := &ConfigVersion{Version: version}
+	err := q.QueryRowContext(ctx, `SELECT content, dek, sha256, size, author, message, created_at FROM config_versions
+		WHERE file_id = ? AND version = ?`, fileID, version).Scan(&ct, &dek, &v.SHA256, &v.Size, &v.Author, &v.Message, &v.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, errStatus(404, "version %d not found", version)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	pt, err := s.kr.Open(ct, dek, versionAAD(fileID, version))
+	if err != nil {
+		return nil, nil, fmt.Errorf("decrypt config %d v%d: %w", fileID, version, err)
+	}
+	return pt, v, nil
+}
+
+func (s *Server) filterReadable(r *http.Request, in []*ConfigFile) []*ConfigFile {
+	p := principal(r)
+	out := []*ConfigFile{}
+	for _, c := range in {
+		if p.Can(auth.PermRead, configResource(c.Env, c.Name)) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (s *Server) handleListAllConfigs(w http.ResponseWriter, r *http.Request) {
+	list, err := listConfigs(r.Context(), s.st.R, "")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, s.filterReadable(r, list))
+}
+
+func (s *Server) handleListConfigs(w http.ResponseWriter, r *http.Request) {
+	env := chi.URLParam(r, "env")
+	if _, err := getEnv(r.Context(), s.st.R, env); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	list, err := listConfigs(r.Context(), s.st.R, " WHERE e.name = ?", env)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, s.filterReadable(r, list))
+}
+
+// logReveal records access to secret config content: humans (sessions) always,
+// services (tokens) as sampled reads.
+func (s *Server) logReveal(r *http.Request, action, resource, env string, detail map[string]any) {
+	e := s.ev(r, action, resource, env)
+	for k, v := range detail {
+		if e.Detail == nil {
+			e.Detail = map[string]any{}
+		}
+		e.Detail[k] = v
+	}
+	if principal(r).Method == "session" {
+		s.audit.Log(r.Context(), e)
+		return
+	}
+	s.audit.Read(r.Context(), e, "")
+}
+
+func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
+	env, name := chi.URLParam(r, "env"), chi.URLParam(r, "name")
+	res := configResource(env, name)
+	if !s.authorize(w, r, auth.PermReveal, res, env) {
+		return
+	}
+	q := r.URL.Query()
+	c, err := getConfig(r.Context(), s.st.R, env, name)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	version := c.HeadVersion
+	if v := q.Get("version"); v != "" {
+		if version, err = strconv.Atoi(v); err != nil {
+			problem(w, 400, "version must be a number")
+			return
+		}
+	}
+	content, ver, err := s.loadVersion(r.Context(), s.st.R, c.ID, version)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.logReveal(r, "config.read", res, env, map[string]any{"version": version})
+	w.Header().Set("ETag", strconv.Quote(strconv.Itoa(c.HeadVersion)))
+	if q.Get("meta") == "1" {
+		writeJSON(w, 200, map[string]any{"config": c, "version": ver, "content": string(content)})
+		return
+	}
+	out, ctype, err := configs.Render(c.Format, q.Get("format"), content)
+	if err != nil {
+		problem(w, 400, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Ceci-Version", strconv.Itoa(version))
+	w.Write(out)
+}
+
+type putConfigInput struct {
+	Content     *string   `json:"content"`
+	Format      string    `json:"format"`
+	Message     string    `json:"message"`
+	Reason      string    `json:"reason"`
+	SecretKeys  *[]string `json:"secret_keys"`
+	BaseVersion *int      `json:"base_version"`
+}
+
+func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
+	envName, name := chi.URLParam(r, "env"), chi.URLParam(r, "name")
+	res := configResource(envName, name)
+	if !configNameRe.MatchString(name) {
+		problem(w, 400, "config name may contain letters, digits, '.', '_' and '-' (max 128)")
+		return
+	}
+	if !s.authorize(w, r, auth.PermWrite, res, envName) {
+		return
+	}
+	var in putConfigInput
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	var result *ConfigFile
+	unchanged := false
+	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		env, err := getEnv(r.Context(), tx, envName)
+		if err != nil {
+			return err
+		}
+		cur, err := getConfig(r.Context(), tx, envName, name)
+		var he *httpError
+		if errors.As(err, &he) && he.status == 404 {
+			cur, err = nil, nil
+		}
+		if err != nil {
+			return err
+		}
+		if env.Protected && strings.TrimSpace(in.Reason) == "" {
+			return errStatus(400, "%s is a protected environment: a reason is required", envName)
+		}
+		if in.BaseVersion != nil {
+			head := 0
+			if cur != nil {
+				head = cur.HeadVersion
+			}
+			if *in.BaseVersion != head {
+				return errStatus(409, "config changed since you loaded it (now at version %d)", head)
+			}
+		}
+		format := in.Format
+		if format == "" {
+			if cur != nil {
+				format = cur.Format
+			} else {
+				format = configs.GuessFormat(name)
+			}
+		}
+		if !configs.ValidFormat(format) {
+			return errStatus(400, "format must be one of %s", strings.Join(configs.Formats, ", "))
+		}
+		now := store.Now()
+		p := principal(r)
+		if cur == nil {
+			if in.Content == nil {
+				return errStatus(400, "content is required")
+			}
+			sk := "[]"
+			if in.SecretKeys != nil {
+				b, _ := json.Marshal(*in.SecretKeys)
+				sk = string(b)
+			}
+			if _, err := tx.ExecContext(r.Context(), `INSERT INTO config_files(env_id, name, format, secret_keys, created_at, updated_at)
+				VALUES(?,?,?,?,?,?)`, env.ID, name, format, sk, now, now); err != nil {
+				return err
+			}
+			if cur, err = getConfig(r.Context(), tx, envName, name); err != nil {
+				return err
+			}
+		}
+		detail := map[string]any{}
+		if format != cur.Format || in.SecretKeys != nil {
+			sk := cur.SecretKeys
+			if in.SecretKeys != nil {
+				sk = *in.SecretKeys
+			}
+			b, _ := json.Marshal(sk)
+			if _, err := tx.ExecContext(r.Context(), "UPDATE config_files SET format = ?, secret_keys = ?, updated_at = ? WHERE id = ?",
+				format, string(b), now, cur.ID); err != nil {
+				return err
+			}
+			detail["format"], detail["secret_keys"] = format, sk
+		}
+		if in.Content != nil {
+			content := []byte(*in.Content)
+			if len(content) > maxConfigSize {
+				return errStatus(413, "config is larger than %d bytes", maxConfigSize)
+			}
+			if _, err := configs.Parse(format, content); err != nil {
+				return errStatus(400, "%s", err.Error())
+			}
+			sum := crypto.SHA256Hex(content)
+			if sum == cur.SHA256 && cur.HeadVersion > 0 {
+				unchanged = len(detail) == 0
+			} else {
+				var oldContent []byte
+				if cur.HeadVersion > 0 {
+					oldContent, _, _ = s.loadVersion(r.Context(), tx, cur.ID, cur.HeadVersion)
+				}
+				ver := cur.HeadVersion + 1
+				ct, dek, err := s.kr.Seal(content, versionAAD(cur.ID, ver))
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(r.Context(), `INSERT INTO config_versions(file_id, version, content, dek, sha256, size,
+					author_id, author, message, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+					cur.ID, ver, ct, dek, sum, len(content), p.ID, p.Name, in.Message, now); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(r.Context(), "UPDATE config_files SET head_version = ?, updated_at = ? WHERE id = ?",
+					ver, now, cur.ID); err != nil {
+					return err
+				}
+				detail["version"], detail["sha256"] = ver, sum
+				if ch := keyChanges(format, oldContent, content); ch != nil {
+					detail["keys"] = ch
+				}
+			}
+		}
+		if len(detail) > 0 {
+			action := "config.update"
+			if cur.HeadVersion == 0 {
+				action = "config.create"
+			}
+			e := s.ev(r, action, res, envName)
+			e.Reason = in.Reason
+			if in.Message != "" {
+				detail["message"] = in.Message
+			}
+			e.Detail = detail
+			if err := s.audit.LogTx(r.Context(), tx, e); err != nil {
+				return err
+			}
+		}
+		result, err = getConfig(r.Context(), tx, envName, name)
+		return err
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	status := 200
+	if result.HeadVersion == 1 && !unchanged {
+		status = 201
+	}
+	writeJSON(w, status, map[string]any{"config": result, "unchanged": unchanged})
+}
+
+// keyChanges summarises which keys were added/removed/changed, never values.
+func keyChanges(format string, old, cur []byte) map[string][]string {
+	if format == "text" {
+		return nil
+	}
+	ot, _ := configs.Parse(format, old)
+	nt, err := configs.Parse(format, cur)
+	if err != nil {
+		return nil
+	}
+	o, n := configs.Flatten(ot), configs.Flatten(nt)
+	ch := map[string][]string{"added": {}, "removed": {}, "changed": {}}
+	for k, v := range n {
+		if ov, ok := o[k]; !ok {
+			ch["added"] = append(ch["added"], k)
+		} else if ov != v {
+			ch["changed"] = append(ch["changed"], k)
+		}
+	}
+	for k := range o {
+		if _, ok := n[k]; !ok {
+			ch["removed"] = append(ch["removed"], k)
+		}
+	}
+	for _, v := range ch {
+		sort.Strings(v)
+	}
+	return ch
+}
+
+func (s *Server) handleDeleteConfig(w http.ResponseWriter, r *http.Request) {
+	envName, name := chi.URLParam(r, "env"), chi.URLParam(r, "name")
+	res := configResource(envName, name)
+	if !s.authorize(w, r, auth.PermWrite, res, envName) {
+		return
+	}
+	reason := r.URL.Query().Get("reason")
+	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		env, err := getEnv(r.Context(), tx, envName)
+		if err != nil {
+			return err
+		}
+		if env.Protected && reason == "" {
+			return errStatus(400, "%s is a protected environment: a reason is required", envName)
+		}
+		c, err := getConfig(r.Context(), tx, envName, name)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(r.Context(), "DELETE FROM config_files WHERE id = ?", c.ID); err != nil {
+			return err
+		}
+		e := s.ev(r, "config.delete", res, envName)
+		e.Reason, e.Detail = reason, map[string]any{"versions": c.HeadVersion}
+		return s.audit.LogTx(r.Context(), tx, e)
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (s *Server) handleConfigVersions(w http.ResponseWriter, r *http.Request) {
+	env, name := chi.URLParam(r, "env"), chi.URLParam(r, "name")
+	if !s.authorize(w, r, auth.PermRead, configResource(env, name), env) {
+		return
+	}
+	c, err := getConfig(r.Context(), s.st.R, env, name)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	rows, err := s.st.R.QueryContext(r.Context(), `SELECT version, sha256, size, author, message, created_at
+		FROM config_versions WHERE file_id = ? ORDER BY version DESC`, c.ID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	defer rows.Close()
+	out := []ConfigVersion{}
+	for rows.Next() {
+		var v ConfigVersion
+		if err := rows.Scan(&v.Version, &v.SHA256, &v.Size, &v.Author, &v.Message, &v.CreatedAt); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		out = append(out, v)
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) handleConfigRollback(w http.ResponseWriter, r *http.Request) {
+	envName, name := chi.URLParam(r, "env"), chi.URLParam(r, "name")
+	res := configResource(envName, name)
+	if !s.authorize(w, r, auth.PermWrite, res, envName) {
+		return
+	}
+	var in struct {
+		Version int    `json:"version"`
+		Reason  string `json:"reason"`
+	}
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	var result *ConfigFile
+	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		env, err := getEnv(r.Context(), tx, envName)
+		if err != nil {
+			return err
+		}
+		if env.Protected && in.Reason == "" {
+			return errStatus(400, "%s is a protected environment: a reason is required", envName)
+		}
+		c, err := getConfig(r.Context(), tx, envName, name)
+		if err != nil {
+			return err
+		}
+		if in.Version == c.HeadVersion {
+			return errStatus(400, "version %d is already the current version", in.Version)
+		}
+		content, _, err := s.loadVersion(r.Context(), tx, c.ID, in.Version)
+		if err != nil {
+			return err
+		}
+		ver := c.HeadVersion + 1
+		ct, dek, err := s.kr.Seal(content, versionAAD(c.ID, ver))
+		if err != nil {
+			return err
+		}
+		p, now := principal(r), store.Now()
+		msg := fmt.Sprintf("rollback to v%d", in.Version)
+		if _, err := tx.ExecContext(r.Context(), `INSERT INTO config_versions(file_id, version, content, dek, sha256, size,
+			author_id, author, message, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			c.ID, ver, ct, dek, crypto.SHA256Hex(content), len(content), p.ID, p.Name, msg, now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(r.Context(), "UPDATE config_files SET head_version = ?, updated_at = ? WHERE id = ?",
+			ver, now, c.ID); err != nil {
+			return err
+		}
+		e := s.ev(r, "config.rollback", res, envName)
+		e.Reason, e.Detail = in.Reason, map[string]any{"from": c.HeadVersion, "to": in.Version, "version": ver}
+		if err := s.audit.LogTx(r.Context(), tx, e); err != nil {
+			return err
+		}
+		result, err = getConfig(r.Context(), tx, envName, name)
+		return err
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"config": result})
+}
+
+// handleConfigReveal returns one secret value; always audited.
+func (s *Server) handleConfigReveal(w http.ResponseWriter, r *http.Request) {
+	env, name := chi.URLParam(r, "env"), chi.URLParam(r, "name")
+	key := r.URL.Query().Get("key")
+	res := configResource(env, name)
+	if !s.authorize(w, r, auth.PermReveal, res, env) {
+		return
+	}
+	c, err := getConfig(r.Context(), s.st.R, env, name)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	content, _, err := s.loadVersion(r.Context(), s.st.R, c.ID, c.HeadVersion)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	tree, err := configs.Parse(c.Format, content)
+	if err != nil || tree == nil {
+		problem(w, 400, "this config has no keys")
+		return
+	}
+	v, ok := configs.Flatten(tree)[key]
+	if !ok {
+		problem(w, 404, "key not found")
+		return
+	}
+	e := s.ev(r, "config.reveal", res, env)
+	if e.Detail == nil {
+		e.Detail = map[string]any{}
+	}
+	e.Detail["key"] = key
+	s.audit.Log(r.Context(), e)
+	writeJSON(w, 200, map[string]string{"key": key, "value": v})
+}
+
+type compareCell struct {
+	Present bool   `json:"present"`
+	Value   string `json:"value,omitempty"`
+	Hash    string `json:"hash,omitempty"`
+}
+
+type compareRow struct {
+	Key    string                 `json:"key"`
+	Secret bool                   `json:"secret"`
+	Status string                 `json:"status"` // same | differs | missing
+	Values map[string]compareCell `json:"values"`
+}
+
+type compareEnv struct {
+	Env     string `json:"env"`
+	Exists  bool   `json:"exists"`
+	Format  string `json:"format,omitempty"`
+	Version int    `json:"version,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// handleCompare builds the key matrix for one config name across environments.
+// Secret values are masked; their short hash still shows whether they differ.
+func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	name := q.Get("name")
+	envNames := strings.Split(q.Get("envs"), ",")
+	if name == "" || q.Get("envs") == "" || len(envNames) > 8 {
+		problem(w, 400, "name and envs (comma separated, max 8) are required")
+		return
+	}
+	p := principal(r)
+	envs := []compareEnv{}
+	flat := map[string]map[string]string{}
+	secret := map[string]bool{}
+	for _, en := range envNames {
+		ce := compareEnv{Env: en}
+		if !p.Can(auth.PermRead, configResource(en, name)) {
+			ce.Error = "no access"
+			envs = append(envs, ce)
+			continue
+		}
+		c, err := getConfig(r.Context(), s.st.R, en, name)
+		if err != nil {
+			envs = append(envs, ce)
+			continue
+		}
+		ce.Exists, ce.Format, ce.Version = true, c.Format, c.HeadVersion
+		content, _, err := s.loadVersion(r.Context(), s.st.R, c.ID, c.HeadVersion)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		tree, err := configs.Parse(c.Format, content)
+		if err != nil {
+			ce.Error = err.Error()
+		}
+		f := configs.Flatten(tree)
+		flat[en] = f
+		for k, v := range f {
+			if configs.IsSecret(k, v, c.SecretKeys) {
+				secret[k] = true
+			}
+		}
+		envs = append(envs, ce)
+	}
+	keys := map[string]bool{}
+	for _, f := range flat {
+		for k := range f {
+			keys[k] = true
+		}
+	}
+	rows := []compareRow{}
+	for k := range keys {
+		row := compareRow{Key: k, Secret: secret[k], Values: map[string]compareCell{}, Status: "same"}
+		var first *string
+		for _, ce := range envs {
+			if !ce.Exists {
+				continue
+			}
+			v, ok := flat[ce.Env][k]
+			cell := compareCell{Present: ok}
+			if ok {
+				cell.Hash = crypto.SHA256Hex([]byte(v))[:8]
+				if !row.Secret {
+					cell.Value = v
+				}
+				if first == nil {
+					first = &v
+				} else if *first != v && row.Status == "same" {
+					row.Status = "differs"
+				}
+			} else {
+				row.Status = "missing"
+			}
+			row.Values[ce.Env] = cell
+		}
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
+	e := s.ev(r, "config.compare", "config/"+name, "")
+	e.Detail = map[string]any{"envs": envNames}
+	s.audit.Read(r.Context(), e, "")
+	writeJSON(w, 200, map[string]any{"name": name, "envs": envs, "rows": rows})
+}

@@ -1,0 +1,490 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { api, enc, type AuditSettings, type Me, type PrincipalInfo, type TokenInfo } from '../lib/api';
+  import { link } from '../lib/router.svelte';
+  import { ask, can, envs, loadEnvs, session, setMe, toast, toastError, toggleTheme, ui } from '../lib/state.svelte';
+  import { ago, bytes, copy } from '../lib/util';
+  import Icon from '../lib/components/Icon.svelte';
+  import Modal from '../lib/components/Modal.svelte';
+
+  let { tab }: { tab: string } = $props();
+
+  const tabs = $derived([
+    { id: 'environments', label: 'Environments', show: true },
+    { id: 'access', label: 'Services & tokens', show: true },
+    { id: 'audit', label: 'Audit & retention', show: can('audit') },
+    { id: 'account', label: 'Account', show: true },
+    { id: 'about', label: 'About', show: true },
+  ]);
+
+  // ---------- environments ----------
+  let newEnv = $state({ name: '', color: '#22c55e', protected: false });
+
+  async function createEnv(e: Event) {
+    e.preventDefault();
+    try {
+      await api.post('/v1/envs', newEnv);
+      toast(`Created environment ${newEnv.name}`);
+      newEnv = { name: '', color: '#22c55e', protected: false };
+      loadEnvs();
+    } catch (err) { toastError(err); }
+  }
+
+  async function patchEnv(name: string, body: Record<string, unknown>) {
+    try {
+      await api.patch(`/v1/envs/${enc(name)}`, body);
+      await loadEnvs();
+    } catch (err) { toastError(err); }
+  }
+
+  async function toggleProtected(name: string, prot: boolean) {
+    let reason = '';
+    if (!prot) {
+      const r = await ask({ title: `Unprotect ${name}?`, message: 'Changes will no longer require a reason.', confirm: 'Unprotect', danger: true, input: { label: 'Reason', required: true } });
+      if (r === null) return;
+      reason = r;
+    }
+    patchEnv(name, { protected: prot, reason });
+  }
+
+  async function renameEnv(name: string) {
+    const n = await ask({ title: `Rename ${name}`, message: 'Tokens and role scopes that mention the old name will no longer match it.', confirm: 'Rename', input: { label: 'New name', value: name, required: true } });
+    if (n && n !== name) patchEnv(name, { name: n });
+  }
+
+  async function move(i: number, dir: -1 | 1) {
+    const list = [...envs.list];
+    const j = i + dir;
+    if (j < 0 || j >= list.length) return;
+    [list[i], list[j]] = [list[j], list[i]];
+    for (let k = 0; k < list.length; k++) if (list[k].position !== k + 1) await api.patch(`/v1/envs/${enc(list[k].name)}`, { position: k + 1 }).catch(toastError);
+    loadEnvs();
+  }
+
+  async function deleteEnv(name: string, prot: boolean) {
+    const r = await ask({
+      title: `Delete environment ${name}?`,
+      message: 'All configs, versions, collections and keys in it are deleted. Type the name to confirm.',
+      danger: true, confirm: 'Delete environment', input: { label: 'Environment name', match: name },
+    });
+    if (r === null) return;
+    let reason = '';
+    if (prot) {
+      const rr = await ask({ title: 'Reason', message: `${name} is protected.`, confirm: 'Delete', danger: true, input: { label: 'Reason', required: true } });
+      if (rr === null) return;
+      reason = rr;
+    }
+    try {
+      await api.del(`/v1/envs/${enc(name)}?confirm=${enc(name)}&reason=${enc(reason)}`);
+      toast(`Deleted ${name}`);
+      loadEnvs();
+    } catch (err) { toastError(err); }
+  }
+
+  // ---------- access ----------
+  let principals = $state<PrincipalInfo[]>([]);
+  let tokens = $state<TokenInfo[]>([]);
+  let svcOpen = $state(false);
+  let svc = $state({ kind: 'service', name: '', role: 'service', scope: '', password: '' });
+  let tokOpen = $state(false);
+  let tok = $state({ principal_id: 0, name: '', ttl: '', scopes: '' });
+  let issued = $state<{ token: string; info: TokenInfo } | null>(null);
+
+  async function loadAccess() {
+    try {
+      tokens = await api.get<TokenInfo[]>('/v1/tokens');
+      if (can('admin')) principals = await api.get<PrincipalInfo[]>('/v1/principals');
+    } catch (e) { toastError(e); }
+  }
+
+  function openSvc(kind: 'service' | 'user') {
+    svc = { kind, name: '', role: kind === 'service' ? 'service' : 'editor', scope: kind === 'service' ? `env/${envs.list[0]?.name ?? 'dev'}/**` : '*', password: '' };
+    svcOpen = true;
+  }
+
+  async function createPrincipal(e: Event) {
+    e.preventDefault();
+    try {
+      const r = await api.post<{ id: number }>('/v1/principals', {
+        kind: svc.kind, name: svc.name, password: svc.kind === 'user' ? svc.password : '',
+        bindings: [{ role: svc.role, scope: svc.scope || '*' }],
+      });
+      svcOpen = false;
+      toast(`Created ${svc.kind} ${svc.name}`);
+      await loadAccess();
+      if (svc.kind === 'service') openTok(r.id, `${svc.name}-token`);
+    } catch (err) { toastError(err); }
+  }
+
+  function openTok(pid = session.me!.principal.id, name = '') {
+    tok = { principal_id: pid, name, ttl: '', scopes: '' };
+    tokOpen = true;
+  }
+
+  async function createTok(e: Event) {
+    e.preventDefault();
+    try {
+      issued = await api.post('/v1/tokens', {
+        principal_id: tok.principal_id, name: tok.name, ttl: tok.ttl,
+        scopes: tok.scopes.split(/[\s,]+/).filter(Boolean),
+      });
+      tokOpen = false;
+      loadAccess();
+    } catch (err) { toastError(err); }
+  }
+
+  async function revoke(t: TokenInfo) {
+    const ok = await ask({ title: `Revoke token "${t.name}"?`, message: `Anything using it (${t.principal_name}) stops working immediately.`, confirm: 'Revoke', danger: true });
+    if (ok === null) return;
+    try {
+      await api.del(`/v1/tokens/${t.id}`);
+      toast('Token revoked');
+      loadAccess();
+    } catch (e) { toastError(e); }
+  }
+
+  async function togglePrincipal(p: PrincipalInfo) {
+    try {
+      await api.patch(`/v1/principals/${p.id}`, { disabled: !p.disabled });
+      loadAccess();
+    } catch (e) { toastError(e); }
+  }
+
+  async function deletePrincipal(p: PrincipalInfo) {
+    const ok = await ask({ title: `Delete ${p.kind} ${p.name}?`, message: 'Its tokens and sessions are removed too.', confirm: 'Delete', danger: true, input: { label: 'Name', match: p.name } });
+    if (ok === null) return;
+    try {
+      await api.del(`/v1/principals/${p.id}`);
+      loadAccess();
+    } catch (e) { toastError(e); }
+  }
+
+  const services = $derived(principals.filter((p) => p.kind === 'service'));
+  const users = $derived(principals.filter((p) => p.kind === 'user'));
+
+  // ---------- audit ----------
+  let as = $state<AuditSettings | null>(null);
+  async function loadAudit() {
+    try { as = await api.get<AuditSettings>('/v1/settings/audit'); } catch (e) { toastError(e); }
+  }
+  async function saveAudit(e: Event) {
+    e.preventDefault();
+    try {
+      as = await api.put<AuditSettings>('/v1/settings/audit', { ...as, max_rows: Number(as!.max_rows) || 0 });
+      toast('Audit settings saved');
+    } catch (err) { toastError(err); }
+  }
+  async function pruneNow() {
+    try {
+      const r = await api.post<{ deleted: Record<string, number> }>('/v1/audit/prune');
+      const n = (r.deleted.event ?? 0) + (r.deleted.read ?? 0);
+      toast(n ? `Pruned ${n} old rows` : 'Nothing to prune');
+    } catch (e) { toastError(e); }
+  }
+
+  // ---------- account ----------
+  let pw = $state({ current: '', next: '', repeat: '' });
+  async function changePw(e: Event) {
+    e.preventDefault();
+    if (pw.next !== pw.repeat) return toast('New passwords do not match', 'err');
+    try {
+      setMe(await api.post<Me>('/v1/auth/password', { current: pw.current, new: pw.next }));
+      pw = { current: '', next: '', repeat: '' };
+      toast('Password changed. Other sessions were signed out.');
+    } catch (err) { toastError(err); }
+  }
+
+  // ---------- about ----------
+  let info = $state<Record<string, any> | null>(null);
+
+  onMount(() => {
+    loadAccess();
+    if (can('audit')) loadAudit();
+    api.get('/v1/info').then((i) => (info = i), () => {});
+  });
+
+  const example = $derived(
+    issued
+      ? `export CECI_TOKEN='${issued.token}'\n\n# read a config as .env\ncurl -H "Authorization: Bearer $CECI_TOKEN" \\\n  ${location.origin}/v1/envs/${envs.list[0]?.name ?? 'dev'}/configs/api.env?format=dotenv\n\n# write a key\ncurl -X PUT -H "Authorization: Bearer $CECI_TOKEN" -d '{"value": 1}' \\\n  ${location.origin}/v1/envs/${envs.list[0]?.name ?? 'dev'}/kv/my-collection/my-key`
+      : '',
+  );
+</script>
+
+<div class="page">
+  <div class="page-head"><h1>Settings</h1></div>
+  <div class="tabs">
+    {#each tabs.filter((t) => t.show) as t}<a href="/settings/{t.id}" use:link class:on={tab === t.id}>{t.label}</a>{/each}
+  </div>
+
+  {#if tab === 'environments'}
+    <div class="card flush">
+      <table class="t">
+        <thead><tr><th></th><th>Name</th><th>Color</th><th>Protected</th><th>Contents</th><th></th></tr></thead>
+        <tbody>
+          {#each envs.list as e, i (e.id)}
+            <tr>
+              <td class="nowrap" style="width:60px">
+                {#if can('admin')}
+                  <button class="btn ghost icon sm" onclick={() => move(i, -1)} disabled={i === 0} aria-label="Move up"><Icon name="up" size={13} /></button>
+                  <button class="btn ghost icon sm" onclick={() => move(i, 1)} disabled={i === envs.list.length - 1} aria-label="Move down"><Icon name="down" size={13} /></button>
+                {/if}
+              </td>
+              <td><span class="row"><span class="dot" style="background:{e.color || 'var(--text-3)'}"></span><b>{e.name}</b></span></td>
+              <td><input type="color" value={e.color || '#888888'} disabled={!can('admin')} onchange={(ev) => patchEnv(e.name, { color: ev.currentTarget.value })} /></td>
+              <td><label class="check"><input type="checkbox" checked={e.protected} disabled={!can('admin')} onchange={(ev) => toggleProtected(e.name, ev.currentTarget.checked)} /> {e.protected ? 'reason required' : 'no'}</label></td>
+              <td class="faint small">{e.configs} config{e.configs === 1 ? '' : 's'} · {e.collections} collection{e.collections === 1 ? '' : 's'}</td>
+              <td style="text-align:right" class="nowrap">
+                {#if can('admin')}
+                  <button class="btn sm" onclick={() => renameEnv(e.name)}><Icon name="edit" size={13} /> Rename</button>
+                  <button class="btn sm danger" onclick={() => deleteEnv(e.name, e.protected)}><Icon name="trash" size={13} /></button>
+                {/if}
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+    {#if can('admin')}
+      <form class="card row wrap" style="margin-top:14px" onsubmit={createEnv}>
+        <b>New environment</b>
+        <input class="input mono" placeholder="name (e.g. test, eu-prod)" bind:value={newEnv.name} required pattern="[a-z0-9][a-z0-9\-]*" />
+        <input type="color" bind:value={newEnv.color} />
+        <label class="check"><input type="checkbox" bind:checked={newEnv.protected} /> Protected</label>
+        <button class="btn primary"><Icon name="plus" /> Create</button>
+      </form>
+      <p class="faint small">Protected environments require a reason for every change; it is recorded in the audit log. IP allow-lists per environment come in milestone 3.</p>
+    {/if}
+
+  {:else if tab === 'access'}
+    {#if can('admin')}
+      <section style="margin-bottom:24px">
+        <div class="row" style="margin-bottom:8px">
+          <h2 style="margin:0">Services</h2>
+          <span class="faint small">Machine identities for your microservices. They authenticate with tokens (mTLS certificates in milestone 2).</span>
+          <button class="btn primary right" onclick={() => openSvc('service')}><Icon name="plus" /> New service</button>
+        </div>
+        <div class="card flush">
+          <table class="t">
+            <thead><tr><th>Name</th><th>Access</th><th>Tokens</th><th></th></tr></thead>
+            <tbody>
+              {#each services as p (p.id)}
+                <tr>
+                  <td><Icon name="bot" size={14} /> <b>{p.name}</b> {#if p.disabled}<span class="badge err">disabled</span>{/if}</td>
+                  <td>{#each p.bindings as b}<span class="badge">{b.role} @ <code>{b.scope}</code></span> {/each}</td>
+                  <td class="faint">{tokens.filter((t) => t.principal_id === p.id).length}</td>
+                  <td class="nowrap" style="text-align:right">
+                    <button class="btn sm" onclick={() => openTok(p.id, `${p.name}-token`)}><Icon name="key" size={13} /> New token</button>
+                    <button class="btn sm" onclick={() => togglePrincipal(p)}>{p.disabled ? 'Enable' : 'Disable'}</button>
+                    <button class="btn sm danger" onclick={() => deletePrincipal(p)}><Icon name="trash" size={13} /></button>
+                  </td>
+                </tr>
+              {:else}
+                <tr><td colspan="4" class="faint" style="padding:16px">No services yet. Create one per microservice, e.g. <code>billing</code> with access to <code>env/prod/**</code>.</td></tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    {/if}
+
+    <section style="margin-bottom:24px">
+      <div class="row" style="margin-bottom:8px">
+        <h2 style="margin:0">API tokens</h2>
+        <button class="btn right" onclick={() => openTok()}><Icon name="plus" /> Personal token</button>
+      </div>
+      <div class="card flush">
+        <table class="t">
+          <thead><tr><th>Name</th><th>Belongs to</th><th>Scopes</th><th>Expires</th><th>Last used</th><th></th></tr></thead>
+          <tbody>
+            {#each tokens as t (t.id)}
+              <tr>
+                <td><b>{t.name}</b> <span class="faint small mono">{t.id}</span></td>
+                <td>{t.principal_name}</td>
+                <td>{#each t.scopes as s}<span class="badge"><code>{s}</code></span> {:else}<span class="faint small">all of {t.principal_name}'s access</span>{/each}</td>
+                <td class="small">{t.expires_at ? new Date(t.expires_at).toLocaleDateString() : 'never'}</td>
+                <td class="faint small">{ago(t.last_used_at)}</td>
+                <td style="text-align:right"><button class="btn sm danger" onclick={() => revoke(t)}>Revoke</button></td>
+              </tr>
+            {:else}
+              <tr><td colspan="6" class="faint" style="padding:16px">No tokens.</td></tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    {#if can('admin')}
+      <section>
+        <div class="row" style="margin-bottom:8px">
+          <h2 style="margin:0">Users</h2>
+          <span class="faint small">Only needed when someone else joins you. Sign-in with your own OAuth/OIDC server arrives in milestone 3.</span>
+          <button class="btn right" onclick={() => openSvc('user')}><Icon name="plus" /> Add user</button>
+        </div>
+        <div class="card flush">
+          <table class="t">
+            <tbody>
+              {#each users as p (p.id)}
+                <tr>
+                  <td><Icon name="user" size={14} /> <b>{p.name}</b> {#if p.id === session.me?.principal.id}<span class="badge accent">you</span>{/if} {#if p.disabled}<span class="badge err">disabled</span>{/if}</td>
+                  <td>{#each p.bindings as b}<span class="badge">{b.role} @ <code>{b.scope}</code></span> {/each}</td>
+                  <td style="text-align:right" class="nowrap">
+                    {#if p.id !== session.me?.principal.id}
+                      <button class="btn sm" onclick={() => togglePrincipal(p)}>{p.disabled ? 'Enable' : 'Disable'}</button>
+                      <button class="btn sm danger" onclick={() => deletePrincipal(p)}><Icon name="trash" size={13} /></button>
+                    {/if}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    {/if}
+
+  {:else if tab === 'audit' && as}
+    <form class="card" onsubmit={saveAudit} style="max-width:720px">
+      <div class="form-grid">
+        <label class="field">Service reads
+          <select class="input" bind:value={as.reads} disabled={!can('admin')}>
+            <option value="sampled">Sampled (recommended)</option>
+            <option value="all">Log every read</option>
+            <option value="none">Don't log reads</option>
+          </select>
+          <span class="hint">Writes, sign-ins, denials and secret reveals are always logged.</span>
+        </label>
+        <label class="field">Sample window
+          <input class="input" bind:value={as.read_sample_window} disabled={!can('admin') || as.reads !== 'sampled'} />
+          <span class="hint">First read per service + resource in each window is logged, plus a count of the rest.</span>
+        </label>
+        <label class="field">Keep events for
+          <input class="input" bind:value={as.retention_events} disabled={!can('admin')} />
+          <span class="hint">e.g. 365d · 0 = forever</span>
+        </label>
+        <label class="field">Keep reads for
+          <input class="input" bind:value={as.retention_reads} disabled={!can('admin')} />
+          <span class="hint">e.g. 30d · 0 = forever</span>
+        </label>
+        <label class="field">Max rows
+          <input class="input" type="number" min="0" bind:value={as.max_rows} disabled={!can('admin')} />
+          <span class="hint">0 = no cap. Oldest reads go first, then events.</span>
+        </label>
+      </div>
+      {#if can('admin')}
+        <div class="row" style="margin-top:14px">
+          <button class="btn primary">Save</button>
+          <button type="button" class="btn" onclick={pruneNow}>Apply retention now</button>
+          <a class="right small" href="/audit" use:link>Open audit log →</a>
+        </div>
+      {/if}
+    </form>
+    <p class="faint small" style="max-width:720px">
+      Pruning keeps the hash chain verifiable: before old rows are deleted, the hash of the last deleted row is stored as the new starting
+      point. Old rows run hourly; export them first (<code>stream: file:…</code> in <code>ceci.yaml</code>) if you need to keep them longer.
+    </p>
+
+  {:else if tab === 'account'}
+    <div class="grid cols-3" style="align-items:start">
+      <form class="card col" onsubmit={changePw}>
+        <h2>Change password</h2>
+        <label class="field">Current <input class="input" type="password" bind:value={pw.current} autocomplete="current-password" required /></label>
+        <label class="field">New <input class="input" type="password" bind:value={pw.next} autocomplete="new-password" minlength="10" required /></label>
+        <label class="field">Repeat <input class="input" type="password" bind:value={pw.repeat} autocomplete="new-password" required /></label>
+        <button class="btn primary">Change password</button>
+      </form>
+      <div class="card col">
+        <h2>Appearance</h2>
+        <button class="btn" onclick={toggleTheme}><Icon name={ui.theme === 'dark' ? 'sun' : 'moon'} /> Switch to {ui.theme === 'dark' ? 'light' : 'dark'}</button>
+        <p class="faint small" style="margin:0">Tip: install CECI as an app from your browser's menu for its own window.</p>
+      </div>
+      <div class="card col">
+        <h2>You</h2>
+        <div><b>{session.me?.principal.name}</b> <span class="faint small">({session.me?.principal.kind})</span></div>
+        {#each session.me?.principal.bindings ?? [] as b}<span class="badge">{b.role} @ <code>{b.scope}</code></span>{/each}
+      </div>
+    </div>
+
+  {:else if tab === 'about'}
+    <div class="card" style="max-width:640px">
+      <table class="t">
+        <tbody>
+          <tr><td class="faint">Version</td><td class="mono">{info?.version}</td></tr>
+          <tr><td class="faint">Uptime</td><td>{info ? Math.floor(info.uptime_s / 3600) + 'h ' + Math.floor((info.uptime_s % 3600) / 60) + 'm' : ''}</td></tr>
+          <tr><td class="faint">TLS</td><td>{info?.tls ? 'enabled' : 'off (use a TLS reverse proxy or set tls.cert_file)'}</td></tr>
+          {#if info?.master_key_id}<tr><td class="faint">Master key ID</td><td class="mono">{info.master_key_id}</td></tr>{/if}
+          {#if info?.data_dir}<tr><td class="faint">Data directory</td><td class="mono">{info.data_dir}</td></tr>{/if}
+          {#if info?.db_bytes}<tr><td class="faint">Database size</td><td>{bytes(info.db_bytes)}</td></tr>{/if}
+          <tr><td class="faint">Runtime</td><td class="mono">{info?.go}</td></tr>
+        </tbody>
+      </table>
+    </div>
+  {/if}
+</div>
+
+{#if svcOpen}
+  <Modal title={svc.kind === 'service' ? 'New service' : 'Add user'} onclose={() => (svcOpen = false)}>
+    <form id="svcform" class="form-grid" onsubmit={createPrincipal}>
+      <label class="field full">Name <input class="input mono" bind:value={svc.name} required placeholder={svc.kind === 'service' ? 'billing' : 'alice'} /></label>
+      {#if svc.kind === 'user'}
+        <label class="field full">Password <input class="input" type="password" bind:value={svc.password} minlength="10" required /></label>
+      {/if}
+      <label class="field">Role
+        <select class="input" bind:value={svc.role}>
+          {#if svc.kind === 'service'}<option value="service">service (read & write data)</option>{/if}
+          <option value="viewer">viewer (read, secrets masked)</option>
+          <option value="editor">editor (read, write)</option>
+          <option value="admin">admin</option>
+          {#if session.me?.can.owner && svc.kind === 'user'}<option value="owner">owner</option>{/if}
+          <option value="auditor">auditor (audit log only)</option>
+        </select>
+      </label>
+      <label class="field">Scope
+        <select class="input" bind:value={svc.scope}>
+          <option value="*">Everything</option>
+          {#each envs.list as e}<option value="env/{e.name}/**">Only {e.name}</option>{/each}
+        </select>
+        <span class="hint">Narrow further with token scopes.</span>
+      </label>
+    </form>
+    {#snippet footer()}
+      <button class="btn" onclick={() => (svcOpen = false)}>Cancel</button>
+      <button class="btn primary" form="svcform">Create</button>
+    {/snippet}
+  </Modal>
+{/if}
+
+{#if tokOpen}
+  <Modal title="New API token" onclose={() => (tokOpen = false)}>
+    <form id="tokform" class="form-grid" onsubmit={createTok}>
+      {#if can('admin')}
+        <label class="field full">For
+          <select class="input" bind:value={tok.principal_id}>
+            {#each principals as p}<option value={p.id}>{p.kind === 'service' ? '⚙' : '👤'} {p.name}</option>{/each}
+          </select>
+        </label>
+      {/if}
+      <label class="field">Name <input class="input" bind:value={tok.name} placeholder="deploy-server" required /></label>
+      <label class="field">Expires after <input class="input" bind:value={tok.ttl} placeholder="never (or 90d)" /></label>
+      <label class="field full">Scopes (optional)
+        <input class="input mono" bind:value={tok.scopes} placeholder="env/prod/config/**:reveal env/prod/kv/**:read" />
+        <span class="hint">Narrow the token below its owner's access. Format <code>glob:perm</code>; perms: read, reveal, write, admin, audit.</span>
+      </label>
+    </form>
+    {#snippet footer()}
+      <button class="btn" onclick={() => (tokOpen = false)}>Cancel</button>
+      <button class="btn primary" form="tokform">Create token</button>
+    {/snippet}
+  </Modal>
+{/if}
+
+{#if issued}
+  <Modal title="Token created" onclose={() => (issued = null)} width={640}>
+    <p class="muted" style="margin-top:0">Copy it now. CECI stores only a hash, so it can't be shown again.</p>
+    <div class="row">
+      <input class="input mono grow" readonly value={issued.token} />
+      <button class="btn primary" onclick={async () => toast((await copy(issued!.token)) ? 'Copied' : 'Copy failed', 'info')}><Icon name="copy" /> Copy</button>
+    </div>
+    <h3 style="margin-top:16px">Example</h3>
+    <pre class="code-block">{example}</pre>
+    {#snippet footer()}<button class="btn primary" onclick={() => (issued = null)}>Done</button>{/snippet}
+  </Modal>
+{/if}

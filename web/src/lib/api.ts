@@ -1,0 +1,84 @@
+// Thin client for the CECI REST API (same API that services use).
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+let csrf = '';
+let onUnauthorized: () => void = () => {};
+
+export function setCsrf(token: string) {
+  csrf = token;
+}
+export function setUnauthorizedHandler(fn: () => void) {
+  onUnauthorized = fn;
+}
+
+type Opts = { headers?: Record<string, string>; raw?: boolean };
+
+async function request<T = any>(method: string, path: string, body?: unknown, opts: Opts = {}): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json', ...opts.headers };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (method !== 'GET' && csrf) headers['X-CSRF-Token'] = csrf;
+  const res = await fetch(path, {
+    method,
+    headers,
+    credentials: 'same-origin',
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (res.status === 401 && !path.startsWith('/v1/auth/login')) {
+    onUnauthorized();
+  }
+  if (!res.ok) {
+    let msg = res.statusText;
+    try {
+      const p = await res.json();
+      msg = p.detail || p.title || msg;
+    } catch {
+      /* not json */
+    }
+    throw new ApiError(res.status, msg);
+  }
+  if (opts.raw) return (await res.text()) as T;
+  if (res.status === 204) return undefined as T;
+  const etag = res.headers.get('ETag');
+  const data = await res.json();
+  if (etag && data && typeof data === 'object' && !Array.isArray(data)) {
+    Object.defineProperty(data, '_etag', { value: etag, enumerable: false });
+  }
+  return data as T;
+}
+
+export const api = {
+  get: <T = any>(p: string, o?: Opts) => request<T>('GET', p, undefined, o),
+  post: <T = any>(p: string, b?: unknown, o?: Opts) => request<T>('POST', p, b ?? {}, o),
+  put: <T = any>(p: string, b?: unknown, o?: Opts) => request<T>('PUT', p, b, o),
+  patch: <T = any>(p: string, b?: unknown, o?: Opts) => request<T>('PATCH', p, b, o),
+  del: <T = any>(p: string, o?: Opts) => request<T>('DELETE', p, undefined, o),
+};
+
+export const enc = encodeURIComponent;
+export const q = (params: Record<string, string | number | undefined | null>) => {
+  const u = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') u.set(k, String(v));
+  const s = u.toString();
+  return s ? '?' + s : '';
+};
+
+// ---- types ----
+export type Binding = { role: string; scope: string };
+export type Principal = { id: number; kind: string; name: string; display_name: string; auth_method: string; bindings: Binding[] };
+export type Me = { principal: Principal; csrf?: string; can: Record<string, boolean> };
+export type Env = { id: number; name: string; color: string; protected: boolean; position: number; created_at: number; configs: number; collections: number };
+export type ConfigFile = { id: number; env: string; name: string; format: string; secret_keys: string[]; head_version: number; size: number; sha256: string; created_at: number; updated_at: number; updated_by: string };
+export type ConfigVersion = { version: number; sha256: string; size: number; author: string; message: string; created_at: number };
+export type Collection = { id: number; env: string; name: string; mode: 'persistent' | 'expiring' | 'mixed'; default_ttl: string; max_ttl: string; value_type: 'json' | 'string' | 'bytes'; encrypted: boolean; audit_reads: string; description: string; created_at: number; keys: number };
+export type Item = { key: string; value?: any; rev: number; labels: Record<string, string>; owner: string; expires_at: number | null; created_at: number; updated_at: number };
+export type AuditEvent = { id: number; ts: number; class: string; request_id: string; actor_id: number; actor_name: string; actor_kind: string; auth_method: string; ip: string; user_agent: string; action: string; resource: string; env: string; outcome: string; reason: string; detail?: Record<string, any>; count: number; prev_hash: string; hash: string };
+export type AuditSettings = { reads: string; read_sample_window: string; retention_events: string; retention_reads: string; max_rows: number };
+export type PrincipalInfo = { id: number; kind: string; name: string; display_name: string; disabled: boolean; created_at: number; bindings: Binding[]; has_password: boolean };
+export type TokenInfo = { id: string; principal_id: number; principal_name: string; name: string; scopes: string[]; expires_at: number | null; last_used_at: number | null; created_at: number };

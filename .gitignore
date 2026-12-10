@@ -1,0 +1,12 @@
+/bin/
+/dist/
+/data/
+/ceci.yaml
+*.db
+*.db-wal
+*.db-shm
+master.key
+initial-admin-password
+web/node_modules/
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep

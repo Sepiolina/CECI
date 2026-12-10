@@ -1,0 +1,670 @@
+# CECI — Design Document
+
+**C**ertificate · **E**nvironment · **C**ollections · kv **I**nterface
+A self-hosted, single-binary, minimalist control plane for configs, KV data and certificates.
+
+Status: v0.2 · 2026-12-10 · milestone 1 implemented (see README)
+
+---
+
+## 1. Goals and non-goals
+
+### Goals
+1. **One binary, one SQLite file.** No external services required. `./ceci serve` and it works.
+2. **Environment configs**: store `.env`, YAML, JSON, TOML and other config files per environment, versioned, and **compare them side by side** (env vs env, version vs version).
+3. **Network locking**: choose which IPs/CIDRs can reach each environment (prod, test, staging…), and optionally map caller IPs to an environment automatically.
+4. **KV collections**: expiring (TTL) and non-expiring collections with full CRUD over REST, plus optional **row-level security**.
+5. **Auth**: built-in users *or* any OIDC/OAuth2 server you run (Keycloak, Authentik, Zitadel, Dex, Authelia…). API tokens and mTLS client certificates for machines.
+6. **Audit**: every action logged, tamper-evident, traceable by request ID across services.
+7. **Certificates**: upload and track external certificates (expiry alerts), run an **internal CA**, issue certs to services, and **inject** them into microservices on the same host.
+8. **mTLS bootstrap**: download a CECI-issued client cert bundle from the web UI (or enroll by token) so services talk to CECI over mTLS.
+9. **Easy distribution**: release binaries, `install.sh`, pm2 ecosystem file, systemd unit, Docker image.
+
+### Non-goals (v1)
+- Clustering / multi-node consensus. (Single node; replicate with Litestream if needed.)
+- Being a public ACME CA. (The internal CA is for internal mTLS. ACME *client* for public certs is a later option.)
+- Replacing a full secrets engine like Vault (dynamic DB creds, transit encryption, etc.).
+
+---
+
+## 2. Technology choices
+
+| Concern | Choice | Why |
+|---|---|---|
+| Language | **Go** | Static single binary, cross-compiles easily, the standard library has full X.509/TLS/mTLS support, `embed` puts the UI inside the binary. |
+| SQLite driver | `modernc.org/sqlite` (pure Go) | No CGO, so `GOOS/GOARCH` cross-builds just work. (Use `mattn/go-sqlite3` only if you need maximum speed.) |
+| HTTP | `net/http` + `chi` router | Small and has no magic. |
+| UI | **Single-page app: Svelte 5 + Vite + TypeScript**, built to static files and embedded with `embed.FS`. **CodeMirror 6** (editor + merge view), loaded lazily on the config pages. | App-like feel with small bundles (about 200–300 KB gzipped). Node is needed only at build time; the shipped binary is still single and self-contained. |
+| Policy language | **CEL** (`google/cel-go`) | Safe, fast, non-Turing-complete expressions for RLS and IP rules. |
+| OIDC | `coreos/go-oidc` + `golang.org/x/oauth2` | Standard. |
+| Password hashing | argon2id | Current best practice. |
+| Encryption at rest | AES-256-GCM, envelope encryption | See §9. |
+| Release | GoReleaser | Binaries, checksums, Docker image and packages from one config. |
+
+---
+
+## 3. Architecture
+
+```
+                        ┌──────────────────────────── ceci (single binary) ───────────────────────────┐
+ Browser ──HTTPS──────▶ │  Listener :8443  (TLS, client cert OPTIONAL: VerifyClientCertIfGiven)       │
+ Service ──mTLS───────▶ │     │                                                                       │
+ CLI/curl ──token─────▶ │     ▼                                                                       │
+                        │  Middleware chain:                                                          │
+ Local svc ──unix sock─▶│   RequestID/traceparent → RealIP(trusted proxies) → IP Policy → AuthN       │
+   (/run/ceci.sock,     │   (session | bearer token | client cert | OIDC) → AuthZ (RBAC + CEL RLS)    │
+    SO_PEERCRED)        │   → Audit writer                                                            │
+                        │     │                                                                       │
+                        │     ▼                                                                       │
+                        │  ┌──────────┐ ┌───────────┐ ┌───────────┐ ┌──────────┐ ┌─────────────────┐  │
+                        │  │ Configs  │ │ KV Colls  │ │ PKI / CA  │ │ Identity │ │ Audit / Events  │  │
+                        │  └────┬─────┘ └────┬──────┘ └────┬──────┘ └────┬─────┘ └───────┬─────────┘  │
+                        │       └────────────┴──── Crypto (envelope enc) ─┴───────────────┘            │
+                        │                              │                                               │
+                        │                   SQLite (WAL) ceci.db  ◀── backup / Litestream             │
+                        │                                                                              │
+                        │  Background workers: TTL sweeper · cert expiry scanner · renewer ·           │
+                        │                      file-sink writer · webhook notifier · backup            │
+                        └──────────────────────────────────────────────────────────────────────────────┘
+                                   │ file sinks (/var/lib/ceci/out/<svc>/…) + reload hooks
+                                   ▼
+                         microservices on the same host (pm2 / systemd / docker)
+```
+
+**One port, two modes.** The HTTPS listener *asks for* a client certificate but does not *require* one. Browsers sign in with sessions/OIDC; services present a CECI-issued cert. Per-route and per-environment policy can then *require* mTLS (for example "prod configs only over mTLS").
+
+**Unix socket** (`/run/ceci/ceci.sock`, mode 0660, group `ceci`): for microservices on the same host. Identity comes from `SO_PEERCRED` (uid/gid/pid) mapped to a service principal. No certificates are needed locally.
+
+---
+
+## 4. Domain model
+
+```
+Instance (single-tenant: one CECI per person/team; no workspaces)
+ ├── Environment  (dev, test, staging, prod, … user-defined; color + protection flag)
+ │     ├── NetworkPolicy   (allowed CIDRs, require_mtls, auto-map CIDRs)
+ │     ├── ConfigFile      (name, format, versions[])
+ │     └── Collection      (KV; ttl policy; RLS policy)
+ ├── Certificate          (imported | issued; tracked expiry; bindings to services)
+ ├── CA                   (root + intermediate; internal)
+ ├── Principal            (user | service | group)
+ │     └── Credentials    (password, OIDC link, API token, client cert, unix uid)
+ ├── RoleBinding          (principal → role @ scope)
+ └── AuditEvent           (append-only, hash-chained)
+```
+
+A **resource path** names every object, and permissions and audit records use it:
+
+```
+env/prod/config/api.env
+env/prod/kv/sessions/user:123
+cert/api-gateway
+ca/internal
+```
+
+---
+
+## 5. Feature design
+
+### 5.1 Environment configs and side-by-side view
+
+- **ConfigFile**: `(env, name, format)`, for example `prod / api.env / dotenv`.
+- Every save creates an immutable **version** (content, author, message, sha256). Rollback creates a new version that copies an old one.
+- **Parsing**: dotenv, JSON, YAML and TOML are parsed into a flat key map so the diff can be *semantic*, not only textual:
+  - **Text diff**: CodeMirror merge view, 2 or 3 columns (for example dev | staging | prod).
+  - **Key matrix**: rows = keys, columns = environments, with cells flagged as `missing`, `differs` or `same`. This is the most useful view for catching "forgot to add `REDIS_URL` in prod".
+- **Secret masking**: keys that match patterns (`*_KEY`, `*_SECRET`, `*PASSWORD*`, `*_TOKEN`) or are marked secret are shown as `••••` until the user clicks reveal. A reveal is audited.
+- **Templates and references** (later): `${kv:prod/feature-flags/new_ui}` or `${cert:api-gateway.fingerprint}`, resolved at fetch time.
+- **Output formats**: `GET .../config/api.env?format=dotenv|json|yaml|export` so the same data can feed `source <(curl …)` or a JSON loader.
+- **Protected environments** (prod): edits need a `reason` field and can optionally require a second approver (four-eyes). Both are recorded in the audit log.
+
+### 5.2 IP choose / lock per environment
+
+Each environment has a `NetworkPolicy`:
+
+```yaml
+environment: prod
+allow_cidrs: [10.0.1.0/24, 203.0.113.7/32]   # empty = no IP restriction
+deny_cidrs:  []
+require_mtls: true                            # prod reads only with a client cert
+auto_map_cidrs: [10.0.1.0/24]                 # callers from here default to env=prod
+ui_allow_cidrs: [192.168.1.0/24]              # who may open prod in the web UI
+```
+
+- **Lock**: the request is rejected (403, audited as `ip_denied`) before authentication if the client IP is not allowed for the target environment.
+- **Auto-map**: `GET /v1/config/api.env` (no env in the path) resolves the environment from the caller IP. A service then needs no `ENV=prod` variable; where it runs decides its environment. An explicit env in the path always wins and is still checked against `allow_cidrs`.
+- **Real client IP**: `X-Forwarded-For` / `X-Real-IP` are honoured **only** from `trusted_proxies` CIDRs in CECI's own config. Otherwise the socket peer address is used.
+- **Global listener control**: `listen: 127.0.0.1:8443` vs `0.0.0.0:8443`, plus a separate optional admin listener bound to a management interface.
+- Optional **CEL rule** for advanced cases: `ip in cidr("10.0.0.0/8") && principal.kind == "service"`.
+- An IP is a weak identity. The UI shows a hint suggesting `require_mtls` together with any IP lock on prod.
+
+### 5.3 KV collections
+
+A **collection** lives in an environment and has a type:
+
+| Setting | Values |
+|---|---|
+| `mode` | `persistent` (no expiry) · `expiring` (every key has a TTL) · `mixed` (optional per-key TTL) |
+| `default_ttl` | for example `1h` (expiring/mixed) |
+| `max_ttl` | upper bound clients cannot exceed |
+| `value_type` | `json` (validated) · `string` · `bytes` (base64 over the API) |
+| `schema` | optional JSON Schema that values must match |
+| `encrypted` | encrypt values at rest (default on) |
+| `rls` | `off` · `on` with a CEL policy (see §6.3) |
+| `max_value_size` | default 1 MiB |
+
+**Semantics**
+- Every row has `rev` (a monotonic integer) returned as an `ETag`. `If-Match` gives optimistic concurrency, and `If-None-Match: *` gives create-only (a simple distributed lock primitive).
+- **Expiry**: reads check `expires_at` *lazily* (an expired key = 404 immediately), and a background sweeper deletes expired rows in batches every N seconds. Deletions by expiry are counted, not audited one by one (to avoid audit spam), unless the collection sets `audit_expiry: true`.
+- **TTL ops**: `PATCH` with `{"ttl":"30m"}` to extend, `{"ttl":null}` to make it persistent (mixed mode only).
+- **Listing**: prefix scan (`?prefix=user:`), cursor pagination, `?labels=team=payments`.
+- **Atomic ops** (small but useful): `POST .../incr`, compare-and-swap via `If-Match`, and a batch endpoint (`POST .../_batch`) that runs inside one SQLite transaction.
+- **Watch** (later): `GET .../kv?watch=1` as Server-Sent Events, fed from an in-process change bus.
+
+### 5.4 Certificates
+
+**Two sources, one inventory.**
+
+1. **Imported**: upload a PEM/PFX (cert, chain, optional private key). CECI parses subject, SANs, issuer, serial, fingerprints (SHA-256), key type and `NotBefore`/`NotAfter`, then validates the chain. It is useful just for **tracking** (for example the public Let's Encrypt cert of your website, with no key uploaded).
+2. **Issued** by the **internal CA**:
+   - `ceci init` creates a **root CA** and an **intermediate CA**. Both keys stay on the server, encrypted with the master key, so issuing a cert is one click and needs no extra step. The intermediate signs all leaf certs and can be replaced on its own (`ceci ca rotate-intermediate`) without re-trusting anything. Optional hardening for later: `ceci ca export-root` → store it offline → `ceci ca remove-root-key`.
+   - Profiles: `server`, `client`, `server+client`, with default lifetimes (for example 90 days, or 24 hours for agent-renewed certs).
+   - Identity is encoded in a SAN URI: `ceci://<workspace>/svc/<name>` (SPIFFE-style). That URI *is* the service principal when it connects over mTLS.
+   - Revocation: a CRL served at `/pki/crl.pem`, plus an internal deny-list checked on every mTLS handshake (`VerifyPeerCertificate`), so revocation takes effect immediately for CECI itself.
+
+**Expiry tracking**
+- The dashboard groups certs as `expired` · `< 7 d` · `< 30 d` · `ok`, with colour bands.
+- Notifier: webhook (Slack/Discord/ntfy/generic JSON), optional SMTP, and Prometheus metric `ceci_cert_expiry_seconds{name=…}`.
+- Auto-renew for issued certs at 2/3 of their lifetime when a binding exists (see injection).
+
+**Injection to microservices on the same server.** A cert can have one or more **bindings**:
+
+| Binding type | How it works |
+|---|---|
+| **File sink** | CECI writes `cert.pem`, `key.pem`, `chain.pem`, `ca.pem` (and optionally a `.p12`) to `/var/lib/ceci/out/<svc>/` with chosen owner/mode (`0640 svc:svc`). It writes atomically (temp file + rename), then runs a **reload hook**: `pm2 reload api`, `systemctl reload nginx`, `kill -HUP <pidfile>`, or a webhook. |
+| **Unix socket API** | `GET /v1/certs/api-gateway/bundle` over `/run/ceci/ceci.sock`; the peer uid must be bound to that service. |
+| **`ceci run`** | `ceci run --svc api --env prod -- node server.js` fetches config and certs, writes certs to a private tmpfs dir, exports `CECI_TLS_CERT=…/cert.pem` etc. and the config vars, then `exec`s the command. Works naturally inside pm2. |
+| **`ceci agent`** | A small sidecar mode of the same binary on another host: holds its mTLS identity, renews before expiry and maintains file sinks locally. |
+
+### 5.5 mTLS bootstrap: getting your own cert from CECI
+
+Two paths. The UI offers both on the "Services → Add service" screen.
+
+**A. Download bundle (simplest)**
+1. Admin creates service `billing` → *Issue client certificate*.
+2. CECI generates the key pair server-side and offers a **one-time download** (link valid for 10 minutes, single use), containing:
+   ```
+   billing/
+     cert.pem  key.pem  ca.pem  bundle.p12 (random password shown once)
+     README.md            # connection snippets
+     examples/curl.sh  node.js  go.go  python.py  nginx.conf
+   ```
+3. CECI stores only the cert and *not* the private key after the download (configurable). This is audited as `cert.issue` + `cert.download`.
+
+Both paths are allowed in every environment. Path A is the default in the UI because it is the most convenient; path B is one click away for when you want the key to never travel.
+
+**B. Enrollment token (key never leaves the service host; recommended for prod)**
+1. Admin creates service `billing` → *Create enrollment token* (single use, TTL 15 min, bound to optional CIDR).
+2. On the service host:
+   ```bash
+   ceci enroll --server https://ceci.internal:8443 --token ENR-xxxx --out /etc/billing/tls
+   ```
+   This generates the key locally, sends a CSR, receives the signed cert + CA, and pins the CA fingerprint printed by the UI (`--ca-fingerprint sha256:…`) to avoid trust-on-first-use.
+3. Optionally `ceci agent` keeps it renewed.
+
+**Calling CECI with the cert**
+```bash
+curl --cert cert.pem --key key.pem --cacert ca.pem \
+     https://ceci.internal:8443/v1/env/prod/config/billing.env?format=dotenv
+```
+
+CECI's own **server** certificate is issued by the same internal CA by default (or you can supply your own / use ACME later), so services only need `ca.pem` to trust it.
+
+---
+
+## 6. Identity and access
+
+### 6.1 Authentication methods
+
+| Method | For | Notes |
+|---|---|---|
+| Local users | humans | argon2id, optional TOTP, lockout after N failures. Default mode. |
+| **OIDC** | humans | Any provider. Configure `issuer`, `client_id`, `client_secret`, `scopes`, a `groups_claim` → CECI groups mapping, and an optional `allowed_domains`. JIT user provisioning. Local login can be disabled once OIDC works (keep a break-glass admin). |
+| API tokens | scripts, CI | `ceci_pat_<id>_<secret>`; only the argon2/sha256 hash is stored; scoped (`env/test/**:read`), expiring, IP-restrictable. |
+| mTLS client cert | services | Principal = SAN URI `ceci://…/svc/<name>`. |
+| Unix peer creds | local services | uid/gid → service principal mapping. |
+| OIDC **as resource server** (optional) | services that already hold tokens from your IdP | Validate the JWT `Bearer` against the IdP JWKS; map `sub`/`client_id` to a principal. |
+
+### 6.2 RBAC
+
+Built-in roles (custom roles possible later):
+
+| Role | Permissions |
+|---|---|
+| `owner` | everything, including CA and auth settings |
+| `admin` | manage envs, collections, certs, principals; not the root CA |
+| `editor` | read/write configs and KV |
+| `viewer` | read; secrets stay masked |
+| `service` | read configs; KV per binding; fetch own certs |
+| `auditor` | read audit log only |
+
+A **RoleBinding** is `(principal|group, role, scope)` where scope is a resource-path glob: `*`, `env/test/**`, `env/prod/kv/sessions`.
+
+### 6.3 Row-level security (optional per collection)
+
+Each KV row carries `owner_id` (principal that created it) and `labels` (a JSON map). When `rls: on`, the collection holds CEL policies per action:
+
+```yaml
+rls:
+  read:   'row.owner == principal.id || "ops" in principal.groups'
+  write:  'row.owner == principal.id'
+  delete: 'row.owner == principal.id || principal.role == "admin"'
+  create: 'request.labels.team in principal.groups'
+```
+
+Available CEL variables: `principal{id, kind, groups, role, attrs}`, `row{key, owner, labels, created_at, expires_at}`, `request{ip, env, method, labels}`, `now`.
+
+- **List queries**: RLS is applied as a post-filter with a page-fill loop. Two common policies (`owner-only` and `label-in-groups`) are recognised and pushed down into SQL `WHERE` for speed.
+- Policies are compiled once and cached. Evaluation errors **deny**.
+- A "test policy" panel in the UI lets an admin pick a principal + row and see allow/deny before saving.
+
+---
+
+## 7. Audit, logs and tracing
+
+- **Every request** gets a `request_id` (accepted from `X-Request-ID` if present) and supports W3C `traceparent`. Both are returned in response headers and stored with audit events, so calls can be followed across services.
+- **Audit events** (append-only table):
+  `id, ts, request_id, trace_id, actor_id, actor_kind, auth_method, ip, user_agent, action, resource, env, outcome (allow|deny|error), reason, diff_summary, prev_hash, hash`
+- **Tamper evidence**: `hash = SHA256(prev_hash || canonical_json(event))`. `ceci audit verify` walks the chain. Daily a signed "anchor" (the head hash signed with the CA key) is written, and it can optionally be pushed to an external webhook/file so truncation is detectable too.
+- **Secrets are never written to the log.** Config changes record changed *key names* and value hashes, not values.
+- **What gets logged** (keeps the log small):
+  | Event class | Default |
+  |---|---|
+  | Writes (create/update/delete), auth events, denials, settings changes, cert issue/revoke/download, secret reveals in the UI | **always** logged, one row each |
+  | Service reads (config fetch, KV get/list, cert bundle fetch) | **sampled**: the first read per *(principal, resource)* in each window (default 10 min) is logged, with a `count` of the reads that followed it. You still see who read what and roughly how often, without one row per request. |
+  | Denied reads | always logged (these matter) |
+  The sampling window and mode can be changed globally or per collection/config: `reads: sampled \| all \| none`.
+- **Two hash chains**, one per class (`event` and `read`), so each class can be pruned on its own retention
+  without breaking the other chain.
+- **Retention is configurable** (settings page or `ceci.yaml`), separately per class:
+  `audit.retention.events: 365d`, `audit.retention.reads: 30d`, plus an optional size cap `audit.max_rows`. A daily job deletes old rows in small batches.
+  - **Pruning vs the hash chain**: before deleting, the job writes a `checkpoint` event that records the hash of the last deleted row. `ceci audit verify` starts from the oldest checkpoint, so pruning old rows does not look like tampering.
+- **Export**: `ceci audit export --since 30d > audit.jsonl`, or stream as JSONL to stdout/a file for Loki/ELK if you want to keep more than the retention window elsewhere.
+- **App logs**: structured JSON (`log/slog`) to stdout, which suits pm2/journald.
+- **Metrics**: `/metrics` (Prometheus) — request counts and latency, KV ops, sweeper stats, cert expiry, auth failures.
+- **UI**: audit page filterable by actor, resource, env, outcome and request ID, with a "trace" view showing all events of one request ID or trace ID.
+
+---
+
+## 8. REST API (v1)
+
+All JSON. Errors use RFC 9457 `application/problem+json`. Base path `/v1`.
+
+```
+# Environments & network
+GET    /v1/envs
+POST   /v1/envs
+GET    /v1/envs/{env}
+PATCH  /v1/envs/{env}                       # incl. network policy
+DELETE /v1/envs/{env}
+
+# Configs
+GET    /v1/envs/{env}/configs
+PUT    /v1/envs/{env}/configs/{name}        # body: content, format, message
+GET    /v1/envs/{env}/configs/{name}        # ?format=raw|json|dotenv|yaml|export &version=N
+GET    /v1/envs/{env}/configs/{name}/versions
+POST   /v1/envs/{env}/configs/{name}/rollback   {"version": 7}
+GET    /v1/configs/{name}                   # env auto-resolved from caller IP
+GET    /v1/compare?name=api.env&envs=dev,staging,prod&mode=keys|text
+
+# KV collections
+GET    /v1/envs/{env}/collections
+POST   /v1/envs/{env}/collections
+PATCH  /v1/envs/{env}/collections/{coll}
+DELETE /v1/envs/{env}/collections/{coll}
+
+GET    /v1/envs/{env}/kv/{coll}             # ?prefix=&labels=&cursor=&limit=
+GET    /v1/envs/{env}/kv/{coll}/{key}       # ETag: "rev"
+PUT    /v1/envs/{env}/kv/{coll}/{key}       # {value, ttl?, labels?}  If-Match / If-None-Match
+PATCH  /v1/envs/{env}/kv/{coll}/{key}       # partial: ttl, labels, value
+DELETE /v1/envs/{env}/kv/{coll}/{key}       # If-Match
+POST   /v1/envs/{env}/kv/{coll}/{key}/incr  {"by": 1}
+POST   /v1/envs/{env}/kv/{coll}/_batch      # atomic list of ops
+
+# Certificates & PKI
+GET    /v1/certs                            # ?expiring_within=30d&source=imported|issued
+POST   /v1/certs/import                     # multipart: pem/pfx (+password)
+POST   /v1/certs/issue                      # {name, profile, sans[], ttl, service}
+GET    /v1/certs/{id}
+GET    /v1/certs/{id}/bundle                # ?format=pem|p12|zip (authz: owner service / admin)
+POST   /v1/certs/{id}/renew
+POST   /v1/certs/{id}/revoke
+PUT    /v1/certs/{id}/bindings              # file sinks / reload hooks
+POST   /v1/enroll                           # {token, csr} → cert + chain (no auth other than token)
+GET    /pki/ca.pem   /pki/crl.pem           # public
+
+# Identity
+GET/POST/PATCH/DELETE  /v1/principals ...
+POST   /v1/principals/{id}/tokens
+POST   /v1/services/{svc}/enrollment-tokens
+GET/POST/DELETE        /v1/rolebindings ...
+
+# Audit & ops
+GET    /v1/audit                            # ?actor=&resource=&request_id=&since=
+GET    /v1/audit/verify
+GET    /healthz  /readyz  /metrics
+```
+
+---
+
+## 9. Security of stored data
+
+- **Envelope encryption**: a **KEK** (master key) encrypts per-record **DEKs**; values are AES-256-GCM with the resource path as AAD, so ciphertext cannot be moved between rows.
+- **KEK source** (choose one in config):
+  `env:CECI_MASTER_KEY` · `file:/etc/ceci/master.key` (0400) · `passphrase` (prompt at start, argon2id-derived; sealed until unsealed) · later: TPM / cloud KMS.
+- **Encrypted**: config versions marked secret (default: all config content), KV values in `encrypted` collections, private keys (CA and leaf), OIDC client secret, webhook secrets.
+- **Not encrypted** (needed for queries): KV keys, labels, expiry, cert metadata.
+- **Key rotation**: `ceci rotate-kek` re-wraps DEKs only, which is fast.
+- **Hardening**: TLS 1.2+ (1.3 preferred), HSTS, CSRF tokens on UI forms, `SameSite=Strict` cookies, strict CSP (no inline scripts), per-IP and per-principal rate limits, login backoff.
+- **Backups**: `ceci backup --out ceci-2026-12-10.db` uses the SQLite online backup API, with an optional schedule and retention. Backups stay encrypted with the same KEK, so **back up the KEK separately**.
+
+---
+
+## 10. SQLite schema (core tables)
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+PRAGMA synchronous = NORMAL;
+
+CREATE TABLE environments (
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, color TEXT,
+  protected INTEGER NOT NULL DEFAULT 0,
+  network_policy TEXT NOT NULL DEFAULT '{}',          -- JSON
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE config_files (
+  id INTEGER PRIMARY KEY, env_id INTEGER NOT NULL REFERENCES environments(id),
+  name TEXT NOT NULL, format TEXT NOT NULL, secret_patterns TEXT,
+  head_version INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(env_id, name)
+);
+CREATE TABLE config_versions (
+  file_id INTEGER NOT NULL REFERENCES config_files(id), version INTEGER NOT NULL,
+  content BLOB NOT NULL, dek BLOB, sha256 TEXT NOT NULL,
+  author_id INTEGER, message TEXT, created_at INTEGER NOT NULL,
+  PRIMARY KEY(file_id, version)
+);
+
+CREATE TABLE collections (
+  id INTEGER PRIMARY KEY, env_id INTEGER NOT NULL REFERENCES environments(id),
+  name TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('persistent','expiring','mixed')),
+  default_ttl INTEGER, max_ttl INTEGER, value_type TEXT NOT NULL,
+  json_schema TEXT, encrypted INTEGER NOT NULL DEFAULT 1,
+  rls_policy TEXT, settings TEXT NOT NULL DEFAULT '{}',
+  UNIQUE(env_id, name)
+);
+CREATE TABLE kv (
+  coll_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+  key TEXT NOT NULL, value BLOB NOT NULL, dek BLOB,
+  rev INTEGER NOT NULL, owner_id INTEGER, labels TEXT NOT NULL DEFAULT '{}',
+  expires_at INTEGER,                                 -- NULL = never
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  PRIMARY KEY(coll_id, key)
+) WITHOUT ROWID;
+CREATE INDEX kv_expiry ON kv(expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX kv_owner  ON kv(coll_id, owner_id);
+
+CREATE TABLE certificates (
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+  source TEXT NOT NULL CHECK(source IN ('imported','issued','ca')),
+  service_id INTEGER, subject TEXT, sans TEXT, issuer TEXT, serial TEXT,
+  fingerprint_sha256 TEXT UNIQUE, not_before INTEGER, not_after INTEGER NOT NULL,
+  cert_pem TEXT NOT NULL, chain_pem TEXT, key_enc BLOB, dek BLOB,
+  revoked_at INTEGER, auto_renew INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX certs_expiry ON certificates(not_after);
+CREATE TABLE cert_bindings (
+  id INTEGER PRIMARY KEY, cert_id INTEGER NOT NULL REFERENCES certificates(id),
+  kind TEXT NOT NULL, config TEXT NOT NULL,           -- path, owner, mode, reload hook
+  last_applied_at INTEGER, last_error TEXT
+);
+
+CREATE TABLE principals (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('user','service','group')),
+  name TEXT UNIQUE NOT NULL, display_name TEXT, attrs TEXT NOT NULL DEFAULT '{}',
+  disabled INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+);
+CREATE TABLE credentials (
+  id INTEGER PRIMARY KEY, principal_id INTEGER NOT NULL REFERENCES principals(id),
+  kind TEXT NOT NULL,          -- password|totp|oidc|token|cert|unix_uid|enroll
+  lookup TEXT, secret_hash TEXT, scopes TEXT, allow_cidrs TEXT,
+  expires_at INTEGER, last_used_at INTEGER, UNIQUE(kind, lookup)
+);
+CREATE TABLE group_members (group_id INTEGER, member_id INTEGER, PRIMARY KEY(group_id, member_id));
+CREATE TABLE role_bindings (
+  id INTEGER PRIMARY KEY, principal_id INTEGER NOT NULL, role TEXT NOT NULL, scope TEXT NOT NULL
+);
+
+CREATE TABLE audit (
+  id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, request_id TEXT, trace_id TEXT,
+  actor_id INTEGER, actor_kind TEXT, auth_method TEXT, ip TEXT, user_agent TEXT,
+  action TEXT NOT NULL, resource TEXT, env TEXT, outcome TEXT NOT NULL,
+  reason TEXT, detail TEXT, prev_hash TEXT NOT NULL, hash TEXT NOT NULL
+);
+CREATE INDEX audit_ts ON audit(ts);
+CREATE INDEX audit_req ON audit(request_id);
+CREATE INDEX audit_resource ON audit(resource, ts);
+
+CREATE TABLE sessions (id TEXT PRIMARY KEY, principal_id INTEGER, csrf TEXT, ip TEXT, expires_at INTEGER);
+CREATE TABLE settings (k TEXT PRIMARY KEY, v TEXT);   -- schema_version, CA ids, OIDC config, ...
+```
+
+**Write path**: SQLite allows one writer, so all writes go through a single writer connection; reads use a pool of read-only connections. Audit inserts join the same transaction as the change they describe (a change and its record are stored together or not at all).
+
+---
+
+## 11. Web UI (single-page app)
+
+**Stack**: Svelte 5 + Vite + TypeScript, compiled to `web/dist` and embedded in the binary. The Go server serves `index.html` for every non-API path (client-side routing) and the hashed assets with long cache headers. The SPA uses the same `/v1` REST API as everyone else, so there is no hidden UI-only API.
+
+**App-like behaviour**
+- Instant navigation (client-side router), no full page reloads.
+- **Command palette** (`⌘K` / `Ctrl+K`): jump to any config, collection, key or cert; run actions ("issue cert for…", "compare api.env").
+- **Live updates** over Server-Sent Events (`/v1/events`): KV changes, TTL countdowns, new audit rows and cert renewals appear without refreshing.
+- Optimistic edits that roll back on a `409 Conflict` (ETag mismatch) with a "someone changed this" diff.
+- Keyboard shortcuts, dark/light theme, toasts with undo for deletes.
+- Installable as a **PWA** (opens in its own window like a desktop app).
+
+**Session security for the SPA**: an `HttpOnly`, `Secure`, `SameSite=Strict` session cookie plus a CSRF header on every mutating request; no tokens in `localStorage`.
+
+```
+┌ CECI ────────────────────────────────────── [env: ● prod ▾]  [⌘K search]  admin ▾ ┐
+│ Dashboard │ Configs │ Collections │ Certificates │ Services │ Audit │ Settings  │
+├───────────────────────────────────────────────────────────────────────────────────┤
+│ Configs › api.env                  Compare: [dev ✓] [staging ✓] [prod ✓]  Keys|Text │
+│ ┌──────────────┬───────────────┬────────────────┬─────────────────┐                 │
+│ │ KEY          │ dev           │ staging        │ prod            │                 │
+│ │ DATABASE_URL │ postgres://l… │ postgres://s…  │ ••••••• (reveal)│                 │
+│ │ REDIS_URL    │ redis://loc…  │ redis://stg…   │ ⚠ missing       │                 │
+│ │ LOG_LEVEL    │ debug         │ info           │ info            │                 │
+│ └──────────────┴───────────────┴────────────────┴─────────────────┘                 │
+└───────────────────────────────────────────────────────────────────────────────────┘
+```
+
+Pages:
+- **Dashboard**: expiring certs, recent changes, denied requests, KV collection sizes.
+- **Configs**: editor, version history, compare (key matrix or text merge view), copy key to other envs.
+- **Collections**: table browser with key/value/TTL/labels, inline edit, a "time left" column, an RLS policy editor with a test panel.
+- **Certificates**: inventory with expiry bands, import, issue, download bundle, bindings, revoke.
+- **Services**: service principals, enrollment tokens, issued certs, unix uid mappings, connection snippets.
+- **Audit**: filterable log, request/trace view, chain-verify button.
+- **Settings**: environments and network policies, auth (local/OIDC), notifications, backups, CA.
+
+Prod is always tinted (red top border) so you know which environment you are editing.
+
+---
+
+## 12. CLI (same binary)
+
+```
+ceci init                     # create db, KEK, CA, first admin, server cert
+ceci serve [--config ceci.yaml]
+ceci admin create-user | reset-password | disable-local-login
+ceci enroll --server URL --token T --out DIR [--ca-fingerprint sha256:…]
+ceci agent  --config agent.yaml           # renew certs + file sinks on remote hosts
+ceci run --svc NAME --env ENV -- CMD...   # inject config + certs, then exec
+ceci kv get|set|del|ls ENV/COLL/KEY
+ceci config get|put|diff ENV/NAME [ENV2]
+ceci cert ls --expiring 30d | import | issue | revoke
+ceci audit verify | export
+ceci backup --out FILE | restore FILE
+ceci rotate-kek
+ceci version
+```
+
+The client commands read `CECI_SERVER`, `CECI_TOKEN` or `CECI_CERT/CECI_KEY/CECI_CA` from the environment, or a profile file at `~/.config/ceci/config.yaml`.
+
+---
+
+## 13. Configuration file (`ceci.yaml`)
+
+```yaml
+data_dir: /var/lib/ceci
+listen: 0.0.0.0:8443
+unix_socket: /run/ceci/ceci.sock
+public_url: https://ceci.internal:8443
+trusted_proxies: [127.0.0.1/32]
+
+tls:
+  source: internal-ca            # internal-ca | files | acme (later)
+  # cert_file: /etc/ceci/tls/cert.pem
+  # key_file:  /etc/ceci/tls/key.pem
+  client_auth: optional          # optional | require
+
+master_key: file:/etc/ceci/master.key   # env:CECI_MASTER_KEY | passphrase
+
+auth:
+  local: { enabled: true, totp: optional }
+  oidc:
+    enabled: false
+    issuer: https://auth.example.com/realms/main
+    client_id: ceci
+    client_secret: env:CECI_OIDC_SECRET
+    scopes: [openid, profile, email, groups]
+    groups_claim: groups
+    group_role_map: { ceci-admins: admin, devs: editor }
+
+audit:
+  reads: sampled                 # sampled | all | none
+  read_sample_window: 10m
+  retention:
+    events: 365d                 # writes, auth, denials, reveals
+    reads: 30d                   # sampled service reads
+  max_rows: 0                    # 0 = no cap
+  stream: stdout                 # stdout | none | file:/var/log/ceci/audit.jsonl
+
+kv:
+  sweep_interval: 30s
+
+notify:
+  cert_expiry_days: [30, 7, 1]
+  webhooks: [ { url: env:CECI_WEBHOOK_URL, format: slack } ]
+
+backup:
+  schedule: "0 3 * * *"
+  keep: 14
+```
+
+Every key can also be set with an environment variable: `CECI_LISTEN`, `CECI_AUTH_OIDC_ISSUER`, …
+
+---
+
+## 14. Distribution
+
+**Release artifacts** (GoReleaser): `ceci_<ver>_{linux,darwin,windows}_{amd64,arm64}.tar.gz`, checksums, a cosign signature, `ghcr.io/<you>/ceci:<ver>` (distroless, ~15 MB), and `.deb`/`.rpm`.
+
+**`install.sh`**: detect OS/arch → download and verify checksum → `/usr/local/bin/ceci` → create the `ceci` user and `/var/lib/ceci` → optionally install the systemd unit or pm2 file → run `ceci init`.
+
+**pm2 — `ecosystem.config.js`**
+```js
+module.exports = {
+  apps: [{
+    name: "ceci",
+    script: "/usr/local/bin/ceci",
+    args: "serve --config /etc/ceci/ceci.yaml",
+    interpreter: "none",          // native binary, not node
+    exec_mode: "fork",            // single instance: SQLite has one writer
+    instances: 1,
+    autorestart: true,
+    max_restarts: 10,
+    kill_timeout: 10000,          // allow graceful shutdown + WAL checkpoint
+    env: { CECI_MASTER_KEY_FILE: "/etc/ceci/master.key" },
+  }]
+};
+```
+Services under pm2 use CECI like this:
+```js
+{ name: "billing", script: "ceci", interpreter: "none",
+  args: "run --svc billing --env prod -- node /srv/billing/server.js" }
+```
+
+**systemd** (`ceci.service`): `User=ceci`, `RuntimeDirectory=ceci`, `StateDirectory=ceci`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ExecReload=/bin/kill -HUP $MAINPID` (reloads config and TLS).
+
+**Docker**: `docker run -v ceci-data:/var/lib/ceci -p 8443:8443 -e CECI_MASTER_KEY=… ghcr.io/<you>/ceci`.
+
+**Graceful lifecycle**: SIGTERM → stop accepting → drain (10 s) → WAL checkpoint → exit. SIGHUP → reload config, TLS certs and OIDC settings without a restart.
+
+---
+
+## 15. Project layout
+
+```
+ceci/
+  cmd/ceci/main.go              # cobra-style subcommands
+  internal/
+    server/      # router, middleware (reqid, realip, ippolicy, authn, authz, audit)
+    store/       # sqlite, migrations (embedded .sql), writer queue
+    crypto/      # KEK/DEK envelope, argon2
+    configs/     # parse (dotenv/json/yaml/toml), diff, versions
+    kv/          # collections, ttl sweeper, rls
+    pki/         # CA, issue, import, CRL, renew, bindings/file sinks
+    identity/    # users, tokens, oidc, mtls, unix peercred, rbac
+    policy/      # CEL env + compile cache
+    audit/       # hash chain, export, verify
+    notify/      # webhooks, smtp
+    webui/       # embed.FS of web/dist + SPA fallback handler
+    agent/       # ceci agent / run / enroll client side
+  web/                          # Svelte 5 + Vite SPA (built into web/dist)
+    src/routes/  src/lib/api/  src/lib/components/
+  Makefile                      # make web && make build → single binary
+  migrations/
+  deploy/ ecosystem.config.js  ceci.service  install.sh  Dockerfile
+  .goreleaser.yaml
+```
+
+---
+
+## 16. Roadmap
+
+| Milestone | Scope |
+|---|---|
+| **M1: core** ✅ | `init`/`serve`, SQLite + migrations, envelope encryption, local auth + API tokens, environments, configs with versions + key-matrix compare, KV CRUD with TTL + sweeper, audit hash chain, minimal UI, pm2/systemd files. |
+| **M2: PKI and mTLS** | Internal CA, issue/import/track certs, expiry notifier, bundle download, `enroll`, mTLS auth, CRL/deny-list, file sinks + reload hooks, `ceci run`. |
+| **M3: access** | IP policies + auto-map, OIDC login + group mapping, RBAC scopes, RLS with CEL + test panel, protected envs / four-eyes. |
+| **M4: polish** | Text merge view, KV watch (SSE), `ceci agent`, Prometheus metrics, scheduled backups, GoReleaser + Docker + install script. |
+| Later | ACME client for public certs, config references `${kv:…}`, KMS/TPM KEK, Litestream guide, custom roles. |
+
+---
+
+## 17. Decisions
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | Multi-tenant? | **Single-tenant.** One instance, mostly one user. No workspaces. RBAC stays (it is what keeps *services* apart), but the first user is `owner` and the UI hides role management until a second person is added. |
+| 2 | Who creates a service's private key? | **Both ways allowed everywhere.** Download bundle (CECI creates the key, one-time link) is the default; enrollment token (the service creates its key) is available. |
+| 3 | Audit volume | **Sample reads**, always log writes/denials/reveals. **Retention is configurable**, separately for writes and reads, with an optional row cap (§7). |
+| 4 | Root CA | **Keep root + intermediate on the server**, encrypted, for one-click issuing. Offline root is an optional hardening step later. |
+| 5 | UI | **App-like SPA** (Svelte 5), embedded in the binary (§11). |
