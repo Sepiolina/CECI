@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -84,7 +85,7 @@ certs:
 			t.Errorf("missing %s", f)
 		}
 	}
-	if st, _ := os.Stat(filepath.Join(out, "key.pem")); st.Mode().Perm() != 0o600 {
+	if st, _ := os.Stat(filepath.Join(out, "key.pem")); runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 { // Windows has no mode bits
 		t.Errorf("key mode %v", st.Mode().Perm())
 	}
 	// Nothing changed: no download, no reload.
