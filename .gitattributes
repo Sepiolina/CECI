@@ -1,0 +1,7 @@
+# Check out text files with LF on every OS. Windows git otherwise converts them
+# to CRLF, which breaks go.mod detection and the shell scripts cecipack ships
+# (Windows .bat files get their CRLF when cecipack renders them).
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.woff2 binary
