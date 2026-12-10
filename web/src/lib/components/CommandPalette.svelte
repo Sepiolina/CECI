@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type Collection, type ConfigFile } from '../api';
+  import { api, type Cert, type Collection, type ConfigFile } from '../api';
   import { navigate } from '../router.svelte';
   import { can, toggleTheme, ui } from '../state.svelte';
   import Icon from './Icon.svelte';
@@ -11,6 +11,7 @@
   let sel = $state(0);
   let configs = $state<ConfigFile[]>([]);
   let colls = $state<Collection[]>([]);
+  let certs = $state<Cert[]>([]);
   // Focus synchronously on mount so keys typed right after Ctrl+K are not lost.
   const autofocus = (node: HTMLInputElement) => node.focus();
 
@@ -20,6 +21,7 @@
       sel = 0;
       api.get<ConfigFile[]>('/v1/configs').then((c) => (configs = c)).catch(() => {});
       api.get<Collection[]>('/v1/collections').then((c) => (colls = c)).catch(() => {});
+      api.get<Cert[]>('/v1/certs').then((c) => (certs = c.filter((x) => x.source !== 'ca'))).catch(() => {});
     }
   });
 
@@ -29,12 +31,17 @@
       { id: 'nav-configs', label: 'Configs', icon: 'file', run: () => navigate('/configs') },
       { id: 'nav-compare', label: 'Compare configs side by side', icon: 'columns', run: () => navigate('/compare') },
       { id: 'nav-colls', label: 'Collections', icon: 'db', run: () => navigate('/collections') },
+      { id: 'nav-certs', label: 'Certificates', icon: 'cert', run: () => navigate('/certificates') },
     ];
     if (can('audit')) out.push({ id: 'nav-audit', label: 'Audit log', icon: 'list', run: () => navigate('/audit') });
     out.push({ id: 'nav-settings', label: 'Settings', icon: 'cog', run: () => navigate('/settings') });
     if (can('admin')) {
       out.push({ id: 'nav-access', label: 'Create service token…', icon: 'key', run: () => navigate('/settings/access') });
       out.push({ id: 'nav-envs', label: 'Manage environments', icon: 'shield', run: () => navigate('/settings/environments') });
+      out.push({ id: 'cert-issue', label: 'Issue certificate…', icon: 'cert', run: () => navigate('/certificates?issue') });
+      out.push({ id: 'cert-import', label: 'Import certificate…', icon: 'upload', run: () => navigate('/certificates?import') });
+      out.push({ id: 'cert-enroll', label: 'Enroll a service (mTLS)…', icon: 'terminal', run: () => navigate('/certificates?enroll') });
+      out.push({ id: 'nav-notify', label: 'Expiry notifications', icon: 'bell', run: () => navigate('/settings/notifications') });
     }
     const names = new Set<string>();
     for (const c of configs) {
@@ -46,6 +53,9 @@
     }
     for (const c of colls) {
       out.push({ id: `col-${c.env}-${c.name}`, label: c.name, hint: `collection · ${c.env}`, icon: 'db', run: () => navigate(`/collections/${c.env}/${encodeURIComponent(c.name)}`) });
+    }
+    for (const c of certs) {
+      out.push({ id: `cert-${c.id}`, label: c.name, hint: `certificate · ${c.status === 'ok' ? 'valid' : c.status}`, icon: 'cert', run: () => navigate(`/certificates/${encodeURIComponent(c.name)}`) });
     }
     out.push({ id: 'theme', label: `Switch to ${ui.theme === 'dark' ? 'light' : 'dark'} theme`, icon: ui.theme === 'dark' ? 'sun' : 'moon', run: toggleTheme });
     out.push({ id: 'logout', label: 'Sign out', icon: 'logout', run: onlogout });

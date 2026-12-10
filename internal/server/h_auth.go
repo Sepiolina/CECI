@@ -131,7 +131,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"version": s.version, "uptime_s": int64(time.Since(s.started).Seconds()),
-		"go": runtime.Version(), "tls": s.cfg.TLS.CertFile != ""}
+		"go": runtime.Version(), "tls": s.cfg.TLS.CertFile != "" || s.cfg.TLS.Internal, "mtls_listen": s.cfg.MTLSListen}
 	if principal(r).CanAny(auth.PermAdmin) {
 		out["master_key_id"] = s.kr.ID()
 		out["data_dir"] = s.cfg.DataDir
@@ -147,14 +147,17 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	now := store.Now()
 	out := map[string]any{}
 	counts := map[string]string{
-		"envs":        "SELECT COUNT(*) FROM environments",
-		"configs":     "SELECT COUNT(*) FROM config_files",
-		"collections": "SELECT COUNT(*) FROM collections",
-		"keys":        "SELECT COUNT(*) FROM kv WHERE expires_at IS NULL OR expires_at > ?1",
-		"expiring_1h": "SELECT COUNT(*) FROM kv WHERE expires_at > ?1 AND expires_at <= ?1 + 3600000",
-		"events_24h":  "SELECT COUNT(*) FROM audit WHERE class = 'event' AND ts > ?1 - 86400000",
-		"reads_24h":   "SELECT COALESCE(SUM(count), 0) FROM audit WHERE class = 'read' AND ts > ?1 - 86400000",
-		"denied_24h":  "SELECT COUNT(*) FROM audit WHERE outcome = 'deny' AND ts > ?1 - 86400000",
+		"envs":          "SELECT COUNT(*) FROM environments",
+		"configs":       "SELECT COUNT(*) FROM config_files",
+		"collections":   "SELECT COUNT(*) FROM collections",
+		"keys":          "SELECT COUNT(*) FROM kv WHERE expires_at IS NULL OR expires_at > ?1",
+		"expiring_1h":   "SELECT COUNT(*) FROM kv WHERE expires_at > ?1 AND expires_at <= ?1 + 3600000",
+		"events_24h":    "SELECT COUNT(*) FROM audit WHERE class = 'event' AND ts > ?1 - 86400000",
+		"reads_24h":     "SELECT COALESCE(SUM(count), 0) FROM audit WHERE class = 'read' AND ts > ?1 - 86400000",
+		"denied_24h":    "SELECT COUNT(*) FROM audit WHERE outcome = 'deny' AND ts > ?1 - 86400000",
+		"certs":         "SELECT COUNT(*) FROM certificates WHERE source != 'ca'",
+		"certs_soon":    "SELECT COUNT(*) FROM certificates WHERE source != 'ca' AND revoked_at IS NULL AND not_after > ?1 AND not_after <= ?1 + 2592000000",
+		"certs_expired": "SELECT COUNT(*) FROM certificates WHERE source != 'ca' AND revoked_at IS NULL AND not_after <= ?1",
 	}
 	for k, q := range counts {
 		var n int64

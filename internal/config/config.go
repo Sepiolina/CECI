@@ -76,21 +76,53 @@ func FormatDuration(d time.Duration) string {
 }
 
 type Config struct {
-	DataDir        string      `yaml:"data_dir"`
-	Listen         string      `yaml:"listen"`
-	PublicURL      string      `yaml:"public_url"`
-	TrustedProxies []string    `yaml:"trusted_proxies"`
-	TLS            TLSConfig   `yaml:"tls"`
-	MasterKey      string      `yaml:"master_key"`
-	Auth           AuthConfig  `yaml:"auth"`
-	Audit          AuditConfig `yaml:"audit"`
-	KV             KVConfig    `yaml:"kv"`
-	LogLevel       string      `yaml:"log_level"`
+	DataDir        string       `yaml:"data_dir"`
+	Listen         string       `yaml:"listen"`
+	MTLSListen     string       `yaml:"mtls_listen"`
+	PublicURL      string       `yaml:"public_url"`
+	TrustedProxies []string     `yaml:"trusted_proxies"`
+	TLS            TLSConfig    `yaml:"tls"`
+	MasterKey      string       `yaml:"master_key"`
+	Auth           AuthConfig   `yaml:"auth"`
+	Audit          AuditConfig  `yaml:"audit"`
+	KV             KVConfig     `yaml:"kv"`
+	PKI            PKIConfig    `yaml:"pki"`
+	Inject         InjectConfig `yaml:"inject"`
+	Notify         NotifyConfig `yaml:"notify"`
+	LogLevel       string       `yaml:"log_level"`
 }
 
 type TLSConfig struct {
-	CertFile string `yaml:"cert_file"`
+	CertFile string `yaml:"cert_file"` // your own server certificate for `listen`
 	KeyFile  string `yaml:"key_file"`
+	// Internal serves `listen` over HTTPS with a certificate from CECI's own CA.
+	Internal bool `yaml:"internal"`
+	// Hosts are extra DNS names / IPs for CECI's own server certificate.
+	Hosts []string `yaml:"hosts"`
+	// ClientAuth for the mTLS listener: optional (tokens still work) or require.
+	ClientAuth string `yaml:"client_auth"`
+}
+
+type PKIConfig struct {
+	DefaultTTL Duration `yaml:"default_ttl"` // leaf certificates
+	ServerTTL  Duration `yaml:"server_ttl"`  // CECI's own server certificate
+}
+
+type InjectConfig struct {
+	// AllowedDirs limits where file bindings may write. Default: <data_dir>/out.
+	AllowedDirs []string `yaml:"allowed_dirs"`
+	// AllowHooks lets bindings run a reload command after writing files.
+	AllowHooks bool `yaml:"allow_hooks"`
+}
+
+type NotifyConfig struct {
+	CertExpiryDays []int     `yaml:"cert_expiry_days"`
+	Webhooks       []Webhook `yaml:"webhooks"`
+}
+
+type Webhook struct {
+	URL    string `yaml:"url" json:"url"`
+	Format string `yaml:"format" json:"format"` // json | slack | discord | ntfy
 }
 
 type AuthConfig struct {
@@ -119,6 +151,11 @@ func Default() *Config {
 	return &Config{
 		DataDir:        "./data",
 		Listen:         "127.0.0.1:8080",
+		MTLSListen:     "127.0.0.1:8443",
+		TLS:            TLSConfig{ClientAuth: "optional"},
+		PKI:            PKIConfig{DefaultTTL: Duration(90 * 24 * time.Hour), ServerTTL: Duration(90 * 24 * time.Hour)},
+		Inject:         InjectConfig{AllowHooks: true},
+		Notify:         NotifyConfig{CertExpiryDays: []int{30, 7, 1}},
 		TrustedProxies: []string{"127.0.0.1/32", "::1/128"},
 		Auth:           AuthConfig{SessionTTL: Duration(7 * 24 * time.Hour)},
 		Audit: AuditConfig{
@@ -172,6 +209,7 @@ func applyEnv(c *Config) {
 	}
 	set("CECI_DATA_DIR", &c.DataDir)
 	set("CECI_LISTEN", &c.Listen)
+	set("CECI_MTLS_LISTEN", &c.MTLSListen)
 	set("CECI_PUBLIC_URL", &c.PublicURL)
 	set("CECI_TLS_CERT_FILE", &c.TLS.CertFile)
 	set("CECI_TLS_KEY_FILE", &c.TLS.KeyFile)
@@ -193,6 +231,35 @@ func (c *Config) Validate() error {
 	if (c.TLS.CertFile == "") != (c.TLS.KeyFile == "") {
 		return errors.New("tls.cert_file and tls.key_file must be set together")
 	}
+	if c.MTLSListen == "off" || c.MTLSListen == "none" {
+		c.MTLSListen = ""
+	}
+	switch c.TLS.ClientAuth {
+	case "":
+		c.TLS.ClientAuth = "optional"
+	case "optional", "require":
+	default:
+		return errors.New("tls.client_auth must be optional or require")
+	}
+	if c.TLS.Internal && c.TLS.CertFile != "" {
+		return errors.New("set either tls.internal or tls.cert_file, not both")
+	}
+	if c.PKI.DefaultTTL.D() <= 0 {
+		c.PKI.DefaultTTL = Duration(90 * 24 * time.Hour)
+	}
+	if c.PKI.ServerTTL.D() <= 0 {
+		c.PKI.ServerTTL = Duration(90 * 24 * time.Hour)
+	}
+	if len(c.Inject.AllowedDirs) == 0 {
+		c.Inject.AllowedDirs = []string{filepath.Join(c.DataDir, "out")}
+	}
+	for i, d := range c.Inject.AllowedDirs {
+		abs, err := filepath.Abs(d)
+		if err != nil {
+			return err
+		}
+		c.Inject.AllowedDirs[i] = abs
+	}
 	if c.KV.SweepInterval.D() < time.Second {
 		c.KV.SweepInterval = Duration(time.Second)
 	}
@@ -210,13 +277,29 @@ func (c *Config) DBPath() string { return filepath.Join(c.DataDir, "ceci.db") }
 // Example is written by `ceci init`.
 const Example = `# CECI configuration. Every key can also be set via CECI_* environment variables.
 data_dir: %s
-listen: 127.0.0.1:8080          # use 0.0.0.0:8443 with TLS below to expose it
+listen: 127.0.0.1:8080          # web UI + API (plain HTTP unless tls below is set)
+mtls_listen: 127.0.0.1:8443     # HTTPS for services, with client certificates (mTLS); "off" to disable
 # public_url: https://ceci.internal:8443
 trusted_proxies: ["127.0.0.1/32", "::1/128"]   # X-Forwarded-For is only honoured from these
 
-tls:                            # leave empty for plain HTTP (localhost only, please)
-  cert_file: ""
+tls:
+  internal: false               # true: serve listen over HTTPS with a certificate from CECI's own CA
+  cert_file: ""                 # or your own certificate for listen
   key_file: ""
+  hosts: []                     # extra names/IPs for CECI's server certificate, e.g. [ceci.internal, 10.0.0.5]
+  client_auth: optional         # mTLS listener: optional (tokens also accepted) | require
+
+pki:
+  default_ttl: 90d              # issued certificates
+  server_ttl: 90d               # CECI's own server certificate (renewed automatically)
+
+inject:
+  allowed_dirs: []              # where certificate files may be written; default <data_dir>/out
+  allow_hooks: true             # allow reload commands (e.g. "pm2 reload api") after writing
+
+notify:
+  cert_expiry_days: [30, 7, 1]  # editable in Settings → Notifications
+  webhooks: []                  # - { url: https://hooks.slack.com/..., format: slack }   (json | slack | discord | ntfy)
 
 master_key: file:%s             # or env:CECI_MASTER_KEY
 

@@ -1,7 +1,7 @@
 # CECI
 
 **C**ertificate · **E**nvironment · **C**ollections kv **I**nterface — a self-hosted, single-binary
-control plane for environment configs, key-value collections and (soon) certificates.
+control plane for environment configs, key-value collections and certificates.
 
 - **One binary, one SQLite file.** The web app is built into the binary. No other services needed.
 - **Configs per environment** (`.env`, JSON, YAML, TOML, text), versioned, **compared side by side**
@@ -12,6 +12,11 @@ control plane for environment configs, key-value collections and (soon) certific
 - **Audit log**: append-only and hash-chained; writes, sign-ins, denials and reveals are always kept,
   service reads are sampled; retention is configurable.
 - **Services & tokens** with role + scope access (`env/prod/**`), optional per-token scopes.
+- **Certificates**: a built-in CA issues server/client certificates in one click; imported
+  certificates (PEM or PKCS#12) are tracked too. Expiry alerts go to webhooks (JSON, Slack, Discord,
+  ntfy). Certificates auto-renew and can be written to files on this server with a reload command.
+- **mTLS for services**: a service enrolls with `ceci enroll` (its key never leaves its host) or
+  downloads a ready bundle, then calls CECI with its certificate instead of a token.
 
 See [DESIGN.md](DESIGN.md) for the full design and roadmap.
 
@@ -22,7 +27,7 @@ See [DESIGN.md](DESIGN.md) for the full design and roadmap.
 | Milestone | State |
 |---|---|
 | M1 core: configs, compare, KV, encryption, local auth, tokens, audit, web app, pm2/systemd | **done** |
-| M2 certificates: internal CA, tracking + expiry alerts, bundle download, mTLS, file injection | next |
+| M2 certificates: internal CA, tracking + expiry alerts, bundle download, mTLS, file injection | **done** |
 | M3 access: IP allow-lists per env, OIDC sign-in, row-level security | planned |
 | M4 polish: live updates (SSE), `ceci agent`, metrics, scheduled backups, release builds | planned |
 
@@ -69,6 +74,46 @@ curl -X PUT -H "Authorization: Bearer $CECI_TOKEN" -H 'If-None-Match: *' -d '{"v
   http://127.0.0.1:8080/v1/envs/prod/kv/locks/nightly-job
 ```
 
+## Certificates and mTLS
+
+`ceci init` creates an internal CA (ECDSA P-384 root, P-256 intermediate) and prints its
+fingerprint. Besides the main listener, CECI serves an **mTLS listener** (`mtls_listen`, default
+`127.0.0.1:8443`) with its own certificate from that CA, renewed automatically.
+
+Give a service its own identity (certificate SAN `ceci://svc/billing`) in one of two ways:
+
+- **Enroll** (recommended): *Certificates → Enroll a service* gives a one-time command to run on the
+  service host. The key is generated there; only a signing request is sent.
+
+  ```bash
+  ceci enroll --server https://127.0.0.1:8443 --token ceci_enr_… --ca-fingerprint sha256:… --out ./tls
+  ```
+
+- **Download**: *Issue certificate* → one-time link to a zip with `cert.pem`, `key.pem`, chain,
+  `bundle.p12`, README and connection examples (curl, Node, Python, Go, nginx).
+
+Then call CECI with the certificate instead of a token:
+
+```bash
+curl --cert tls/cert.pem --key tls/key.pem --cacert tls/ca.pem \
+  https://127.0.0.1:8443/v1/envs/prod/configs/billing.env?format=dotenv
+```
+
+```bash
+# from cron: renew over mTLS when less than 30 days are left
+ceci renew --server https://127.0.0.1:8443 --dir ./tls --if-expiring 30d
+```
+
+```bash
+# start a process with configs and certificate paths in its environment
+ceci run --env prod --config billing.env --cert billing -- ./billing-server
+```
+
+For services on the same machine, add **Files on this server** to a certificate: CECI writes
+`cert.pem`, `key.pem`, `chain.pem`, `fullchain.pem` and `ca.pem` to a directory under
+`inject.allowed_dirs`, rewrites them on renewal, and runs an optional reload command
+(`systemctl reload nginx`). Revoked certificates are listed in `/pki/crl.pem` and rejected at once.
+
 ### API overview (v1)
 
 | | |
@@ -84,6 +129,14 @@ curl -X PUT -H "Authorization: Bearer $CECI_TOKEN" -H 'If-None-Match: *' -d '{"v
 | `POST .../kv/{coll}/{key}/incr`, `POST .../kv/{coll}/_batch` | counters, atomic batches |
 | `GET /v1/audit`, `GET /v1/audit/verify`, `GET/PUT /v1/settings/audit` | audit log, chain check, retention |
 | `GET/POST /v1/principals`, `GET/POST/DELETE /v1/tokens` | services, users, tokens |
+| `GET /v1/certs?status=&source=`, `GET/PATCH/DELETE /v1/certs/{cert}` | certificates |
+| `POST /v1/certs/issue`, `POST /v1/certs/import`, `PUT /v1/certs/{cert}/import` | issue, import, replace |
+| `POST /v1/certs/{cert}/renew`, `POST .../revoke` | renew, revoke |
+| `GET .../pem`, `GET .../bundle`, `POST .../download-link` | PEM, zip bundle, one-time link |
+| `GET/POST .../bindings`, `PUT/DELETE .../bindings/{id}`, `POST .../apply` | files on this server |
+| `GET/POST/DELETE /v1/enroll-tokens`, `POST /v1/enroll`, `POST /v1/pki/renew` | enrollment, CSR renewal |
+| `GET /v1/pki`, `POST /v1/pki/rotate-intermediate`, `GET /pki/ca.pem\|chain.pem\|crl.pem` | CA |
+| `GET/PUT /v1/settings/notify`, `POST .../test` | expiry alerts |
 
 Errors are RFC 9457 `application/problem+json`. Every response has an `X-Request-ID`. Send your
 own to trace a call across services in the audit log.
@@ -97,8 +150,10 @@ own to trace a call across services in the audit log.
   `docker run -p 8080:8080 -v ceci-data:/data -e CECI_LISTEN=0.0.0.0:8080 ceci`.
 - **Release binaries**: `make dist` cross-compiles for Linux/macOS/Windows into `dist/` with checksums.
 
-Plain HTTP is meant for localhost. To expose CECI, set `tls.cert_file`/`tls.key_file` in `ceci.yaml`
-or put it behind a TLS reverse proxy and list the proxy in `trusted_proxies`.
+Plain HTTP is meant for localhost. To expose CECI, set `tls.internal: true` (a certificate from
+CECI's own CA; add names in `tls.hosts`), set `tls.cert_file`/`tls.key_file`, or put it behind a TLS
+reverse proxy and list the proxy in `trusted_proxies`. If the mTLS listener should be reachable from
+other hosts, set `mtls_listen: 0.0.0.0:8443`; set it to `off` to disable it.
 
 ## CLI
 
@@ -108,6 +163,12 @@ ceci serve    [--config FILE]
 ceci admin    reset-password NAME
 ceci audit    verify | prune
 ceci backup   --out FILE
+ceci ca       show | rotate-intermediate
+
+# on a service host
+ceci enroll   --server URL --token T --ca-fingerprint FP --out DIR
+ceci renew    --server URL --dir DIR [--if-expiring 30d]
+ceci run      [--env E] [--config NAME]... [--cert NAME] -- CMD ARGS
 ceci version
 ```
 
@@ -125,5 +186,5 @@ make dev        # terminal 2: Vite dev server with hot reload, proxying /v1 to :
 make test       # go vet, go test, svelte-check
 ```
 
-Layout: `cmd/ceci` (CLI), `internal/{config,store,crypto,audit,auth,configs,server,webui,app}`,
+Layout: `cmd/ceci` (CLI), `internal/{config,store,crypto,audit,auth,configs,pki,certs,server,webui,app}`,
 `web/` (Svelte 5 + Vite app, built into `internal/webui/dist`), `deploy/`.

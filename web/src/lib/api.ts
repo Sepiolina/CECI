@@ -82,3 +82,19 @@ export type AuditEvent = { id: number; ts: number; class: string; request_id: st
 export type AuditSettings = { reads: string; read_sample_window: string; retention_events: string; retention_reads: string; max_rows: number };
 export type PrincipalInfo = { id: number; kind: string; name: string; display_name: string; disabled: boolean; created_at: number; bindings: Binding[]; has_password: boolean };
 export type TokenInfo = { id: string; principal_id: number; principal_name: string; name: string; scopes: string[]; expires_at: number | null; last_used_at: number | null; created_at: number };
+export type CertInfo = { subject: string; common_name: string; issuer: string; serial: string; fingerprint: string; key_type: string; not_before: number; not_after: number; dns: string[]; ips: string[]; uris: string[]; emails: string[]; usages: string[]; is_ca: boolean; self_signed: boolean };
+export type CertParams = { profile?: string; service?: string; common_name?: string; sans?: string[]; ttl?: string; key_type?: string; enrolled?: boolean };
+export type CertStatus = 'ok' | 'warning' | 'critical' | 'expired' | 'revoked';
+export type Cert = {
+  id: number; name: string; source: 'issued' | 'imported' | 'ca'; profile: string; service: string; principal_id: number | null; info: CertInfo;
+  serial: string; fingerprint: string; not_before: number; not_after: number; has_key: boolean; keep_key: boolean; auto_renew: boolean;
+  params: CertParams; chain_status: string; revoked_at: number | null; revoke_reason: string; notes: string; created_by: string;
+  created_at: number; updated_at: number; bindings: number; status: CertStatus; cert_pem?: string; chain_pem?: string;
+};
+export type CertBinding = { id: number; cert_id: number; kind: string; dir: string; owner?: string; group?: string; key_mode?: string; reload?: string; applied_serial: string; applied_at: number | null; last_error: string; last_output: string; created_at: number };
+export type CertDetail = Cert & { binding_list: CertBinding[]; binding_files: string[] };
+export type DownloadLink = { path: string; expires_at: number };
+export type EnrollToken = { id: string; service: string; cert_name: string; params: CertParams; allow_cidr: string; expires_at: number; used_at: number | null; used_ip: string; created_by: string; created_at: number };
+export type PKIInfo = { ca: { root: CertInfo; intermediate: CertInfo; fingerprint: string }; service_url: string; mtls_listen: string; client_auth: string; allowed_dirs: string[]; allow_hooks: boolean; default_ttl: string; server_cert?: { names: string[]; not_after: number; serial: string } };
+export type Webhook = { url: string; format: 'json' | 'slack' | 'discord' | 'ntfy' };
+export type NotifySettings = { expiry_days: number[]; webhooks: Webhook[] };

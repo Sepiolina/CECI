@@ -20,8 +20,10 @@ import (
 
 	"ceci/internal/audit"
 	"ceci/internal/auth"
+	"ceci/internal/certs"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
+	"ceci/internal/pki"
 	"ceci/internal/store"
 	"ceci/internal/webui"
 )
@@ -34,6 +36,7 @@ type Server struct {
 	kr      *crypto.Keyring
 	auth    *auth.Service
 	audit   *audit.Logger
+	certs   *certs.Manager
 	log     *slog.Logger
 	trusted []netip.Prefix
 	version string
@@ -45,12 +48,13 @@ type Deps struct {
 	Store   *store.Store
 	Keyring *crypto.Keyring
 	Audit   *audit.Logger
+	Certs   *certs.Manager
 	Log     *slog.Logger
 	Version string
 }
 
 func New(d Deps) (*Server, error) {
-	s := &Server{cfg: d.Config, st: d.Store, kr: d.Keyring, audit: d.Audit, log: d.Log, version: d.Version,
+	s := &Server{cfg: d.Config, st: d.Store, kr: d.Keyring, audit: d.Audit, certs: d.Certs, log: d.Log, version: d.Version,
 		started: time.Now(), auth: auth.NewService(d.Store, d.Config.Auth.SessionTTL.D())}
 	for _, c := range d.Config.TrustedProxies {
 		p, err := netip.ParsePrefix(c)
@@ -65,6 +69,9 @@ func New(d Deps) (*Server, error) {
 // Run starts background workers (KV sweeper, session cleanup) until ctx ends.
 func (s *Server) Run(ctx context.Context) {
 	go s.runSweeper(ctx)
+	if s.certs != nil {
+		go s.certs.Run(ctx)
+	}
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {
@@ -83,9 +90,14 @@ func (s *Server) Handler() http.Handler {
 
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	r.Get("/readyz", s.handleReady)
+	r.Get("/pki/ca.pem", s.handlePKIFile("ca"))
+	r.Get("/pki/chain.pem", s.handlePKIFile("chain"))
+	r.Get("/pki/crl.pem", s.handlePKIFile("crl"))
 
 	r.Route("/v1", func(r chi.Router) {
 		r.Post("/auth/login", s.handleLogin)
+		r.Post("/enroll", s.handleEnroll)
+		r.Get("/download/{token}", s.handleDownload)
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireAuth)
 			r.Post("/auth/logout", s.handleLogout)
@@ -137,6 +149,33 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/tokens", s.handleListTokens)
 			r.Post("/tokens", s.handleCreateToken)
 			r.Delete("/tokens/{id}", s.handleDeleteToken)
+
+			r.Get("/pki", s.handlePKIInfo)
+			r.Post("/pki/rotate-intermediate", s.handleRotateIntermediate)
+			r.Post("/pki/renew", s.handleRenewCSR)
+			r.Get("/certs", s.handleListCerts)
+			r.Post("/certs/issue", s.handleIssueCert)
+			r.Post("/certs/import", s.handleImportCert)
+			r.Get("/certs/{cert}", s.handleGetCert)
+			r.Patch("/certs/{cert}", s.handleUpdateCert)
+			r.Delete("/certs/{cert}", s.handleDeleteCert)
+			r.Put("/certs/{cert}/import", s.handleReplaceCert)
+			r.Post("/certs/{cert}/renew", s.handleRenewCert)
+			r.Post("/certs/{cert}/revoke", s.handleRevokeCert)
+			r.Get("/certs/{cert}/pem", s.handleCertPEM)
+			r.Get("/certs/{cert}/bundle", s.handleCertBundle)
+			r.Post("/certs/{cert}/download-link", s.handleDownloadLink)
+			r.Get("/certs/{cert}/bindings", s.handleListBindings)
+			r.Post("/certs/{cert}/bindings", s.handleSaveBinding)
+			r.Put("/certs/{cert}/bindings/{id}", s.handleSaveBinding)
+			r.Delete("/certs/{cert}/bindings/{id}", s.handleDeleteBinding)
+			r.Post("/certs/{cert}/bindings/{id}/apply", s.handleApplyBinding)
+			r.Get("/enroll-tokens", s.handleListEnrollTokens)
+			r.Post("/enroll-tokens", s.handleCreateEnrollToken)
+			r.Delete("/enroll-tokens/{id}", s.handleDeleteEnrollToken)
+			r.Get("/settings/notify", s.handleGetNotify)
+			r.Put("/settings/notify", s.handlePutNotify)
+			r.Post("/settings/notify/test", s.handleTestNotify)
 		})
 		r.NotFound(func(w http.ResponseWriter, r *http.Request) { problem(w, 404, "no such API endpoint") })
 		r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) { problem(w, 405, "method not allowed") })
@@ -157,6 +196,7 @@ type reqInfo struct {
 	UA        string
 	Secure    bool
 	Principal *auth.Principal
+	CertErr   string
 }
 
 func info(r *http.Request) *reqInfo {
@@ -327,6 +367,20 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 				ri.Principal = p
 			}
 		}
+		if ri.Principal == nil && r.TLS != nil && len(r.TLS.PeerCertificates) > 0 && s.certs != nil {
+			// The handshake already verified the chain and the deny-list.
+			leaf := r.TLS.PeerCertificates[0]
+			pid, err := s.certs.ClientPrincipal(r.Context(), leaf)
+			if err == nil {
+				if p, err := s.auth.PrincipalByID(r.Context(), pid); err == nil {
+					p.Method, p.CertSerial = "mtls", pki.SerialHex(leaf.SerialNumber)
+					ri.Principal = p
+				}
+			}
+			if ri.Principal == nil {
+				ri.CertErr = "client certificate is not linked to an enabled CECI service"
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -338,6 +392,14 @@ func isMutating(m string) bool {
 func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if principal(r) == nil {
+			if ri := info(r); ri.CertErr != "" && r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+				leaf := r.TLS.PeerCertificates[0]
+				s.audit.Log(r.Context(), audit.Event{Action: "auth.mtls", Outcome: audit.OutcomeDeny, Reason: ri.CertErr,
+					RequestID: ri.ID, IP: ri.IP, UserAgent: ri.UA, AuthMethod: "mtls",
+					Detail: map[string]any{"serial": pki.SerialHex(leaf.SerialNumber), "subject": leaf.Subject.String()}})
+				problem(w, 401, ri.CertErr)
+				return
+			}
 			problem(w, 401, "authentication required")
 			return
 		}
@@ -355,6 +417,9 @@ func (s *Server) ev(r *http.Request, action, resource, env string) audit.Event {
 		e.ActorID, e.ActorName, e.ActorKind, e.AuthMethod = p.ID, p.Name, p.Kind, p.Method
 		if p.TokenID != "" {
 			e.Detail = map[string]any{"token_id": p.TokenID}
+		}
+		if p.CertSerial != "" {
+			e.Detail = map[string]any{"cert_serial": p.CertSerial}
 		}
 	}
 	return e
@@ -402,9 +467,12 @@ func errStatus(status int, format string, a ...any) error {
 
 func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var he *httpError
+	var se interface{ HTTPStatus() int }
 	switch {
 	case errors.As(err, &he):
 		problem(w, he.status, he.msg)
+	case errors.As(err, &se):
+		problem(w, se.HTTPStatus(), err.Error())
 	case errors.Is(err, store.ErrNotFound):
 		problem(w, 404, "not found")
 	default:

@@ -139,6 +139,11 @@ func (s *Service) loadPrincipal(ctx context.Context, q store.Querier, id int64) 
 	return p, err
 }
 
+// PrincipalByID loads an enabled principal (used for mTLS).
+func (s *Service) PrincipalByID(ctx context.Context, id int64) (*Principal, error) {
+	return s.loadPrincipal(ctx, s.st.R, id)
+}
+
 func loadBindings(ctx context.Context, q store.Querier, id int64) ([]Binding, error) {
 	rows, err := q.QueryContext(ctx, "SELECT role, scope FROM role_bindings WHERE principal_id = ? ORDER BY id", id)
 	if err != nil {

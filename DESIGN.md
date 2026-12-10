@@ -169,8 +169,8 @@ A **collection** lives in an environment and has a type:
 2. **Issued** by the **internal CA**:
    - `ceci init` creates a **root CA** and an **intermediate CA**. Both keys stay on the server, encrypted with the master key, so issuing a cert is one click and needs no extra step. The intermediate signs all leaf certs and can be replaced on its own (`ceci ca rotate-intermediate`) without re-trusting anything. Optional hardening for later: `ceci ca export-root` → store it offline → `ceci ca remove-root-key`.
    - Profiles: `server`, `client`, `server+client`, with default lifetimes (for example 90 days, or 24 hours for agent-renewed certs).
-   - Identity is encoded in a SAN URI: `ceci://<workspace>/svc/<name>` (SPIFFE-style). That URI *is* the service principal when it connects over mTLS.
-   - Revocation: a CRL served at `/pki/crl.pem`, plus an internal deny-list checked on every mTLS handshake (`VerifyPeerCertificate`), so revocation takes effect immediately for CECI itself.
+   - Identity is encoded in a SAN URI: `ceci://svc/<name>` (SPIFFE-style; no workspace segment since CECI is single-tenant). The certificate's serial maps to the service principal when it connects over mTLS.
+   - Revocation: a CRL served at `/pki/crl.pem`, plus an internal deny-list checked on every mTLS handshake (`VerifyConnection`), so revocation takes effect immediately for CECI itself.
 
 **Expiry tracking**
 - The dashboard groups certs as `expired` · `< 7 d` · `< 30 d` · `ok`, with colour bands.
@@ -220,6 +220,15 @@ curl --cert cert.pem --key key.pem --cacert ca.pem \
 
 CECI's own **server** certificate is issued by the same internal CA by default (or you can supply your own / use ACME later), so services only need `ca.pem` to trust it.
 
+**As built (M2).**
+- Two listeners. `listen` serves the web app and API (plain HTTP on localhost, or TLS with `tls.internal` / `tls.cert_file`). `mtls_listen` (default `127.0.0.1:8443`, `off` to disable) always uses the internal certificate `ceci-server`; it is re-issued at 2/3 of its lifetime or when its host names change (localhost, the hostname, `tls.hosts`, the listen and `public_url` hosts).
+- Client certificates are *requested*, not required (`tls.client_auth: require` makes them mandatory). Verification runs in `VerifyConnection`: chain to the root, client-auth EKU, not on the deny-list. Each handshake advertises the root and every intermediate as acceptable CAs, so clients still present certificates issued before an intermediate rotation.
+- Request authentication order: bearer token, then session cookie, then client certificate. A certificate that verifies but is not mapped to an enabled service is rejected with 401 and an `auth.mtls` audit denial.
+- Private keys of issued certificates are stored encrypted. With *keep key* off, the key is dropped once the one-time download link is used or expires and no file binding needs it.
+- `ceci enroll` refuses to overwrite an existing `key.pem`; `ceci renew` posts a new CSR over mTLS (`/v1/pki/renew`) and the old serial cannot be renewed twice.
+- File sinks only write inside `inject.allowed_dirs` (default `<data_dir>/out`, symlinks resolved), only when content changed, then run the reload hook through `sh -c` with a 60 s timeout and `CECI_CERT_NAME`, `CECI_CERT_DIR`, `CECI_CERT_SERIAL` set. `inject.allow_hooks: false` disables hooks.
+- A background loop (every 5 minutes) renews the server certificate, auto-renews issued certificates at 2/3 of their lifetime, reconciles file sinks, sends expiry notices (one per certificate, serial and threshold) and drops keys that are no longer needed.
+
 ---
 
 ## 6. Identity and access
@@ -231,7 +240,7 @@ CECI's own **server** certificate is issued by the same internal CA by default (
 | Local users | humans | argon2id, optional TOTP, lockout after N failures. Default mode. |
 | **OIDC** | humans | Any provider. Configure `issuer`, `client_id`, `client_secret`, `scopes`, a `groups_claim` → CECI groups mapping, and an optional `allowed_domains`. JIT user provisioning. Local login can be disabled once OIDC works (keep a break-glass admin). |
 | API tokens | scripts, CI | `ceci_pat_<id>_<secret>`; only the argon2/sha256 hash is stored; scoped (`env/test/**:read`), expiring, IP-restrictable. |
-| mTLS client cert | services | Principal = SAN URI `ceci://…/svc/<name>`. |
+| mTLS client cert | services | Principal = SAN URI `ceci://svc/<name>`. |
 | Unix peer creds | local services | uid/gid → service principal mapping. |
 | OIDC **as resource server** (optional) | services that already hold tokens from your IdP | Validate the JWT `Bearer` against the IdP JWKS; map `sub`/`client_id` to a principal. |
 
@@ -513,9 +522,11 @@ Prod is always tinted (red top border) so you know which environment you are edi
 ceci init                     # create db, KEK, CA, first admin, server cert
 ceci serve [--config ceci.yaml]
 ceci admin create-user | reset-password | disable-local-login
+ceci ca show | rotate-intermediate
 ceci enroll --server URL --token T --out DIR [--ca-fingerprint sha256:…]
+ceci renew  --server URL --dir DIR [--if-expiring 30d]
 ceci agent  --config agent.yaml           # renew certs + file sinks on remote hosts
-ceci run --svc NAME --env ENV -- CMD...   # inject config + certs, then exec
+ceci run --env ENV [--config NAME]... [--cert NAME] -- CMD...   # inject config + certs, run CMD
 ceci kv get|set|del|ls ENV/COLL/KEY
 ceci config get|put|diff ENV/NAME [ENV2]
 ceci cert ls --expiring 30d | import | issue | revoke
@@ -538,11 +549,22 @@ unix_socket: /run/ceci/ceci.sock
 public_url: https://ceci.internal:8443
 trusted_proxies: [127.0.0.1/32]
 
+mtls_listen: 127.0.0.1:8443     # service listener with CECI's internal cert; "off" disables
+
 tls:
-  source: internal-ca            # internal-ca | files | acme (later)
+  internal: false                # true: serve `listen` with a cert from the internal CA
+  hosts: [ceci.internal]         # extra names for CECI's own certificate
   # cert_file: /etc/ceci/tls/cert.pem
   # key_file:  /etc/ceci/tls/key.pem
   client_auth: optional          # optional | require
+
+pki:
+  default_ttl: 90d
+  server_ttl: 90d
+
+inject:
+  allowed_dirs: [/var/lib/ceci/out]
+  allow_hooks: true
 
 master_key: file:/etc/ceci/master.key   # env:CECI_MASTER_KEY | passphrase
 
@@ -652,7 +674,7 @@ ceci/
 | Milestone | Scope |
 |---|---|
 | **M1: core** ✅ | `init`/`serve`, SQLite + migrations, envelope encryption, local auth + API tokens, environments, configs with versions + key-matrix compare, KV CRUD with TTL + sweeper, audit hash chain, minimal UI, pm2/systemd files. |
-| **M2: PKI and mTLS** | Internal CA, issue/import/track certs, expiry notifier, bundle download, `enroll`, mTLS auth, CRL/deny-list, file sinks + reload hooks, `ceci run`. |
+| **M2: PKI and mTLS** ✅ | Internal CA, issue/import/track certs, expiry notifier, bundle download, `enroll`, mTLS auth, CRL/deny-list, file sinks + reload hooks, `ceci run`. |
 | **M3: access** | IP policies + auto-map, OIDC login + group mapping, RBAC scopes, RLS with CEL + test panel, protected envs / four-eyes. |
 | **M4: polish** | Text merge view, KV watch (SSE), `ceci agent`, Prometheus metrics, scheduled backups, GoReleaser + Docker + install script. |
 | Later | ACME client for public certs, config references `${kv:…}`, KMS/TPM KEK, Litestream guide, custom roles. |

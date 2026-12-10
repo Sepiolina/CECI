@@ -16,6 +16,7 @@ import (
 
 	"ceci/internal/app"
 	"ceci/internal/audit"
+	"ceci/internal/certs"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
 	"ceci/internal/store"
@@ -69,10 +70,24 @@ func (c *client) must(want int, method, path string, body any) map[string]any {
 
 func setup(t *testing.T) (*client, *app.App) {
 	t.Helper()
+	c, a, _ := setupFull(t)
+	return c, a
+}
+
+type testEnv struct {
+	cfg     *config.Config
+	certs   *certs.Manager
+	handler http.Handler
+	dir     string
+}
+
+func setupFull(t *testing.T) (*client, *app.App, *testEnv) {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := config.Default()
 	cfg.DataDir = dir
 	cfg.MasterKey = "file:" + filepath.Join(dir, "master.key")
+	cfg.Inject.AllowedDirs = []string{filepath.Join(dir, "out")}
 	if err := crypto.GenerateKEKFile(filepath.Join(dir, "master.key")); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +100,14 @@ func setup(t *testing.T) (*client, *app.App) {
 	if _, _, err := a.Bootstrap(context.Background(), "admin", "correct-horse-battery"); err != nil {
 		t.Fatal(err)
 	}
-	srv, err := New(Deps{Config: cfg, Store: a.Store, Keyring: a.Keyring, Audit: a.Audit, Log: log, Version: "test"})
+	cm, err := a.Certs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cm.EnsureServerCert(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Deps{Config: cfg, Store: a.Store, Keyring: a.Keyring, Audit: a.Audit, Certs: cm, Log: log, Version: "test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +117,7 @@ func setup(t *testing.T) (*client, *app.App) {
 	c := &client{t: t, base: ts.URL, hc: &http.Client{Jar: jar}}
 	me := c.must(200, "POST", "/v1/auth/login", map[string]string{"username": "admin", "password": "correct-horse-battery"})
 	c.csrf = me["csrf"].(string)
-	return c, a
+	return c, a, &testEnv{cfg: cfg, certs: cm, handler: srv.Handler(), dir: dir}
 }
 
 func TestEndToEnd(t *testing.T) {

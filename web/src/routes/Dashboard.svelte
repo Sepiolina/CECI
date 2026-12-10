@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type AuditEvent } from '../lib/api';
+  import { api, enc, type AuditEvent, type Cert } from '../lib/api';
+  import { date, expiresIn, statusClass } from '../lib/certs';
   import { link } from '../lib/router.svelte';
   import { can, envs, toastError } from '../lib/state.svelte';
   import { ago } from '../lib/util';
@@ -8,9 +9,11 @@
   import EnvTag from '../lib/components/EnvTag.svelte';
 
   let stats = $state<Record<string, any> | null>(null);
+  let certs = $state<Cert[]>([]);
 
   async function load() {
     try {
+      api.get<Cert[]>('/v1/certs').then((c) => (certs = c.filter((x) => x.source !== 'ca' && x.status !== 'revoked')), () => {});
       stats = await api.get('/v1/stats');
     } catch (e) {
       toastError(e);
@@ -25,13 +28,13 @@
   const tiles = $derived(
     stats
       ? [
-          { label: 'Environments', value: stats.envs, href: '/settings/environments', icon: 'shield' },
+          { label: 'Certificates', value: stats.certs, href: '/certificates', icon: 'cert' },
           { label: 'Config files', value: stats.configs, href: '/configs', icon: 'file' },
           { label: 'Collections', value: stats.collections, href: '/collections', icon: 'db' },
           { label: 'Live keys', value: stats.keys, href: '/collections', icon: 'key' },
           { label: 'Keys expiring < 1h', value: stats.expiring_1h, href: '/collections', icon: 'clock', warn: stats.expiring_1h > 0 },
           { label: 'Events (24h)', value: stats.events_24h, href: '/audit', icon: 'activity' },
-          { label: 'Service reads (24h)', value: stats.reads_24h, href: '/audit?class=read', icon: 'eye' },
+          { label: 'Certs expiring < 30d', value: stats.certs_soon + stats.certs_expired, href: '/certificates?filter=attention', icon: 'alert', warn: stats.certs_soon > 0, bad: stats.certs_expired > 0 },
           { label: 'Denied (24h)', value: stats.denied_24h, href: '/audit?outcome=deny', icon: 'alert', bad: stats.denied_24h > 0 },
         ]
       : [],
@@ -73,6 +76,22 @@
         {:else}
           <div class="card empty">No environments yet. <a href="/settings/environments" use:link>Create one</a></div>
         {/each}
+      </div>
+      <div class="row" style="margin:20px 0 8px"><h3 style="margin:0">Certificates by expiry</h3><a class="right small" href="/certificates" use:link>All →</a></div>
+      <div class="card flush">
+        <table class="t">
+          <tbody>
+            {#each certs.slice(0, 6) as c (c.id)}
+              <tr>
+                <td><a class="mono" href="/certificates/{enc(c.name)}" use:link>{c.name}</a></td>
+                <td class="faint small nowrap">{date(c.not_after)}</td>
+                <td style="text-align:right"><span class="badge {statusClass[c.status]}">{expiresIn(c.not_after)}</span></td>
+              </tr>
+            {:else}
+              <tr><td class="faint">No certificates yet. <a href="/certificates" use:link>Issue or import one</a></td></tr>
+            {/each}
+          </tbody>
+        </table>
       </div>
     </section>
     {#if can('audit')}

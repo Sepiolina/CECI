@@ -102,10 +102,11 @@ type Principal struct {
 	Kind        string    `json:"kind"` // user | service
 	Name        string    `json:"name"`
 	DisplayName string    `json:"display_name"`
-	Method      string    `json:"auth_method"` // session | token
+	Method      string    `json:"auth_method"` // session | token | mtls
 	Bindings    []Binding `json:"bindings"`
 	TokenScopes []Scope   `json:"-"`
 	TokenID     string    `json:"-"`
+	CertSerial  string    `json:"-"`
 	SessionHash string    `json:"-"`
 	CSRF        string    `json:"-"`
 }
@@ -174,6 +175,20 @@ func (p *Principal) CanAny(perm Perm) bool {
 func (p *Principal) IsOwner() bool {
 	for _, b := range p.Bindings {
 		if b.Role == "owner" && (b.Scope == "*" || b.Scope == "**") {
+			return true
+		}
+	}
+	return false
+}
+
+// ScopesAllow reports whether the token scopes (if any) permit perm on
+// resource. Principals without token scopes are allowed.
+func (p *Principal) ScopesAllow(perm Perm, resource string) bool {
+	if len(p.TokenScopes) == 0 {
+		return true
+	}
+	for _, s := range p.TokenScopes {
+		if s.Perm == perm && (Match(s.Glob, resource) || isAncestorScope(s.Glob, resource)) {
 			return true
 		}
 	}

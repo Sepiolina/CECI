@@ -38,6 +38,13 @@ Usage:
   ceci admin    reset-password NAME [--config FILE]               set a new password for a user
   ceci audit    verify|prune [--config FILE]                      check the audit hash chains / apply retention
   ceci backup   --out FILE [--config FILE]                        write a consistent copy of the database
+  ceci ca       show|rotate-intermediate [--config FILE]          internal certificate authority
+
+Service-side commands (talk to a CECI server):
+  ceci enroll   --server URL --token T --ca-fingerprint FP --out DIR    get a certificate for a key made here
+  ceci renew    --server URL --dir DIR                                  renew that certificate over mTLS
+  ceci run      [--env E] [--config NAME]... [--cert NAME] -- CMD ARGS  run CMD with configs and certs injected
+
   ceci version
 
 Config is read from --config, ./ceci.yaml or /etc/ceci/ceci.yaml; CECI_* env vars override it.
@@ -61,6 +68,14 @@ func main() {
 		err = cmdAudit(args)
 	case "backup":
 		err = cmdBackup(args)
+	case "ca":
+		err = cmdCA(args)
+	case "enroll":
+		err = cmdEnroll(args)
+	case "renew":
+		err = cmdRenew(args)
+	case "run":
+		err = cmdRun(args)
 	case "version", "--version", "-v":
 		fmt.Println("ceci", version)
 	case "help", "--help", "-h":
@@ -154,6 +169,11 @@ func cmdInit(args []string) error {
 	} else {
 		fmt.Println("database already has users; nothing to bootstrap")
 	}
+	m, err := a.Certs(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Println("internal CA ready, root fingerprint:", m.CAInfo().Fingerprint)
 	fmt.Println("start with: ceci serve --config", *cfgOut)
 	return nil
 }
@@ -195,7 +215,14 @@ func cmdServe(args []string) error {
 		log.Warn("first run: created owner 'admin'; the password is in the file below (delete it after signing in)", "file", pwFile)
 	}
 
-	srv, err := server.New(server.Deps{Config: cfg, Store: a.Store, Keyring: a.Keyring, Audit: a.Audit, Log: log, Version: version})
+	cm, err := a.Certs(ctx)
+	if err != nil {
+		return err
+	}
+	if err := cm.EnsureServerCert(ctx); err != nil {
+		return err
+	}
+	srv, err := server.New(server.Deps{Config: cfg, Store: a.Store, Keyring: a.Keyring, Audit: a.Audit, Certs: cm, Log: log, Version: version})
 	if err != nil {
 		return err
 	}
@@ -204,31 +231,53 @@ func cmdServe(args []string) error {
 	go func() { a.Audit.Run(bg); close(auditDone) }()
 	go srv.Run(bg)
 
-	hs := &http.Server{Addr: cfg.Listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout: 60 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second}
-	errCh := make(chan error, 1)
-	useTLS := cfg.TLS.CertFile != ""
-	go func() {
-		var err error
-		if useTLS {
-			hs.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-			err = hs.ListenAndServeTLS(cfg.TLS.CertFile, cfg.TLS.KeyFile)
-		} else {
-			err = hs.ListenAndServe()
+	newHTTP := func(addr string, tc *tls.Config) *http.Server {
+		return &http.Server{Addr: addr, Handler: srv.Handler(), TLSConfig: tc, ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout: 60 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second,
+			ErrorLog: slogErrorLog(log)}
+	}
+	var mainTLS *tls.Config
+	switch {
+	case cfg.TLS.CertFile != "":
+		kp, err := tls.LoadX509KeyPair(cfg.TLS.CertFile, cfg.TLS.KeyFile)
+		if err != nil {
+			cancelBG()
+			return fmt.Errorf("tls: %w", err)
 		}
-		if !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-		close(errCh)
-	}()
+		mainTLS = cm.TLSConfig(&kp, false)
+	case cfg.TLS.Internal:
+		mainTLS = cm.TLSConfig(nil, false)
+	}
+	servers := []*http.Server{newHTTP(cfg.Listen, mainTLS)}
+	if cfg.MTLSListen != "" && cfg.MTLSListen != cfg.Listen {
+		servers = append(servers, newHTTP(cfg.MTLSListen, cm.TLSConfig(nil, cfg.TLS.ClientAuth == "require")))
+	}
+	errCh := make(chan error, len(servers))
+	for _, hs := range servers {
+		go func(hs *http.Server) {
+			var err error
+			if hs.TLSConfig != nil {
+				err = hs.ListenAndServeTLS("", "")
+			} else {
+				err = hs.ListenAndServe()
+			}
+			if !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("%s: %w", hs.Addr, err)
+			}
+		}(hs)
+	}
 	scheme := "http"
-	if useTLS {
+	if mainTLS != nil {
 		scheme = "https"
 	}
-	log.Info("ceci started", "version", version, "listen", scheme+"://"+cfg.Listen, "config", used,
-		"data_dir", cfg.DataDir, "master_key_id", a.Keyring.ID())
-	if !useTLS && !strings.HasPrefix(cfg.Listen, "127.") && !strings.HasPrefix(cfg.Listen, "localhost") && !strings.HasPrefix(cfg.Listen, "[::1]") {
-		log.Warn("serving plain HTTP on a non-loopback address; configure tls.cert_file/key_file or a TLS reverse proxy")
+	attrs := []any{"version", version, "listen", scheme + "://" + cfg.Listen}
+	if len(servers) > 1 {
+		attrs = append(attrs, "mtls", "https://"+cfg.MTLSListen, "client_auth", cfg.TLS.ClientAuth)
+	}
+	log.Info("ceci started", append(attrs, "config", used, "data_dir", cfg.DataDir, "master_key_id", a.Keyring.ID(),
+		"ca_fingerprint", cm.CAInfo().Fingerprint)...)
+	if mainTLS == nil && !strings.HasPrefix(cfg.Listen, "127.") && !strings.HasPrefix(cfg.Listen, "localhost") && !strings.HasPrefix(cfg.Listen, "[::1]") {
+		log.Warn("serving plain HTTP on a non-loopback address; set tls.internal: true, tls.cert_file/key_file or use a TLS reverse proxy")
 	}
 
 	select {
@@ -240,7 +289,9 @@ func cmdServe(args []string) error {
 	}
 	shCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = hs.Shutdown(shCtx)
+	for _, hs := range servers {
+		_ = hs.Shutdown(shCtx)
+	}
 	cancelBG()
 	<-auditDone
 	return nil

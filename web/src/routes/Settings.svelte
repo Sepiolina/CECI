@@ -6,6 +6,7 @@
   import { ago, bytes, copy } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
   import Modal from '../lib/components/Modal.svelte';
+  import SettingsNotify from './SettingsNotify.svelte';
 
   let { tab }: { tab: string } = $props();
 
@@ -13,6 +14,7 @@
     { id: 'environments', label: 'Environments', show: true },
     { id: 'access', label: 'Services & tokens', show: true },
     { id: 'audit', label: 'Audit & retention', show: can('audit') },
+    { id: 'notifications', label: 'Notifications', show: can('admin') },
     { id: 'account', label: 'Account', show: true },
     { id: 'about', label: 'About', show: true },
   ]);
@@ -260,7 +262,7 @@
       <section style="margin-bottom:24px">
         <div class="row" style="margin-bottom:8px">
           <h2 style="margin:0">Services</h2>
-          <span class="faint small">Machine identities for your microservices. They authenticate with tokens (mTLS certificates in milestone 2).</span>
+          <span class="faint small">Machine identities for your microservices. They authenticate with an API token or an mTLS client certificate.</span>
           <button class="btn primary right" onclick={() => openSvc('service')}><Icon name="plus" /> New service</button>
         </div>
         <div class="card flush">
@@ -274,6 +276,7 @@
                   <td class="faint">{tokens.filter((t) => t.principal_id === p.id).length}</td>
                   <td class="nowrap" style="text-align:right">
                     <button class="btn sm" onclick={() => openTok(p.id, `${p.name}-token`)}><Icon name="key" size={13} /> New token</button>
+                    <a class="btn sm" href="/certificates?issue={enc(p.name)}" use:link title="Issue an mTLS client certificate"><Icon name="cert" size={13} /> Certificate</a>
                     <button class="btn sm" onclick={() => togglePrincipal(p)}>{p.disabled ? 'Enable' : 'Disable'}</button>
                     <button class="btn sm danger" onclick={() => deletePrincipal(p)}><Icon name="trash" size={13} /></button>
                   </td>
@@ -382,6 +385,9 @@
       point. Old rows run hourly; export them first (<code>stream: file:…</code> in <code>ceci.yaml</code>) if you need to keep them longer.
     </p>
 
+  {:else if tab === 'notifications'}
+    <SettingsNotify />
+
   {:else if tab === 'account'}
     <div class="grid cols-3" style="align-items:start">
       <form class="card col" onsubmit={changePw}>
@@ -409,7 +415,8 @@
         <tbody>
           <tr><td class="faint">Version</td><td class="mono">{info?.version}</td></tr>
           <tr><td class="faint">Uptime</td><td>{info ? Math.floor(info.uptime_s / 3600) + 'h ' + Math.floor((info.uptime_s % 3600) / 60) + 'm' : ''}</td></tr>
-          <tr><td class="faint">TLS</td><td>{info?.tls ? 'enabled' : 'off (use a TLS reverse proxy or set tls.cert_file)'}</td></tr>
+          <tr><td class="faint">TLS</td><td>{info?.tls ? 'enabled' : 'off for the web UI (set tls.internal or tls.cert_file, or use a TLS reverse proxy)'}</td></tr>
+          {#if info?.mtls_listen}<tr><td class="faint">mTLS for services</td><td class="mono">https://{info.mtls_listen}</td></tr>{/if}
           {#if info?.master_key_id}<tr><td class="faint">Master key ID</td><td class="mono">{info.master_key_id}</td></tr>{/if}
           {#if info?.data_dir}<tr><td class="faint">Data directory</td><td class="mono">{info.data_dir}</td></tr>{/if}
           {#if info?.db_bytes}<tr><td class="faint">Database size</td><td>{bytes(info.db_bytes)}</td></tr>{/if}

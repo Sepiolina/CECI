@@ -17,6 +17,8 @@
   import CollectionView from './routes/CollectionView.svelte';
   import Audit from './routes/Audit.svelte';
   import Settings from './routes/Settings.svelte';
+  import Certificates from './routes/Certificates.svelte';
+  import CertView from './routes/CertView.svelte';
 
   setUnauthorizedHandler(() => {
     if (session.me) setMe(null);
@@ -55,7 +57,7 @@
     { href: '/configs', label: 'Configs', icon: 'file', show: true },
     { href: '/compare', label: 'Compare', icon: 'columns', show: true },
     { href: '/collections', label: 'Collections', icon: 'db', show: true },
-    { href: '/certificates', label: 'Certificates', icon: 'shield', show: true, soon: true },
+    { href: '/certificates', label: 'Certificates', icon: 'cert', show: true, soon: false },
     { href: '/audit', label: 'Audit log', icon: 'list', show: can('audit') },
     { href: '/settings', label: 'Settings', icon: 'cog', show: true },
   ]);
@@ -129,13 +131,10 @@
           <Audit />
         {:else if match('/settings/:tab?', p)}
           <Settings tab={match('/settings/:tab?', p)!.tab ?? 'environments'} />
+        {:else if match('/certificates/:name', p)}
+          <CertView name={match('/certificates/:name', p)!.name} />
         {:else if match('/certificates', p)}
-          <div class="page">
-            <div class="empty card">
-              <div class="big">Certificates arrive in milestone 2</div>
-              Internal CA, certificate tracking with expiry alerts, downloadable bundles and mTLS.
-            </div>
-          </div>
+          <Certificates />
         {:else}
           <div class="page"><div class="empty"><div class="big">Page not found</div><a href="/" use:link>Back to the dashboard</a></div></div>
         {/if}

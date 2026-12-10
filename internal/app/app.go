@@ -11,6 +11,7 @@ import (
 
 	"ceci/internal/audit"
 	"ceci/internal/auth"
+	"ceci/internal/certs"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
 	"ceci/internal/store"
@@ -88,6 +89,15 @@ func (a *App) checkKey(ctx context.Context) error {
 		return fmt.Errorf("the master key (%s) does not match this database", a.Keyring.ID())
 	}
 	return nil
+}
+
+// Certs returns the certificate manager, creating the internal CA on first use.
+func (a *App) Certs(ctx context.Context) (*certs.Manager, error) {
+	m := certs.New(a.Store, a.Keyring, a.Audit, a.Config, a.Log)
+	if err := m.EnsureCA(ctx); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 func (a *App) Close() {
