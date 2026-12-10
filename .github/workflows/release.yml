@@ -12,9 +12,19 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # git describe gives the version
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot
+      # fetch. Full history and tags: git describe gives the version.
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}"
+          git config "http.${{ github.server_url }}/.extraheader" \
+            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git fetch -q --tags origin "+${{ github.ref }}:refs/remotes/origin/ci"
+          git checkout -q --detach refs/remotes/origin/ci
+          git describe --tags --always
 
       - uses: actions/setup-go@v5
         with:
