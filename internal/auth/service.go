@@ -47,7 +47,12 @@ type PrincipalInfo struct {
 	Disabled    bool      `json:"disabled"`
 	CreatedAt   int64     `json:"created_at"`
 	Bindings    []Binding `json:"bindings"`
-	HasPassword bool      `json:"has_password"`
+	// GroupBindings come from auth.oidc.group_bindings at the last sign-in;
+	// they are replaced at every sign-in and cannot be edited here.
+	GroupBindings []Binding `json:"group_bindings"`
+	Groups        []string  `json:"groups"`
+	HasPassword   bool      `json:"has_password"`
+	OIDC          bool      `json:"oidc"`
 }
 
 // CreatePrincipal inserts a user or service with role bindings (and password for users).
@@ -79,8 +84,27 @@ func CreatePrincipal(ctx context.Context, tx *store.Tx, kind, name, display, pas
 	return id, nil
 }
 
+// SetBindings replaces the principal's own role bindings. Bindings that come
+// from group mappings are left alone.
 func SetBindings(ctx context.Context, tx *store.Tx, id int64, bindings []Binding) error {
-	if _, err := tx.ExecContext(ctx, "DELETE FROM role_bindings WHERE principal_id = ?", id); err != nil {
+	return setBindings(ctx, tx, id, "", bindings)
+}
+
+// SetGroupBindings records the principal's groups and replaces the role
+// bindings that come from them.
+func SetGroupBindings(ctx context.Context, tx *store.Tx, id int64, groups []string, bindings []Binding) error {
+	if groups == nil {
+		groups = []string{}
+	}
+	g, _ := json.Marshal(groups)
+	if _, err := tx.ExecContext(ctx, "UPDATE principals SET groups = ? WHERE id = ?", string(g), id); err != nil {
+		return err
+	}
+	return setBindings(ctx, tx, id, "group", bindings)
+}
+
+func setBindings(ctx context.Context, tx *store.Tx, id int64, source string, bindings []Binding) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM role_bindings WHERE principal_id = ? AND source = ?", id, source); err != nil {
 		return err
 	}
 	for _, b := range bindings {
@@ -94,8 +118,8 @@ func SetBindings(ctx context.Context, tx *store.Tx, id int64, bindings []Binding
 		if !ValidGlob(b.Scope) {
 			return fmt.Errorf("invalid scope %q", b.Scope)
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO role_bindings(principal_id, role, scope) VALUES(?,?,?)",
-			id, b.Role, b.Scope); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO role_bindings(principal_id, role, scope, source) VALUES(?,?,?,?)",
+			id, b.Role, b.Scope, source); err != nil {
 			return err
 		}
 	}
@@ -128,15 +152,20 @@ func SetPassword(ctx context.Context, tx *store.Tx, id int64, name, pw string) e
 func (s *Service) loadPrincipal(ctx context.Context, q store.Querier, id int64) (*Principal, error) {
 	p := &Principal{ID: id}
 	var disabled bool
-	err := q.QueryRowContext(ctx, "SELECT kind, name, display_name, disabled FROM principals WHERE id = ?", id).
-		Scan(&p.Kind, &p.Name, &p.DisplayName, &disabled)
+	var groups string
+	err := q.QueryRowContext(ctx, "SELECT kind, name, display_name, disabled, groups FROM principals WHERE id = ?", id).
+		Scan(&p.Kind, &p.Name, &p.DisplayName, &disabled, &groups)
 	if errors.Is(err, sql.ErrNoRows) || disabled {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	p.Bindings, err = loadBindings(ctx, q, id)
+	_ = json.Unmarshal([]byte(groups), &p.Groups)
+	if p.Groups == nil {
+		p.Groups = []string{}
+	}
+	p.Bindings, err = loadBindings(ctx, q, id, "")
 	return p, err
 }
 
@@ -145,8 +174,32 @@ func (s *Service) PrincipalByID(ctx context.Context, id int64) (*Principal, erro
 	return s.loadPrincipal(ctx, s.st.R, id)
 }
 
-func loadBindings(ctx context.Context, q store.Querier, id int64) ([]Binding, error) {
-	rows, err := q.QueryContext(ctx, "SELECT role, scope FROM role_bindings WHERE principal_id = ? ORDER BY id", id)
+// PrincipalIn loads an enabled principal through q (e.g. inside a transaction).
+func (s *Service) PrincipalIn(ctx context.Context, q store.Querier, id int64) (*Principal, error) {
+	return s.loadPrincipal(ctx, q, id)
+}
+
+// PrincipalByName loads an enabled principal by name.
+func (s *Service) PrincipalByName(ctx context.Context, q store.Querier, name string) (*Principal, error) {
+	var id int64
+	if err := q.QueryRowContext(ctx, "SELECT id FROM principals WHERE name = ?", name).Scan(&id); err != nil {
+		return nil, ErrNotFound
+	}
+	return s.loadPrincipal(ctx, q, id)
+}
+
+// loadBindings returns the principal's bindings: all of them when source is
+// "", or only those of one source ("own" or "group").
+func loadBindings(ctx context.Context, q store.Querier, id int64, source string) ([]Binding, error) {
+	query := "SELECT role, scope FROM role_bindings WHERE principal_id = ?"
+	args := []any{id}
+	switch source {
+	case "own":
+		query += " AND source = ''"
+	case "group":
+		query += " AND source = 'group'"
+	}
+	rows, err := q.QueryContext(ctx, query+" ORDER BY id", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -376,8 +429,9 @@ func ListTokens(ctx context.Context, q store.Querier, principalID int64) ([]Toke
 }
 
 func ListPrincipals(ctx context.Context, q store.Querier) ([]PrincipalInfo, error) {
-	rows, err := q.QueryContext(ctx, `SELECT p.id, p.kind, p.name, p.display_name, p.disabled, p.created_at,
-		EXISTS(SELECT 1 FROM credentials c WHERE c.principal_id = p.id AND c.kind = 'password')
+	rows, err := q.QueryContext(ctx, `SELECT p.id, p.kind, p.name, p.display_name, p.disabled, p.created_at, p.groups,
+		EXISTS(SELECT 1 FROM credentials c WHERE c.principal_id = p.id AND c.kind = 'password'),
+		EXISTS(SELECT 1 FROM credentials c WHERE c.principal_id = p.id AND c.kind = 'oidc')
 		FROM principals p ORDER BY p.kind DESC, p.name`)
 	if err != nil {
 		return nil, err
@@ -385,15 +439,23 @@ func ListPrincipals(ctx context.Context, q store.Querier) ([]PrincipalInfo, erro
 	var out []PrincipalInfo
 	for rows.Next() {
 		var p PrincipalInfo
-		if err := rows.Scan(&p.ID, &p.Kind, &p.Name, &p.DisplayName, &p.Disabled, &p.CreatedAt, &p.HasPassword); err != nil {
+		var groups string
+		if err := rows.Scan(&p.ID, &p.Kind, &p.Name, &p.DisplayName, &p.Disabled, &p.CreatedAt, &groups, &p.HasPassword, &p.OIDC); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		_ = json.Unmarshal([]byte(groups), &p.Groups)
+		if p.Groups == nil {
+			p.Groups = []string{}
 		}
 		out = append(out, p)
 	}
 	rows.Close()
 	for i := range out {
-		if out[i].Bindings, err = loadBindings(ctx, q, out[i].ID); err != nil {
+		if out[i].Bindings, err = loadBindings(ctx, q, out[i].ID, "own"); err != nil {
+			return nil, err
+		}
+		if out[i].GroupBindings, err = loadBindings(ctx, q, out[i].ID, "group"); err != nil {
 			return nil, err
 		}
 	}

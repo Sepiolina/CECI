@@ -22,7 +22,9 @@
   // editor drawer
   let editing = $state<{ isNew: boolean; key: string; value: string; ttl: string; ttlMode: 'keep' | 'set' | 'none' | 'default'; labels: string; rev: number; access: 'shared' | 'private' } | null>(null);
   let settingsOpen = $state(false);
-  let sf = $state({ description: '', default_ttl: '', max_ttl: '', audit_reads: '' });
+  let sf = $state({ description: '', default_ttl: '', max_ttl: '', audit_reads: '', rls: { read: '', create: '', write: '', delete: '' } });
+  let rt = $state({ action: 'read', principal: '', key: '', labels: '' });
+  let rtResult = $state<Record<string, any> | null>(null);
 
   const base = $derived(`/v1/envs/${enc(env)}`);
   const kvBase = $derived(`${base}/kv/${enc(name)}`);
@@ -163,18 +165,29 @@
 
   function openSettings() {
     if (!coll) return;
-    sf = { description: coll.description, default_ttl: coll.default_ttl, max_ttl: coll.max_ttl, audit_reads: coll.audit_reads };
+    sf = { description: coll.description, default_ttl: coll.default_ttl, max_ttl: coll.max_ttl, audit_reads: coll.audit_reads,
+      rls: { read: coll.rls?.read ?? '', create: coll.rls?.create ?? '', write: coll.rls?.write ?? '', delete: coll.rls?.delete ?? '' } };
+    rtResult = null;
     settingsOpen = true;
   }
 
   async function saveSettings(e: Event) {
     e.preventDefault();
     try {
-      const body: Record<string, unknown> = { description: sf.description, audit_reads: sf.audit_reads };
+      const body: Record<string, unknown> = { description: sf.description, audit_reads: sf.audit_reads, rls: sf.rls };
       if (coll?.mode !== 'persistent') { body.default_ttl = sf.default_ttl || '0'; body.max_ttl = sf.max_ttl || '0'; }
       coll = await api.patch<Collection>(`${base}/collections/${enc(name)}`, body);
       settingsOpen = false;
       toast('Collection updated');
+    } catch (err) {
+      toastError(err);
+    }
+  }
+
+  async function testPolicy() {
+    try {
+      const labels = Object.fromEntries(rt.labels.split('\n').map((l) => l.split('=')).filter((p) => p.length === 2 && p[0].trim()).map(([k, v]) => [k.trim(), v.trim()]));
+      rtResult = await api.post(`${base}/collections/${enc(name)}/rls/test`, { policy: sf.rls, action: rt.action, principal: rt.principal, key: rt.key, labels });
     } catch (err) {
       toastError(err);
     }
@@ -206,6 +219,7 @@
       <span class="badge {coll.mode === 'expiring' ? 'warn' : coll.mode === 'mixed' ? 'info' : ''}">{coll.mode}{coll.mode !== 'persistent' && coll.default_ttl !== '0' ? ` · ttl ${coll.default_ttl}` : ''}{coll.max_ttl !== '0' ? ` · max ${coll.max_ttl}` : ''}</span>
       <span class="badge">{coll.value_type}</span>
       {#if coll.encrypted}<span class="badge ok"><Icon name="lock" size={11} /> encrypted</span>{/if}
+      {#if coll.rls}<span class="badge info" title="Row-level security is on">row-level security</span>{/if}
       <span class="faint small">{coll.keys.toLocaleString()} live keys</span>
     {/if}
     <div class="right row">
@@ -319,7 +333,7 @@
 {/if}
 
 {#if settingsOpen && coll}
-  <Modal title="Collection settings" onclose={() => (settingsOpen = false)}>
+  <Modal title="Collection settings" onclose={() => (settingsOpen = false)} width={680}>
     <form id="collset" class="form-grid" onsubmit={saveSettings}>
       <label class="field full">Description <input class="input" bind:value={sf.description} /></label>
       {#if coll.mode !== 'persistent'}
@@ -335,6 +349,39 @@
         </select>
         <span class="hint">Writes are always logged. Mode, value type and encryption are fixed at creation.</span>
       </label>
+      <div class="field full">
+        <b>Row-level security</b>
+        <span class="hint">Optional CEL expressions, checked per key on top of roles. Empty = allowed. Errors deny.
+          Variables: <code>principal</code> {'{'}id, name, kind, groups, roles, admin{'}'}, <code>row</code> {'{'}key, owner, owner_name, labels, access, created_at, updated_at, expires_at{'}'},
+          <code>request</code> {'{'}ip, project, env, collection, action, labels{'}'}, <code>now</code> (ms).</span>
+      </div>
+      {#each [['read', 'Read (get, list)', 'row.owner == principal.id || "ops" in principal.groups'], ['create', 'Create (new keys)', '"team" in request.labels'], ['write', 'Write (update, incr)', 'row.owner == principal.id'], ['delete', 'Delete', 'principal.admin']] as [act, label, ph]}
+        <label class="field full">{label}
+          <input class="input mono" bind:value={sf.rls[act as 'read' | 'create' | 'write' | 'delete']} placeholder={ph} />
+        </label>
+      {/each}
+      <div class="field full">
+        <span class="hint">Try the policy above (unsaved) for a principal and a key:</span>
+        <div class="row wrap">
+          <select class="input" style="width:auto" bind:value={rt.action}>
+            <option>read</option><option>create</option><option>write</option><option>delete</option>
+          </select>
+          <input class="input" style="width:140px" bind:value={rt.principal} placeholder="principal (you)" />
+          <input class="input mono" style="width:140px" bind:value={rt.key} placeholder="key" />
+          <button type="button" class="btn sm" onclick={testPolicy} disabled={!rt.key}>Test</button>
+        </div>
+        {#if rt.action === 'create' || rt.action === 'write'}
+          <textarea class="input mono" rows="2" bind:value={rt.labels} placeholder="labels sent, one key=value per line"></textarea>
+        {/if}
+        {#if rtResult}
+          <p class="small">
+            <span class="badge {rtResult.allowed ? 'ok' : 'err'}">{rtResult.allowed ? 'allowed' : 'denied'}</span>
+            for <b>{rtResult.principal ?? rt.principal}</b>{rtResult.row_exists ? '' : ' (key does not exist)'}
+            {#if rtResult.error}<br /><span class="mono">{rtResult.error}</span>{/if}
+            {#if rtResult.note}<br /><span class="faint">{rtResult.note}</span>{/if}
+          </p>
+        {/if}
+      </div>
     </form>
     <hr />
     <button class="btn danger" onclick={deleteColl}><Icon name="trash" /> Delete collection…</button>

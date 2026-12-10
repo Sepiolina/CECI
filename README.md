@@ -32,7 +32,7 @@ See [DESIGN.md](DESIGN.md) for the full design and roadmap.
 |---|---|
 | M1 core: configs, compare, KV, encryption, local auth, tokens, audit, web app, pm2/systemd | **done** |
 | M2 certificates: internal CA, tracking + expiry alerts, bundle download, mTLS, file injection | **done** |
-| M3 access: IP allow-lists per env, OIDC sign-in, row-level security | planned |
+| M3 access: IP allow-lists per env, OIDC sign-in, row-level security | **done** (auto-map by IP and four-eyes approval come later) |
 | M4 polish: live updates (SSE), `ceci agent`, metrics, scheduled backups, release builds | planned |
 
 ## Quick start
@@ -131,6 +131,9 @@ Access rules follow the same shape: `proj/<project>/env/<env>/config/<name>`; an
 |---|---|
 | `GET/POST /v1/projects`, `GET/PATCH/DELETE /v1/projects/{project}` | projects (delete needs `?confirm=<name>`) |
 | `GET/POST /v1/envs`, `PATCH/DELETE /v1/envs/{env}` | environments |
+| `PATCH /v1/envs/{env}` with `network_policy` | who can reach an environment (IP ranges, mTLS) |
+| `GET /v1/auth/methods`, `GET /v1/auth/oidc/start`, `.../callback` | sign-in options, single sign-on |
+| `POST .../collections/{coll}/rls/test` | try a row-level security policy |
 | `GET/PUT/DELETE /v1/envs/{env}/configs/{name}` | config content (`?format=raw\|json\|yaml\|dotenv\|export`, `?version=N`) |
 | `GET .../configs/{name}/versions`, `POST .../rollback` | history |
 | `GET /v1/compare?name=api.env&envs=dev,prod` | key matrix (secrets masked, hashes shown) |
@@ -162,6 +165,41 @@ everyone else it does not show up.
 cannot be unencrypted unless `kv.allow_unencrypted: true`. HTTPS offers hybrid ML-KEM key exchange
 (X25519MLKEM768) first. Set `tls.post_quantum: require` to refuse clients without it. See
 DESIGN.md §9.1.
+
+**Who can reach an environment.** Settings → Environments → *Reachable from* limits an
+environment's configs and collections to IP ranges, and can require a CECI client certificate:
+
+```bash
+curl -X PATCH -H "Authorization: Bearer $CECI_TOKEN" -d '{"reason": "lock prod",
+  "network_policy": {"allow_cidrs": ["10.0.1.0/24"], "deny_cidrs": [], "require_mtls": true}}' \
+  https://ceci.internal:8443/v1/envs/prod
+```
+
+Other callers get 403, audited as `ip_denied`, and lists leave the environment out. The policy itself
+stays editable from anywhere, so a mistake cannot lock you out.
+
+**Single sign-on (OIDC).** Any OpenID Connect provider works (Keycloak, Authentik, Zitadel, Dex,
+Google, Entra ID). Register CECI with the redirect URL `<public_url>/v1/auth/oidc/callback`, then set
+`auth.oidc` in `ceci.yaml`. The sign-in page gets a *Sign in with …* button. Users are created on
+first sign-in and linked to the provider's account ID, never matched by name or e-mail.
+`group_bindings` turn provider groups into CECI roles; they are refreshed at every sign-in.
+`allowed_domains` and `allowed_groups` limit who may sign in. Once it works, set
+`auth.local_login: false`: after that, only owners can still use a password, as a break-glass way in.
+
+**Row-level security.** A collection can have CEL policies, one each for read, create, write and
+delete, checked per key on top of roles:
+
+```json
+{"rls": {"read":   "row.owner == principal.id || \"ops\" in principal.groups",
+         "create": "\"team\" in request.labels",
+         "write":  "row.owner == principal.id",
+         "delete": "principal.admin"}}
+```
+
+Keys a policy refuses are invisible to the caller (404, left out of lists, which still return full
+pages), writes get 403, and every refusal is audited with the reason. A policy that fails to evaluate
+denies. Collection settings in the web app have an editor and a *Test* panel that tries a draft
+policy for any principal and key before you save it (`POST .../collections/{coll}/rls/test`).
 
 Errors are RFC 9457 `application/problem+json`. Every response has an `X-Request-ID`. Send your
 own to trace a call across services in the audit log.

@@ -131,6 +131,43 @@ type Webhook struct {
 
 type AuthConfig struct {
 	SessionTTL Duration `yaml:"session_ttl"`
+	// LocalLogin allows signing in with a CECI password. When false (once OIDC
+	// works), only owners can still use a password: the break-glass account.
+	LocalLogin *bool      `yaml:"local_login"`
+	OIDC       OIDCConfig `yaml:"oidc"`
+}
+
+// LocalLoginEnabled reports whether every user may sign in with a password.
+func (a AuthConfig) LocalLoginEnabled() bool { return a.LocalLogin == nil || *a.LocalLogin }
+
+// OIDCConfig is sign-in through an OpenID Connect provider (Keycloak,
+// Authentik, Zitadel, Dex, Google, Entra ID, ...).
+type OIDCConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	Name    string `yaml:"name"` // shown on the button: "Sign in with <name>"
+	Issuer  string `yaml:"issuer"`
+	// ClientID and ClientSecret of CECI's client at the provider. The secret
+	// can be given as env:VAR or file:/path instead of the value.
+	ClientID     string   `yaml:"client_id"`
+	ClientSecret string   `yaml:"client_secret"`
+	Scopes       []string `yaml:"scopes"`
+	// RedirectURL defaults to <public_url>/v1/auth/oidc/callback.
+	RedirectURL string `yaml:"redirect_url"`
+	// UsernameClaim names new users; default preferred_username, then email.
+	UsernameClaim string `yaml:"username_claim"`
+	GroupsClaim   string `yaml:"groups_claim"`
+	// AllowedDomains, when set, admit only verified e-mail addresses in them.
+	AllowedDomains []string `yaml:"allowed_domains"`
+	// AllowedGroups, when set, admit only members of at least one of them.
+	AllowedGroups []string `yaml:"allowed_groups"`
+	// GroupBindings give the members of a provider group CECI roles, e.g.
+	// ceci-admins: [{role: admin, scope: "**"}]. They are refreshed at every sign-in.
+	GroupBindings map[string][]RoleBinding `yaml:"group_bindings"`
+}
+
+type RoleBinding struct {
+	Role  string `yaml:"role" json:"role"`
+	Scope string `yaml:"scope" json:"scope"`
 }
 
 type AuditConfig struct {
@@ -220,6 +257,9 @@ func applyEnv(c *Config) {
 	set("CECI_PUBLIC_URL", &c.PublicURL)
 	set("CECI_TLS_CERT_FILE", &c.TLS.CertFile)
 	set("CECI_TLS_POST_QUANTUM", &c.TLS.PostQuantum)
+	set("CECI_AUTH_OIDC_ISSUER", &c.Auth.OIDC.Issuer)
+	set("CECI_AUTH_OIDC_CLIENT_ID", &c.Auth.OIDC.ClientID)
+	set("CECI_AUTH_OIDC_CLIENT_SECRET", &c.Auth.OIDC.ClientSecret)
 	set("CECI_TLS_KEY_FILE", &c.TLS.KeyFile)
 	set("CECI_LOG_LEVEL", &c.LogLevel)
 	if v := os.Getenv("CECI_MASTER_KEY_FILE"); v != "" {
@@ -255,6 +295,23 @@ func (c *Config) Validate() error {
 	case "prefer", "require":
 	default:
 		return errors.New("tls.post_quantum must be prefer or require")
+	}
+	if o := &c.Auth.OIDC; o.Enabled {
+		if o.Issuer == "" || o.ClientID == "" {
+			return errors.New("auth.oidc needs issuer and client_id")
+		}
+		if len(o.Scopes) == 0 {
+			o.Scopes = []string{"openid", "profile", "email"}
+		}
+		if o.GroupsClaim == "" {
+			o.GroupsClaim = "groups"
+		}
+		if o.Name == "" {
+			o.Name = "single sign-on"
+		}
+	}
+	if !c.Auth.LocalLoginEnabled() && !c.Auth.OIDC.Enabled {
+		return errors.New("auth.local_login: false needs auth.oidc.enabled: true, or nobody but owners could sign in")
 	}
 	if c.TLS.Internal && c.TLS.CertFile != "" {
 		return errors.New("set either tls.internal or tls.cert_file, not both")
@@ -321,6 +378,21 @@ master_key: file:%s             # or env:CECI_MASTER_KEY
 
 auth:
   session_ttl: 7d
+  local_login: true             # false once OIDC works: then only owners can use a password (break-glass)
+  oidc:
+    enabled: false
+    name: Keycloak              # the button says "Sign in with Keycloak"
+    issuer: https://auth.example.com/realms/main
+    client_id: ceci
+    client_secret: env:CECI_OIDC_SECRET   # or file:/path, or the value itself
+    scopes: [openid, profile, email, groups]
+    # redirect_url: https://ceci.example.com/v1/auth/oidc/callback   (default: public_url + that path)
+    groups_claim: groups
+    allowed_domains: []         # e.g. [example.com]: only verified addresses there
+    allowed_groups: []          # e.g. [ceci-users]: only members may sign in
+    group_bindings:             # provider group -> CECI roles, refreshed at every sign-in
+      # ceci-admins: [{role: admin, scope: "**"}]
+      # devs:        [{role: editor, scope: "proj/shop/env/dev/**"}]
 
 audit:
   reads: sampled                # sampled | all | none

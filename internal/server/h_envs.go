@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -27,24 +28,28 @@ type Env struct {
 	CreatedAt   int64  `json:"created_at"`
 	Configs     int    `json:"configs"`
 	Collections int    `json:"collections"`
+
+	NetworkPolicy *NetPolicy `json:"network_policy"`
 }
 
 func envResource(pj, name string) string { return projectResource(pj) + "/env/" + name }
 
 func getEnv(ctx context.Context, q store.Querier, pj, name string) (*Env, error) {
 	e := &Env{Project: pj}
-	err := q.QueryRowContext(ctx, `SELECT e.id, e.name, e.color, e.protected, e.position, e.created_at
+	var pol string
+	err := q.QueryRowContext(ctx, `SELECT e.id, e.name, e.color, e.protected, e.position, e.created_at, e.network_policy
 		FROM environments e JOIN projects p ON p.id = e.project_id WHERE p.name = ? AND e.name = ?`, pj, name).
-		Scan(&e.ID, &e.Name, &e.Color, &e.Protected, &e.Position, &e.CreatedAt)
+		Scan(&e.ID, &e.Name, &e.Color, &e.Protected, &e.Position, &e.CreatedAt, &pol)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errStatus(404, "environment %q not found in project %q", name, pj)
 	}
+	e.NetworkPolicy = parseNetPolicy(pol)
 	return e, err
 }
 
 func (s *Server) handleListEnvs(w http.ResponseWriter, r *http.Request) {
 	pj := project(r)
-	rows, err := s.st.R.QueryContext(r.Context(), `SELECT e.id, e.name, e.color, e.protected, e.position, e.created_at,
+	rows, err := s.st.R.QueryContext(r.Context(), `SELECT e.id, e.name, e.color, e.protected, e.position, e.created_at, e.network_policy,
 		(SELECT COUNT(*) FROM config_files c WHERE c.env_id = e.id),
 		(SELECT COUNT(*) FROM collections c WHERE c.env_id = e.id)
 		FROM environments e JOIN projects p ON p.id = e.project_id WHERE p.name = ? ORDER BY e.position, e.id`, pj)
@@ -57,10 +62,12 @@ func (s *Server) handleListEnvs(w http.ResponseWriter, r *http.Request) {
 	out := []Env{}
 	for rows.Next() {
 		e := Env{Project: pj}
-		if err := rows.Scan(&e.ID, &e.Name, &e.Color, &e.Protected, &e.Position, &e.CreatedAt, &e.Configs, &e.Collections); err != nil {
+		var pol string
+		if err := rows.Scan(&e.ID, &e.Name, &e.Color, &e.Protected, &e.Position, &e.CreatedAt, &pol, &e.Configs, &e.Collections); err != nil {
 			s.fail(w, r, err)
 			return
 		}
+		e.NetworkPolicy = parseNetPolicy(pol)
 		if p.Sees(envResource(pj, e.Name)) {
 			out = append(out, e)
 		}
@@ -74,6 +81,8 @@ type envInput struct {
 	Protected *bool   `json:"protected"`
 	Position  *int    `json:"position"`
 	Reason    string  `json:"reason"`
+
+	NetworkPolicy *NetPolicy `json:"network_policy"`
 }
 
 func (in *envInput) validate() error {
@@ -82,6 +91,9 @@ func (in *envInput) validate() error {
 	}
 	if in.Color != nil && !colorRe.MatchString(*in.Color) {
 		return errStatus(400, "color must be #rrggbb")
+	}
+	if in.NetworkPolicy != nil {
+		return in.NetworkPolicy.normalize()
 	}
 	return nil
 }
@@ -186,8 +198,24 @@ func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
 		if in.Position != nil {
 			cur.Position = *in.Position
 		}
-		_, err = tx.ExecContext(r.Context(), "UPDATE environments SET name = ?, color = ?, protected = ?, position = ? WHERE id = ?",
-			cur.Name, cur.Color, cur.Protected, cur.Position, cur.ID)
+		if in.NetworkPolicy != nil {
+			before, _ := json.Marshal(cur.NetworkPolicy)
+			after, _ := json.Marshal(in.NetworkPolicy)
+			if string(before) != string(after) {
+				// Loosening a protected environment's policy needs a reason, like unprotecting it.
+				if cur.Protected && in.Reason == "" {
+					return errStatus(400, "%s is protected: a reason is required to change its network policy", cur.Name)
+				}
+				changes["network_policy"] = in.NetworkPolicy
+				cur.NetworkPolicy = in.NetworkPolicy
+			}
+		}
+		pol, _ := json.Marshal(cur.NetworkPolicy)
+		if cur.NetworkPolicy == nil || cur.NetworkPolicy.empty() {
+			pol = []byte("{}")
+		}
+		_, err = tx.ExecContext(r.Context(), "UPDATE environments SET name = ?, color = ?, protected = ?, position = ?, network_policy = ? WHERE id = ?",
+			cur.Name, cur.Color, cur.Protected, cur.Position, string(pol), cur.ID)
 		if err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
 				return errStatus(409, "environment %q already exists", cur.Name)

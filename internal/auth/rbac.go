@@ -117,6 +117,7 @@ type Principal struct {
 	DisplayName string    `json:"display_name"`
 	Method      string    `json:"auth_method"` // session | token | mtls
 	Bindings    []Binding `json:"bindings"`
+	Groups      []string  `json:"groups"` // from the identity provider (OIDC)
 	TokenScopes []Scope   `json:"-"`
 	TokenID     string    `json:"-"`
 	CertSerial  string    `json:"-"`
@@ -260,4 +261,21 @@ func reachSegs(g, r []string) bool {
 		}
 		g, r = g[1:], r[1:]
 	}
+}
+
+// RolesOn returns the roles whose binding covers resource, for policies that
+// ask "which role does this caller have here".
+func (p *Principal) RolesOn(resource string) []string {
+	out := []string{}
+	if p == nil {
+		return out
+	}
+	seen := map[string]bool{}
+	for _, b := range p.Bindings {
+		if (Match(b.Scope, resource) || isAncestorScope(b.Scope, resource)) && !seen[b.Role] {
+			seen[b.Role] = true
+			out = append(out, b.Role)
+		}
+	}
+	return out
 }

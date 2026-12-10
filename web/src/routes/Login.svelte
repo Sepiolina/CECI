@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { api, type Me } from '../lib/api';
   import { setMe } from '../lib/state.svelte';
 
@@ -7,6 +8,17 @@
   let password = $state('');
   let error = $state('');
   let busy = $state(false);
+  let methods = $state<{ local: boolean; oidc: { name: string; start: string } | null }>({ local: true, oidc: null });
+  let showPassword = $state(true);
+
+  onMount(() => {
+    const sso = new URLSearchParams(location.search).get('sso_error');
+    if (sso) error = sso;
+    api.get<typeof methods>('/v1/auth/methods').then((m) => {
+      methods = m;
+      showPassword = m.local || !m.oidc;
+    }, () => {});
+  });
 
   async function submit(e: Event) {
     e.preventDefault();
@@ -32,13 +44,23 @@
         <div class="faint small">Certificates · Environments · Collections</div>
       </div>
     </div>
-    <label class="field">Username <input class="input" bind:value={username} autocomplete="username" required /></label>
-    <label class="field">Password <input class="input" type="password" bind:value={password} autocomplete="current-password" required /></label>
+    {#if methods.oidc}
+      <a class="btn primary" style="justify-content:center;height:36px" href={methods.oidc.start}>Sign in with {methods.oidc.name}</a>
+    {/if}
     {#if error}<div class="badge err" style="height:auto;padding:6px 10px;border-radius:8px">{error}</div>{/if}
-    <button class="btn primary" style="justify-content:center;height:36px" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
-    <p class="faint small" style="margin:4px 0 0">
-      First run? The generated password is in <code>data/initial-admin-password</code> or was printed by <code>ceci init</code>.
-    </p>
+    {#if showPassword}
+      {#if methods.oidc}<div class="faint small" style="text-align:center">{methods.local ? 'or with a CECI password' : 'Owner break-glass sign-in'}</div>{/if}
+      <label class="field">Username <input class="input" bind:value={username} autocomplete="username" required /></label>
+      <label class="field">Password <input class="input" type="password" bind:value={password} autocomplete="current-password" required /></label>
+      <button class={methods.oidc ? 'btn' : 'btn primary'} style="justify-content:center;height:36px" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
+      {#if !methods.oidc}
+        <p class="faint small" style="margin:4px 0 0">
+          First run? The generated password is in <code>data/initial-admin-password</code> or was printed by <code>ceci init</code>.
+        </p>
+      {/if}
+    {:else}
+      <button type="button" class="btn ghost sm" onclick={() => (showPassword = true)}>Owner sign-in with a password</button>
+    {/if}
   </form>
 </div>
 
