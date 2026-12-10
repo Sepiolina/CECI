@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, enc, type AuditEvent, type CertBinding, type CertDetail, type DownloadLink, type PKIInfo } from '../lib/api';
+  import { api, enc, type AuditEvent, type CertBinding, type CertDetail, type DownloadLink, type PKIInfo, scoped } from '../lib/api';
   import { link, navigate } from '../lib/router.svelte';
   import { ask, can, toast, toastError } from '../lib/state.svelte';
   import { ago, copy, download, stamp } from '../lib/util';
@@ -185,7 +185,7 @@
     const out: { id: string; label: string; code: string }[] = [];
     const client = c.profile === 'client' || c.profile === 'server+client';
     if (client && c.service) {
-      out.push({ id: 'curl', label: 'curl (mTLS)', code: `curl --cert cert.pem --key key.pem --cacert ca.pem \\\n  "${server}/v1/envs/prod/configs/app.env?format=dotenv"` });
+      out.push({ id: 'curl', label: 'curl (mTLS)', code: `curl --cert cert.pem --key key.pem --cacert ca.pem \\\n  "${server}${scoped('/v1/envs/prod/configs/app.env')}?format=dotenv"` });
       out.push({ id: 'run', label: 'ceci run', code: `# inject configs as env vars, authenticated by this certificate\nCECI_SERVER=${server} ceci run --dir ./tls \\\n  --env prod --config app.env -- node server.js` });
     }
     if (c.has_key) {

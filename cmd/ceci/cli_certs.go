@@ -396,6 +396,7 @@ func cmdRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	cf := addClientFlags(fs)
 	env := fs.String("env", os.Getenv("CECI_ENV"), "environment to read configs from (env CECI_ENV)")
+	proj := fs.String("project", envOr("CECI_PROJECT", "default"), "project the environment belongs to (env CECI_PROJECT)")
 	var cfgNames, certNames multiFlag
 	fs.Var(&cfgNames, "config", "config file to export as environment variables (repeatable)")
 	fs.Var(&certNames, "cert", "certificate to write to a private temp dir (repeatable)")
@@ -413,7 +414,7 @@ func cmdRun(args []string) error {
 	}
 	vars := map[string]string{}
 	for _, name := range cfgNames {
-		body, err := c.do("GET", "/v1/envs/"+url.PathEscape(*env)+"/configs/"+url.PathEscape(name)+"?format=dotenv", nil)
+		body, err := c.do("GET", "/v1/projects/"+url.PathEscape(*proj)+"/envs/"+url.PathEscape(*env)+"/configs/"+url.PathEscape(name)+"?format=dotenv", nil)
 		if err != nil {
 			return err
 		}
@@ -493,4 +494,11 @@ func cmdRun(args []string) error {
 		os.Exit(ee.ExitCode())
 	}
 	return err
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
 }

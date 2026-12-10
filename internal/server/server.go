@@ -84,6 +84,39 @@ func (s *Server) Run(ctx context.Context) {
 	}
 }
 
+// projectRoutes are the environment, config and KV routes of one project.
+func (s *Server) projectRoutes(r chi.Router) {
+	r.Get("/envs", s.handleListEnvs)
+	r.Post("/envs", s.handleCreateEnv)
+	r.Patch("/envs/{env}", s.handleUpdateEnv)
+	r.Delete("/envs/{env}", s.handleDeleteEnv)
+
+	r.Get("/configs", s.handleListAllConfigs)
+	r.Get("/compare", s.handleCompare)
+	r.Get("/envs/{env}/configs", s.handleListConfigs)
+	r.Get("/envs/{env}/configs/{name}", s.handleGetConfig)
+	r.Put("/envs/{env}/configs/{name}", s.handlePutConfig)
+	r.Delete("/envs/{env}/configs/{name}", s.handleDeleteConfig)
+	r.Get("/envs/{env}/configs/{name}/versions", s.handleConfigVersions)
+	r.Post("/envs/{env}/configs/{name}/rollback", s.handleConfigRollback)
+	r.Get("/envs/{env}/configs/{name}/reveal", s.handleConfigReveal)
+
+	r.Get("/collections", s.handleListAllCollections)
+	r.Get("/envs/{env}/collections", s.handleListCollections)
+	r.Post("/envs/{env}/collections", s.handleCreateCollection)
+	r.Get("/envs/{env}/collections/{coll}", s.handleGetCollection)
+	r.Patch("/envs/{env}/collections/{coll}", s.handleUpdateCollection)
+	r.Delete("/envs/{env}/collections/{coll}", s.handleDeleteCollection)
+
+	r.Get("/envs/{env}/kv/{coll}", s.handleKVList)
+	r.Post("/envs/{env}/kv/{coll}/_batch", s.handleKVBatch)
+	r.Get("/envs/{env}/kv/{coll}/{key}", s.handleKVGet)
+	r.Put("/envs/{env}/kv/{coll}/{key}", s.handleKVPut)
+	r.Patch("/envs/{env}/kv/{coll}/{key}", s.handleKVPatch)
+	r.Delete("/envs/{env}/kv/{coll}/{key}", s.handleKVDelete)
+	r.Post("/envs/{env}/kv/{coll}/{key}/incr", s.handleKVIncr)
+}
+
 func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
 	r.Use(s.recoverer, s.requestInfo, s.securityHeaders, s.accessLog, s.authenticate)
@@ -106,35 +139,20 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/info", s.handleInfo)
 			r.Get("/stats", s.handleStats)
 
-			r.Get("/envs", s.handleListEnvs)
-			r.Post("/envs", s.handleCreateEnv)
-			r.Patch("/envs/{env}", s.handleUpdateEnv)
-			r.Delete("/envs/{env}", s.handleDeleteEnv)
-
-			r.Get("/configs", s.handleListAllConfigs)
-			r.Get("/compare", s.handleCompare)
-			r.Get("/envs/{env}/configs", s.handleListConfigs)
-			r.Get("/envs/{env}/configs/{name}", s.handleGetConfig)
-			r.Put("/envs/{env}/configs/{name}", s.handlePutConfig)
-			r.Delete("/envs/{env}/configs/{name}", s.handleDeleteConfig)
-			r.Get("/envs/{env}/configs/{name}/versions", s.handleConfigVersions)
-			r.Post("/envs/{env}/configs/{name}/rollback", s.handleConfigRollback)
-			r.Get("/envs/{env}/configs/{name}/reveal", s.handleConfigReveal)
-
-			r.Get("/collections", s.handleListAllCollections)
-			r.Get("/envs/{env}/collections", s.handleListCollections)
-			r.Post("/envs/{env}/collections", s.handleCreateCollection)
-			r.Get("/envs/{env}/collections/{coll}", s.handleGetCollection)
-			r.Patch("/envs/{env}/collections/{coll}", s.handleUpdateCollection)
-			r.Delete("/envs/{env}/collections/{coll}", s.handleDeleteCollection)
-
-			r.Get("/envs/{env}/kv/{coll}", s.handleKVList)
-			r.Post("/envs/{env}/kv/{coll}/_batch", s.handleKVBatch)
-			r.Get("/envs/{env}/kv/{coll}/{key}", s.handleKVGet)
-			r.Put("/envs/{env}/kv/{coll}/{key}", s.handleKVPut)
-			r.Patch("/envs/{env}/kv/{coll}/{key}", s.handleKVPatch)
-			r.Delete("/envs/{env}/kv/{coll}/{key}", s.handleKVDelete)
-			r.Post("/envs/{env}/kv/{coll}/{key}/incr", s.handleKVIncr)
+			r.Get("/projects", s.handleListProjects)
+			r.Post("/projects", s.handleCreateProject)
+			r.Route("/projects/{project}", func(r chi.Router) {
+				r.Use(s.withProject(false))
+				r.Get("/", s.handleGetProject)
+				r.Patch("/", s.handleUpdateProject)
+				r.Delete("/", s.handleDeleteProject)
+				s.projectRoutes(r)
+			})
+			// Legacy paths without a project refer to the "default" project.
+			r.Group(func(r chi.Router) {
+				r.Use(s.withProject(true))
+				s.projectRoutes(r)
+			})
 
 			r.Get("/audit", s.handleAuditList)
 			r.Get("/audit/verify", s.handleAuditVerify)
@@ -412,6 +430,11 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 // ev returns an audit event pre-filled with the request's actor and metadata.
 func (s *Server) ev(r *http.Request, action, resource, env string) audit.Event {
 	ri := info(r)
+	if env != "" {
+		if pc, ok := r.Context().Value(projectKey{}).(projectCtx); ok {
+			env = pc.name + "/" + env
+		}
+	}
 	e := audit.Event{RequestID: ri.ID, IP: ri.IP, UserAgent: ri.UA, Action: action, Resource: resource, Env: env}
 	if p := ri.Principal; p != nil {
 		e.ActorID, e.ActorName, e.ActorKind, e.AuthMethod = p.ID, p.Name, p.Kind, p.Method

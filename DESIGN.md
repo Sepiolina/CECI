@@ -104,6 +104,23 @@ ca/internal
 
 ---
 
+## 4a. Projects
+
+One instance holds many **projects**. A project owns its environments (dev, staging, prod by
+default; prod protected), and through them its config files and collections. Certificates, the CA,
+users, services and the audit log are shared by all projects.
+
+- A project has a fixed short name (slug, used in URLs and access rules) and an editable title.
+- API: `/v1/projects/{p}/envs/{env}/…`. The unprefixed paths (`/v1/envs/…`) mean project `default`;
+  migration 0003 moves existing environments there.
+- Resources and scopes: `proj/<p>/env/<env>/config/<name>`, `…/kv/<coll>/<key>`. Legacy scopes
+  `env/…` are rewritten to `proj/default/env/…` (stored rows by the migration, new input on write).
+- Services are global; a service belongs to a project by having a binding inside it. The project
+  page's *Connect an app* creates the service, binds it to one environment and issues a token
+  (read + reveal scopes unless "read and change" is chosen), or hands over to certificate issuing.
+- UI: project pages live under `/p/<project>/…`; the sidebar switcher changes the current project,
+  and short links (`/configs/…`) expand to it.
+
 ## 5. Feature design
 
 ### 5.1 Environment configs and side-by-side view
@@ -675,6 +692,7 @@ ceci/
 |---|---|
 | **M1: core** ✅ | `init`/`serve`, SQLite + migrations, envelope encryption, local auth + API tokens, environments, configs with versions + key-matrix compare, KV CRUD with TTL + sweeper, audit hash chain, minimal UI, pm2/systemd files. |
 | **M2: PKI and mTLS** ✅ | Internal CA, issue/import/track certs, expiry notifier, bundle download, `enroll`, mTLS auth, CRL/deny-list, file sinks + reload hooks, `ceci run`. |
+| **Projects + easy mode** ✅ | Projects with their own environments, project switcher, all-projects home, getting-started checklist, New project and Connect an app dialogs. |
 | **M3: access** | IP policies + auto-map, OIDC login + group mapping, RBAC scopes, RLS with CEL + test panel, protected envs / four-eyes. |
 | **M4: polish** | Text merge view, KV watch (SSE), `ceci agent`, Prometheus metrics, scheduled backups, GoReleaser + Docker + install script. |
 | Later | ACME client for public certs, config references `${kv:…}`, KMS/TPM KEK, Litestream guide, custom roles. |

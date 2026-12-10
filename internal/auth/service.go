@@ -90,6 +90,7 @@ func SetBindings(ctx context.Context, tx *store.Tx, id int64, bindings []Binding
 		if b.Scope == "" {
 			b.Scope = "*"
 		}
+		b.Scope = NormalizeScope(b.Scope)
 		if !ValidGlob(b.Scope) {
 			return fmt.Errorf("invalid scope %q", b.Scope)
 		}
@@ -270,10 +271,12 @@ type TokenInfo struct {
 
 // CreateToken creates an API token and returns its full secret value (shown once).
 func CreateToken(ctx context.Context, tx *store.Tx, principalID int64, name string, scopes []string, ttl time.Duration) (string, TokenInfo, error) {
-	for _, sc := range scopes {
+	for i, sc := range scopes {
+		sc = NormalizeScope(sc)
 		if _, ok := ParseScope(sc); !ok {
-			return "", TokenInfo{}, fmt.Errorf("invalid scope %q (use glob:perm, e.g. env/test/**:read)", sc)
+			return "", TokenInfo{}, fmt.Errorf("invalid scope %q (use glob:perm, e.g. proj/shop/env/test/**:read)", sc)
 		}
+		scopes[i] = sc
 	}
 	if scopes == nil {
 		scopes = []string{}

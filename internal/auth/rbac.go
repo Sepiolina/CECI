@@ -33,7 +33,20 @@ type Binding struct {
 	Scope string `json:"scope"`
 }
 
-// Scope restricts an API token: Glob + Perm, written "env/test/**:read".
+// DefaultProject is the project that legacy paths (/v1/envs/..., scopes
+// written env/...) refer to.
+const DefaultProject = "default"
+
+// NormalizeScope rewrites a legacy scope "env/prod/**" (optionally with a
+// ":perm" suffix) to "proj/default/env/prod/**".
+func NormalizeScope(s string) string {
+	if strings.HasPrefix(s, "env/") || s == "env" {
+		return "proj/" + DefaultProject + "/" + s
+	}
+	return s
+}
+
+// Scope restricts an API token: Glob + Perm, written "proj/shop/env/test/**:read".
 type Scope struct {
 	Glob string
 	Perm Perm

@@ -43,7 +43,7 @@ Usage:
 Service-side commands (talk to a CECI server):
   ceci enroll   --server URL --token T --ca-fingerprint FP --out DIR    get a certificate for a key made here
   ceci renew    --server URL --dir DIR                                  renew that certificate over mTLS
-  ceci run      [--env E] [--config NAME]... [--cert NAME] -- CMD ARGS  run CMD with configs and certs injected
+  ceci run      [--project P] [--env E] [--config NAME]... [--cert NAME] -- CMD  run CMD with configs and certs injected
 
   ceci version
 

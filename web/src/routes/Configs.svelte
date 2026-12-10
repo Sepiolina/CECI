@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, type ConfigFile } from '../lib/api';
-  import { link, navigate } from '../lib/router.svelte';
+  import { link, navigate, query, setQuery } from '../lib/router.svelte';
   import { can, envs, toastError } from '../lib/state.svelte';
   import { ago, bytes, formats, guessFormat } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
@@ -15,6 +15,12 @@
   let nf = $state({ name: '', env: '', format: 'dotenv' });
 
   onMount(async () => {
+    // ?new=1[&env=dev] comes from the project page's "Add config" buttons.
+    const q = query();
+    if (q.has('new') && can('write')) {
+      openNew(q.get('env') || envs.list[0]?.name || '');
+      setQuery({ new: null, env: null });
+    }
     try {
       list = await api.get<ConfigFile[]>('/v1/configs');
     } catch (e) {
@@ -42,6 +48,8 @@
 
   function create(e: Event) {
     e.preventDefault();
+    if (!nf.env) nf.env = envs.list[0]?.name ?? '';
+    if (!nf.env) return;
     creating = false;
     navigate(`/configs/${nf.env}/${encodeURIComponent(nf.name)}?new=1&format=${nf.format}`);
   }
@@ -51,8 +59,8 @@
 
 <div class="page">
   <div class="page-head">
-    <h1>Configs</h1>
-    <span class="sub">Each row is a config file; each column an environment.</span>
+    <h1>Config files</h1>
+    <span class="sub">Settings your apps read (.env, JSON, YAML…). Each row is a file, each column an environment.</span>
     <div class="right row">
       <input class="input" placeholder="Filter…" bind:value={filter} style="width:200px" />
       {#if can('write')}<button class="btn primary" onclick={() => openNew()}><Icon name="plus" /> New config</button>{/if}
@@ -115,7 +123,7 @@
   <Modal title="New config file" onclose={() => (creating = false)}>
     <form id="newcfg" class="form-grid" onsubmit={create}>
       <label class="field full">File name
-        <input class="input mono" bind:value={nf.name} placeholder="api.env" required pattern="[A-Za-z0-9._-]+"
+        <input class="input mono" bind:value={nf.name} placeholder="api.env" required pattern="[A-Za-z0-9._\-]+"
           oninput={() => (nf.format = guessFormat(nf.name))} />
       </label>
       <label class="field">Environment

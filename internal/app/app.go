@@ -133,8 +133,8 @@ func (a *App) Bootstrap(ctx context.Context, user, password string) (created boo
 			name, color string
 			prot        bool
 		}{{"dev", "#3b82f6", false}, {"staging", "#f59e0b", false}, {"prod", "#ef4444", true}} {
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO environments(name, color, protected, position, created_at)
-				VALUES(?,?,?,?,?)`, e.name, e.color, e.prot, i+1, now); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO environments(project_id, name, color, protected, position, created_at)
+				VALUES(1,?,?,?,?,?)`, e.name, e.color, e.prot, i+1, now); err != nil {
 				return err
 			}
 		}

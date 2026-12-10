@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
-  import { api, ApiError, enc, type ConfigFile, type ConfigVersion } from '../lib/api';
+  import { api, ApiError, enc, type ConfigFile, type ConfigVersion, scoped } from '../lib/api';
   import { createEditor, createMerge, type EditorHandle } from '../lib/cm';
   import { link, navigate, query } from '../lib/router.svelte';
   import { ask, can, envByName, loadEnvs, reasonFor, toast, toastError, ui } from '../lib/state.svelte';
@@ -201,7 +201,7 @@
   }
 
   const curl = $derived(
-    `curl -H "Authorization: Bearer $CECI_TOKEN" \\\n  ${location.origin}${base}?format=dotenv`,
+    `curl -H "Authorization: Bearer $CECI_TOKEN" \\\n  ${location.origin}${scoped(base)}?format=dotenv`,
   );
 </script>
 

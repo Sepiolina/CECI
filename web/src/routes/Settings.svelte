@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, enc, type AuditSettings, type Me, type PrincipalInfo, type TokenInfo } from '../lib/api';
+  import { api, enc, type AuditSettings, type Me, type PrincipalInfo, type TokenInfo, scoped } from '../lib/api';
   import { link } from '../lib/router.svelte';
-  import { ask, can, envs, loadEnvs, session, setMe, toast, toastError, toggleTheme, ui } from '../lib/state.svelte';
+  import { ask, can, currentProject, envs, loadEnvs, loadProjects, projects, session, setMe, toast, toastError, toggleTheme, ui } from '../lib/state.svelte';
   import { ago, bytes, copy } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
   import Modal from '../lib/components/Modal.svelte';
@@ -11,7 +11,7 @@
   let { tab }: { tab: string } = $props();
 
   const tabs = $derived([
-    { id: 'environments', label: 'Environments', show: true },
+    { id: 'environments', label: 'Environments', show: !!projects.current },
     { id: 'access', label: 'Services & tokens', show: true },
     { id: 'audit', label: 'Audit & retention', show: can('audit') },
     { id: 'notifications', label: 'Notifications', show: can('admin') },
@@ -28,14 +28,14 @@
       await api.post('/v1/envs', newEnv);
       toast(`Created environment ${newEnv.name}`);
       newEnv = { name: '', color: '#22c55e', protected: false };
-      loadEnvs();
+      loadEnvs(); loadProjects();
     } catch (err) { toastError(err); }
   }
 
   async function patchEnv(name: string, body: Record<string, unknown>) {
     try {
       await api.patch(`/v1/envs/${enc(name)}`, body);
-      await loadEnvs();
+      await loadEnvs(); loadProjects();
     } catch (err) { toastError(err); }
   }
 
@@ -60,7 +60,7 @@
     if (j < 0 || j >= list.length) return;
     [list[i], list[j]] = [list[j], list[i]];
     for (let k = 0; k < list.length; k++) if (list[k].position !== k + 1) await api.patch(`/v1/envs/${enc(list[k].name)}`, { position: k + 1 }).catch(toastError);
-    loadEnvs();
+    loadEnvs(); loadProjects();
   }
 
   async function deleteEnv(name: string, prot: boolean) {
@@ -79,7 +79,7 @@
     try {
       await api.del(`/v1/envs/${enc(name)}?confirm=${enc(name)}&reason=${enc(reason)}`);
       toast(`Deleted ${name}`);
-      loadEnvs();
+      loadEnvs(); loadProjects();
     } catch (err) { toastError(err); }
   }
 
@@ -100,7 +100,7 @@
   }
 
   function openSvc(kind: 'service' | 'user') {
-    svc = { kind, name: '', role: kind === 'service' ? 'service' : 'editor', scope: kind === 'service' ? `env/${envs.list[0]?.name ?? 'dev'}/**` : '*', password: '' };
+    svc = { kind, name: '', role: kind === 'service' ? 'service' : 'editor', scope: kind === 'service' ? `proj/${projects.current}/env/${envs.list[0]?.name ?? 'dev'}/**` : '*', password: '' };
     svcOpen = true;
   }
 
@@ -207,7 +207,7 @@
 
   const example = $derived(
     issued
-      ? `export CECI_TOKEN='${issued.token}'\n\n# read a config as .env\ncurl -H "Authorization: Bearer $CECI_TOKEN" \\\n  ${location.origin}/v1/envs/${envs.list[0]?.name ?? 'dev'}/configs/api.env?format=dotenv\n\n# write a key\ncurl -X PUT -H "Authorization: Bearer $CECI_TOKEN" -d '{"value": 1}' \\\n  ${location.origin}/v1/envs/${envs.list[0]?.name ?? 'dev'}/kv/my-collection/my-key`
+      ? `export CECI_TOKEN='${issued.token}'\n\n# read a config as .env\ncurl -H "Authorization: Bearer $CECI_TOKEN" \\\n  ${location.origin}${scoped(`/v1/envs/${envs.list[0]?.name ?? 'dev'}/configs/api.env`)}?format=dotenv\n\n# write a key\ncurl -X PUT -H "Authorization: Bearer $CECI_TOKEN" -d '{"value": 1}' \\\n  ${location.origin}${scoped(`/v1/envs/${envs.list[0]?.name ?? 'dev'}/kv/my-collection/my-key`)}`
       : '',
   );
 </script>
@@ -219,6 +219,7 @@
   </div>
 
   {#if tab === 'environments'}
+    <p class="faint small">Environments of <b>{currentProject()?.title ?? projects.current}</b>. Every project has its own; switch projects in the sidebar.</p>
     <div class="card flush">
       <table class="t">
         <thead><tr><th></th><th>Name</th><th>Color</th><th>Protected</th><th>Contents</th><th></th></tr></thead>
@@ -282,7 +283,7 @@
                   </td>
                 </tr>
               {:else}
-                <tr><td colspan="4" class="faint" style="padding:16px">No services yet. Create one per microservice, e.g. <code>billing</code> with access to <code>env/prod/**</code>.</td></tr>
+                <tr><td colspan="4" class="faint" style="padding:16px">No services yet. The easiest way: open a project and click <b>Connect an app</b>.</td></tr>
               {/each}
             </tbody>
           </table>
@@ -446,10 +447,15 @@
       </label>
       <label class="field">Scope
         <select class="input" bind:value={svc.scope}>
-          <option value="*">Everything</option>
-          {#each envs.list as e}<option value="env/{e.name}/**">Only {e.name}</option>{/each}
+          <option value="*">Everything, all projects</option>
+          {#each projects.list as p}
+            <optgroup label={p.title}>
+              <option value="proj/{p.name}/**">All of {p.title}</option>
+              {#each p.envs as e}<option value="proj/{p.name}/env/{e.name}/**">{p.title} › {e.name} only</option>{/each}
+            </optgroup>
+          {/each}
         </select>
-        <span class="hint">Narrow further with token scopes.</span>
+        <span class="hint">Narrow further with token scopes. Tip: the project page's <b>Connect an app</b> does all of this for you.</span>
       </label>
     </form>
     {#snippet footer()}
@@ -472,7 +478,7 @@
       <label class="field">Name <input class="input" bind:value={tok.name} placeholder="deploy-server" required /></label>
       <label class="field">Expires after <input class="input" bind:value={tok.ttl} placeholder="never (or 90d)" /></label>
       <label class="field full">Scopes (optional)
-        <input class="input mono" bind:value={tok.scopes} placeholder="env/prod/config/**:reveal env/prod/kv/**:read" />
+        <input class="input mono" bind:value={tok.scopes} placeholder="proj/{projects.current}/env/prod/config/**:reveal" />
         <span class="hint">Narrow the token below its owner's access. Format <code>glob:perm</code>; perms: read, reveal, write, admin, audit.</span>
       </label>
     </form>

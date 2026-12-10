@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api, type Cert, type Collection, type ConfigFile } from '../api';
   import { navigate } from '../router.svelte';
-  import { can, toggleTheme, ui } from '../state.svelte';
+  import { can, projects, projectTitle, setProject, toggleTheme, ui } from '../state.svelte';
   import Icon from './Icon.svelte';
 
   type Cmd = { id: string; label: string; hint?: string; icon: string; run: () => void };
@@ -19,23 +19,34 @@
     if (ui.paletteOpen) {
       text = '';
       sel = 0;
-      api.get<ConfigFile[]>('/v1/configs').then((c) => (configs = c)).catch(() => {});
-      api.get<Collection[]>('/v1/collections').then((c) => (colls = c)).catch(() => {});
+      api.get<ConfigFile[]>('/v1/configs', { allProjects: true }).then((c) => (configs = c)).catch(() => {});
+      api.get<Collection[]>('/v1/collections', { allProjects: true }).then((c) => (colls = c)).catch(() => {});
       api.get<Cert[]>('/v1/certs').then((c) => (certs = c.filter((x) => x.source !== 'ca'))).catch(() => {});
     }
   });
 
+  function go(project: string, path: string) {
+    setProject(project);
+    navigate(`/p/${encodeURIComponent(project)}${path}`);
+  }
+
   const commands = $derived.by(() => {
     const out: Cmd[] = [
-      { id: 'nav-dash', label: 'Dashboard', icon: 'home', run: () => navigate('/') },
-      { id: 'nav-configs', label: 'Configs', icon: 'file', run: () => navigate('/configs') },
-      { id: 'nav-compare', label: 'Compare configs side by side', icon: 'columns', run: () => navigate('/compare') },
-      { id: 'nav-colls', label: 'Collections', icon: 'db', run: () => navigate('/collections') },
+      { id: 'nav-dash', label: 'All projects', icon: 'grid', run: () => navigate('/') },
+      { id: 'nav-overview', label: 'Project overview', hint: projectTitle(projects.current), icon: 'home', run: () => navigate('/overview') },
+      { id: 'nav-configs', label: 'Config files', hint: projectTitle(projects.current), icon: 'file', run: () => navigate('/configs') },
+      { id: 'nav-compare', label: 'Compare configs side by side', hint: projectTitle(projects.current), icon: 'columns', run: () => navigate('/compare') },
+      { id: 'nav-colls', label: 'Key-value data', hint: projectTitle(projects.current), icon: 'db', run: () => navigate('/collections') },
       { id: 'nav-certs', label: 'Certificates', icon: 'cert', run: () => navigate('/certificates') },
     ];
     if (can('audit')) out.push({ id: 'nav-audit', label: 'Audit log', icon: 'list', run: () => navigate('/audit') });
     out.push({ id: 'nav-settings', label: 'Settings', icon: 'cog', run: () => navigate('/settings') });
+    for (const p of projects.list) {
+      out.push({ id: `proj-${p.name}`, label: p.title, hint: 'project', icon: 'grid', run: () => { setProject(p.name); navigate(`/p/${encodeURIComponent(p.name)}/overview`); } });
+    }
     if (can('admin')) {
+      out.push({ id: 'proj-new', label: 'New project…', icon: 'plus', run: () => (ui.newProjectOpen = true) });
+      out.push({ id: 'proj-connect', label: 'Connect an app…', hint: projectTitle(projects.current), icon: 'plug', run: () => navigate('/overview?connect') });
       out.push({ id: 'nav-access', label: 'Create service token…', icon: 'key', run: () => navigate('/settings/access') });
       out.push({ id: 'nav-envs', label: 'Manage environments', icon: 'shield', run: () => navigate('/settings/environments') });
       out.push({ id: 'cert-issue', label: 'Issue certificate…', icon: 'cert', run: () => navigate('/certificates?issue') });
@@ -45,14 +56,14 @@
     }
     const names = new Set<string>();
     for (const c of configs) {
-      out.push({ id: `cfg-${c.env}-${c.name}`, label: `${c.name}`, hint: `config · ${c.env}`, icon: 'file', run: () => navigate(`/configs/${c.env}/${encodeURIComponent(c.name)}`) });
-      names.add(c.name);
+      out.push({ id: `cfg-${c.project}-${c.env}-${c.name}`, label: `${c.name}`, hint: `config · ${projectTitle(c.project)} › ${c.env}`, icon: 'file', run: () => go(c.project, `/configs/${c.env}/${encodeURIComponent(c.name)}`) });
+      if (c.project === projects.current) names.add(c.name);
     }
     for (const n of names) {
       out.push({ id: `cmp-${n}`, label: `Compare ${n}`, hint: 'all environments', icon: 'columns', run: () => navigate(`/compare?name=${encodeURIComponent(n)}`) });
     }
     for (const c of colls) {
-      out.push({ id: `col-${c.env}-${c.name}`, label: c.name, hint: `collection · ${c.env}`, icon: 'db', run: () => navigate(`/collections/${c.env}/${encodeURIComponent(c.name)}`) });
+      out.push({ id: `col-${c.project}-${c.env}-${c.name}`, label: c.name, hint: `collection · ${projectTitle(c.project)} › ${c.env}`, icon: 'db', run: () => go(c.project, `/collections/${c.env}/${encodeURIComponent(c.name)}`) });
     }
     for (const c of certs) {
       out.push({ id: `cert-${c.id}`, label: c.name, hint: `certificate · ${c.status === 'ok' ? 'valid' : c.status}`, icon: 'cert', run: () => navigate(`/certificates/${encodeURIComponent(c.name)}`) });

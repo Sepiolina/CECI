@@ -24,10 +24,11 @@ var configNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
 const maxConfigSize = 4 << 20
 
-func configResource(env, name string) string { return "env/" + env + "/config/" + name }
+func configResource(pj, env, name string) string { return envResource(pj, env) + "/config/" + name }
 
 type ConfigFile struct {
 	ID          int64    `json:"id"`
+	Project     string   `json:"project"`
 	Env         string   `json:"env"`
 	Name        string   `json:"name"`
 	Format      string   `json:"format"`
@@ -49,15 +50,15 @@ type ConfigVersion struct {
 	CreatedAt int64  `json:"created_at"`
 }
 
-const configSelect = `SELECT f.id, e.name, f.name, f.format, f.secret_keys, f.head_version, f.created_at, f.updated_at,
+const configSelect = `SELECT f.id, p.name, e.name, f.name, f.format, f.secret_keys, f.head_version, f.created_at, f.updated_at,
 	COALESCE(v.size, 0), COALESCE(v.sha256, ''), COALESCE(v.author, '')
-	FROM config_files f JOIN environments e ON e.id = f.env_id
+	FROM config_files f JOIN environments e ON e.id = f.env_id JOIN projects p ON p.id = e.project_id
 	LEFT JOIN config_versions v ON v.file_id = f.id AND v.version = f.head_version`
 
 func scanConfig(sc interface{ Scan(...any) error }) (*ConfigFile, error) {
 	c := &ConfigFile{}
 	var sk string
-	if err := sc.Scan(&c.ID, &c.Env, &c.Name, &c.Format, &sk, &c.HeadVersion, &c.CreatedAt, &c.UpdatedAt,
+	if err := sc.Scan(&c.ID, &c.Project, &c.Env, &c.Name, &c.Format, &sk, &c.HeadVersion, &c.CreatedAt, &c.UpdatedAt,
 		&c.Size, &c.SHA256, &c.UpdatedBy); err != nil {
 		return nil, err
 	}
@@ -68,8 +69,8 @@ func scanConfig(sc interface{ Scan(...any) error }) (*ConfigFile, error) {
 	return c, nil
 }
 
-func getConfig(ctx context.Context, q store.Querier, env, name string) (*ConfigFile, error) {
-	c, err := scanConfig(q.QueryRowContext(ctx, configSelect+" WHERE e.name = ? AND f.name = ?", env, name))
+func getConfig(ctx context.Context, q store.Querier, pj, env, name string) (*ConfigFile, error) {
+	c, err := scanConfig(q.QueryRowContext(ctx, configSelect+" WHERE p.name = ? AND e.name = ? AND f.name = ?", pj, env, name))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errStatus(404, "config %s not found in %s", name, env)
 	}
@@ -77,7 +78,7 @@ func getConfig(ctx context.Context, q store.Querier, env, name string) (*ConfigF
 }
 
 func listConfigs(ctx context.Context, q store.Querier, where string, args ...any) ([]*ConfigFile, error) {
-	rows, err := q.QueryContext(ctx, configSelect+where+" ORDER BY e.position, e.id, f.name", args...)
+	rows, err := q.QueryContext(ctx, configSelect+where+" ORDER BY p.position, p.id, e.position, e.id, f.name", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +120,7 @@ func (s *Server) filterReadable(r *http.Request, in []*ConfigFile) []*ConfigFile
 	p := principal(r)
 	out := []*ConfigFile{}
 	for _, c := range in {
-		if p.Can(auth.PermRead, configResource(c.Env, c.Name)) {
+		if p.Can(auth.PermRead, configResource(c.Project, c.Env, c.Name)) {
 			out = append(out, c)
 		}
 	}
@@ -127,7 +128,8 @@ func (s *Server) filterReadable(r *http.Request, in []*ConfigFile) []*ConfigFile
 }
 
 func (s *Server) handleListAllConfigs(w http.ResponseWriter, r *http.Request) {
-	list, err := listConfigs(r.Context(), s.st.R, "")
+	where, args := projectFilter(r)
+	list, err := listConfigs(r.Context(), s.st.R, where, args...)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -136,12 +138,12 @@ func (s *Server) handleListAllConfigs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListConfigs(w http.ResponseWriter, r *http.Request) {
-	env := chi.URLParam(r, "env")
-	if _, err := getEnv(r.Context(), s.st.R, env); err != nil {
+	pj, env := project(r), chi.URLParam(r, "env")
+	if _, err := getEnv(r.Context(), s.st.R, pj, env); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	list, err := listConfigs(r.Context(), s.st.R, " WHERE e.name = ?", env)
+	list, err := listConfigs(r.Context(), s.st.R, " WHERE p.name = ? AND e.name = ?", pj, env)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -167,13 +169,13 @@ func (s *Server) logReveal(r *http.Request, action, resource, env string, detail
 }
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
-	env, name := chi.URLParam(r, "env"), chi.URLParam(r, "name")
-	res := configResource(env, name)
+	pj, env, name := project(r), chi.URLParam(r, "env"), chi.URLParam(r, "name")
+	res := configResource(pj, env, name)
 	if !s.authorize(w, r, auth.PermReveal, res, env) {
 		return
 	}
 	q := r.URL.Query()
-	c, err := getConfig(r.Context(), s.st.R, env, name)
+	c, err := getConfig(r.Context(), s.st.R, pj, env, name)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -217,8 +219,8 @@ type putConfigInput struct {
 }
 
 func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
-	envName, name := chi.URLParam(r, "env"), chi.URLParam(r, "name")
-	res := configResource(envName, name)
+	pj, envName, name := project(r), chi.URLParam(r, "env"), chi.URLParam(r, "name")
+	res := configResource(pj, envName, name)
 	if !configNameRe.MatchString(name) {
 		problem(w, 400, "config name may contain letters, digits, '.', '_' and '-' (max 128)")
 		return
@@ -234,11 +236,11 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	var result *ConfigFile
 	unchanged := false
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
-		env, err := getEnv(r.Context(), tx, envName)
+		env, err := getEnv(r.Context(), tx, pj, envName)
 		if err != nil {
 			return err
 		}
-		cur, err := getConfig(r.Context(), tx, envName, name)
+		cur, err := getConfig(r.Context(), tx, pj, envName, name)
 		var he *httpError
 		if errors.As(err, &he) && he.status == 404 {
 			cur, err = nil, nil
@@ -284,7 +286,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 				VALUES(?,?,?,?,?,?)`, env.ID, name, format, sk, now, now); err != nil {
 				return err
 			}
-			if cur, err = getConfig(r.Context(), tx, envName, name); err != nil {
+			if cur, err = getConfig(r.Context(), tx, pj, envName, name); err != nil {
 				return err
 			}
 		}
@@ -352,7 +354,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
-		result, err = getConfig(r.Context(), tx, envName, name)
+		result, err = getConfig(r.Context(), tx, pj, envName, name)
 		return err
 	})
 	if err != nil {
@@ -397,21 +399,21 @@ func keyChanges(format string, old, cur []byte) map[string][]string {
 }
 
 func (s *Server) handleDeleteConfig(w http.ResponseWriter, r *http.Request) {
-	envName, name := chi.URLParam(r, "env"), chi.URLParam(r, "name")
-	res := configResource(envName, name)
+	pj, envName, name := project(r), chi.URLParam(r, "env"), chi.URLParam(r, "name")
+	res := configResource(pj, envName, name)
 	if !s.authorize(w, r, auth.PermWrite, res, envName) {
 		return
 	}
 	reason := r.URL.Query().Get("reason")
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
-		env, err := getEnv(r.Context(), tx, envName)
+		env, err := getEnv(r.Context(), tx, pj, envName)
 		if err != nil {
 			return err
 		}
 		if env.Protected && reason == "" {
 			return errStatus(400, "%s is a protected environment: a reason is required", envName)
 		}
-		c, err := getConfig(r.Context(), tx, envName, name)
+		c, err := getConfig(r.Context(), tx, pj, envName, name)
 		if err != nil {
 			return err
 		}
@@ -430,11 +432,11 @@ func (s *Server) handleDeleteConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConfigVersions(w http.ResponseWriter, r *http.Request) {
-	env, name := chi.URLParam(r, "env"), chi.URLParam(r, "name")
-	if !s.authorize(w, r, auth.PermRead, configResource(env, name), env) {
+	pj, env, name := project(r), chi.URLParam(r, "env"), chi.URLParam(r, "name")
+	if !s.authorize(w, r, auth.PermRead, configResource(pj, env, name), env) {
 		return
 	}
-	c, err := getConfig(r.Context(), s.st.R, env, name)
+	c, err := getConfig(r.Context(), s.st.R, pj, env, name)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -459,8 +461,8 @@ func (s *Server) handleConfigVersions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConfigRollback(w http.ResponseWriter, r *http.Request) {
-	envName, name := chi.URLParam(r, "env"), chi.URLParam(r, "name")
-	res := configResource(envName, name)
+	pj, envName, name := project(r), chi.URLParam(r, "env"), chi.URLParam(r, "name")
+	res := configResource(pj, envName, name)
 	if !s.authorize(w, r, auth.PermWrite, res, envName) {
 		return
 	}
@@ -474,14 +476,14 @@ func (s *Server) handleConfigRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	var result *ConfigFile
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
-		env, err := getEnv(r.Context(), tx, envName)
+		env, err := getEnv(r.Context(), tx, pj, envName)
 		if err != nil {
 			return err
 		}
 		if env.Protected && in.Reason == "" {
 			return errStatus(400, "%s is a protected environment: a reason is required", envName)
 		}
-		c, err := getConfig(r.Context(), tx, envName, name)
+		c, err := getConfig(r.Context(), tx, pj, envName, name)
 		if err != nil {
 			return err
 		}
@@ -513,7 +515,7 @@ func (s *Server) handleConfigRollback(w http.ResponseWriter, r *http.Request) {
 		if err := s.audit.LogTx(r.Context(), tx, e); err != nil {
 			return err
 		}
-		result, err = getConfig(r.Context(), tx, envName, name)
+		result, err = getConfig(r.Context(), tx, pj, envName, name)
 		return err
 	})
 	if err != nil {
@@ -525,13 +527,13 @@ func (s *Server) handleConfigRollback(w http.ResponseWriter, r *http.Request) {
 
 // handleConfigReveal returns one secret value; always audited.
 func (s *Server) handleConfigReveal(w http.ResponseWriter, r *http.Request) {
-	env, name := chi.URLParam(r, "env"), chi.URLParam(r, "name")
+	pj, env, name := project(r), chi.URLParam(r, "env"), chi.URLParam(r, "name")
 	key := r.URL.Query().Get("key")
-	res := configResource(env, name)
+	res := configResource(pj, env, name)
 	if !s.authorize(w, r, auth.PermReveal, res, env) {
 		return
 	}
-	c, err := getConfig(r.Context(), s.st.R, env, name)
+	c, err := getConfig(r.Context(), s.st.R, pj, env, name)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -584,6 +586,7 @@ type compareEnv struct {
 // handleCompare builds the key matrix for one config name across environments.
 // Secret values are masked; their short hash still shows whether they differ.
 func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
+	pj := project(r)
 	q := r.URL.Query()
 	name := q.Get("name")
 	envNames := strings.Split(q.Get("envs"), ",")
@@ -597,12 +600,12 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 	secret := map[string]bool{}
 	for _, en := range envNames {
 		ce := compareEnv{Env: en}
-		if !p.Can(auth.PermRead, configResource(en, name)) {
+		if !p.Can(auth.PermRead, configResource(pj, en, name)) {
 			ce.Error = "no access"
 			envs = append(envs, ce)
 			continue
 		}
-		c, err := getConfig(r.Context(), s.st.R, en, name)
+		c, err := getConfig(r.Context(), s.st.R, pj, en, name)
 		if err != nil {
 			envs = append(envs, ce)
 			continue

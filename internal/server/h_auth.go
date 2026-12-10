@@ -148,6 +148,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{}
 	counts := map[string]string{
 		"envs":          "SELECT COUNT(*) FROM environments",
+		"projects":      "SELECT COUNT(*) FROM projects",
 		"configs":       "SELECT COUNT(*) FROM config_files",
 		"collections":   "SELECT COUNT(*) FROM collections",
 		"keys":          "SELECT COUNT(*) FROM kv WHERE expires_at IS NULL OR expires_at > ?1",

@@ -3,6 +3,10 @@
 **C**ertificate · **E**nvironment · **C**ollections kv **I**nterface — a self-hosted, single-binary
 control plane for environment configs, key-value collections and certificates.
 
+- **Projects**: one CECI holds many projects (a shop, a blog, an API…). Each has its own
+  environments, config files and data, and apps connected to one cannot see another.
+- **Made to be easy**: a *New project* dialog, a getting-started checklist, and *Connect an app*,
+  which creates the app's login and shows copy-paste code (curl, `ceci run`, Node.js, Python).
 - **One binary, one SQLite file.** The web app is built into the binary. No other services needed.
 - **Configs per environment** (`.env`, JSON, YAML, TOML, text), versioned, **compared side by side**
   as a key matrix or a text diff, with secrets masked until revealed.
@@ -54,12 +58,14 @@ writes the password to `data/initial-admin-password`.
 
 ## Using it from a service
 
-Create a service in **Settings → Services & tokens** (e.g. `billing` with access to `env/prod/**`),
-create a token for it, then:
+The easy way: open a project, click **Connect an app**, pick an environment and copy what it shows.
+
+By hand: create a service in **Settings → Services & tokens** (e.g. `billing` with access to
+`proj/shop/env/prod/**`), create a token for it, then:
 
 ```bash
 # config as .env / JSON / YAML / shell exports
-curl -H "Authorization: Bearer $CECI_TOKEN" "http://127.0.0.1:8080/v1/envs/prod/configs/api.env?format=dotenv"
+curl -H "Authorization: Bearer $CECI_TOKEN" "http://127.0.0.1:8080/v1/projects/shop/envs/prod/configs/api.env?format=dotenv"
 ```
 
 ```bash
@@ -106,7 +112,7 @@ ceci renew --server https://127.0.0.1:8443 --dir ./tls --if-expiring 30d
 
 ```bash
 # start a process with configs and certificate paths in its environment
-ceci run --env prod --config billing.env --cert billing -- ./billing-server
+ceci run --project shop --env prod --config billing.env --cert billing -- ./billing-server
 ```
 
 For services on the same machine, add **Files on this server** to a certificate: CECI writes
@@ -116,8 +122,14 @@ For services on the same machine, add **Files on this server** to a certificate:
 
 ### API overview (v1)
 
+Project data lives under `/v1/projects/{project}/…`. The same paths without the project prefix
+(`/v1/envs/prod/…`) refer to the project named `default`, so links from before projects keep working.
+Access rules follow the same shape: `proj/<project>/env/<env>/config/<name>`; an old rule written
+`env/prod/**` means `proj/default/env/prod/**`.
+
 | | |
 |---|---|
+| `GET/POST /v1/projects`, `GET/PATCH/DELETE /v1/projects/{project}` | projects (delete needs `?confirm=<name>`) |
 | `GET/POST /v1/envs`, `PATCH/DELETE /v1/envs/{env}` | environments |
 | `GET/PUT/DELETE /v1/envs/{env}/configs/{name}` | config content (`?format=raw\|json\|yaml\|dotenv\|export`, `?version=N`) |
 | `GET .../configs/{name}/versions`, `POST .../rollback` | history |
@@ -168,7 +180,7 @@ ceci ca       show | rotate-intermediate
 # on a service host
 ceci enroll   --server URL --token T --ca-fingerprint FP --out DIR
 ceci renew    --server URL --dir DIR [--if-expiring 30d]
-ceci run      [--env E] [--config NAME]... [--cert NAME] -- CMD ARGS
+ceci run      [--project P] [--env E] [--config NAME]... [--cert NAME] -- CMD ARGS
 ceci version
 ```
 

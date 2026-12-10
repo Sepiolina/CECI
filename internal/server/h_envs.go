@@ -19,6 +19,7 @@ var colorRe = regexp.MustCompile(`^(#[0-9a-fA-F]{6})?$`)
 
 type Env struct {
 	ID          int64  `json:"id"`
+	Project     string `json:"project"`
 	Name        string `json:"name"`
 	Color       string `json:"color"`
 	Protected   bool   `json:"protected"`
@@ -28,23 +29,25 @@ type Env struct {
 	Collections int    `json:"collections"`
 }
 
-func envResource(name string) string { return "env/" + name }
+func envResource(pj, name string) string { return projectResource(pj) + "/env/" + name }
 
-func getEnv(ctx context.Context, q store.Querier, name string) (*Env, error) {
-	e := &Env{}
-	err := q.QueryRowContext(ctx, "SELECT id, name, color, protected, position, created_at FROM environments WHERE name = ?", name).
+func getEnv(ctx context.Context, q store.Querier, pj, name string) (*Env, error) {
+	e := &Env{Project: pj}
+	err := q.QueryRowContext(ctx, `SELECT e.id, e.name, e.color, e.protected, e.position, e.created_at
+		FROM environments e JOIN projects p ON p.id = e.project_id WHERE p.name = ? AND e.name = ?`, pj, name).
 		Scan(&e.ID, &e.Name, &e.Color, &e.Protected, &e.Position, &e.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, errStatus(404, "environment %q not found", name)
+		return nil, errStatus(404, "environment %q not found in project %q", name, pj)
 	}
 	return e, err
 }
 
 func (s *Server) handleListEnvs(w http.ResponseWriter, r *http.Request) {
+	pj := project(r)
 	rows, err := s.st.R.QueryContext(r.Context(), `SELECT e.id, e.name, e.color, e.protected, e.position, e.created_at,
 		(SELECT COUNT(*) FROM config_files c WHERE c.env_id = e.id),
 		(SELECT COUNT(*) FROM collections c WHERE c.env_id = e.id)
-		FROM environments e ORDER BY e.position, e.id`)
+		FROM environments e JOIN projects p ON p.id = e.project_id WHERE p.name = ? ORDER BY e.position, e.id`, pj)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -53,12 +56,12 @@ func (s *Server) handleListEnvs(w http.ResponseWriter, r *http.Request) {
 	p := principal(r)
 	out := []Env{}
 	for rows.Next() {
-		var e Env
+		e := Env{Project: pj}
 		if err := rows.Scan(&e.ID, &e.Name, &e.Color, &e.Protected, &e.Position, &e.CreatedAt, &e.Configs, &e.Collections); err != nil {
 			s.fail(w, r, err)
 			return
 		}
-		if p.Can(auth.PermRead, envResource(e.Name)) || p.CanAny(auth.PermAdmin) {
+		if p.Can(auth.PermRead, envResource(pj, e.Name)) || p.CanAny(auth.PermAdmin) {
 			out = append(out, e)
 		}
 	}
@@ -97,13 +100,18 @@ func (s *Server) handleCreateEnv(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if !s.authorize(w, r, auth.PermAdmin, envResource(*in.Name), *in.Name) {
+	pj := project(r)
+	if !s.authorize(w, r, auth.PermAdmin, envResource(pj, *in.Name), *in.Name) {
 		return
 	}
 	var env *Env
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		proj, err := getProject(r.Context(), tx, pj)
+		if err != nil {
+			return err
+		}
 		pos := 0
-		_ = tx.QueryRowContext(r.Context(), "SELECT COALESCE(MAX(position), 0) + 1 FROM environments").Scan(&pos)
+		_ = tx.QueryRowContext(r.Context(), "SELECT COALESCE(MAX(position), 0) + 1 FROM environments WHERE project_id = ?", proj.ID).Scan(&pos)
 		if in.Position != nil {
 			pos = *in.Position
 		}
@@ -114,18 +122,18 @@ func (s *Server) handleCreateEnv(w http.ResponseWriter, r *http.Request) {
 		if in.Protected != nil {
 			prot = *in.Protected
 		}
-		_, err := tx.ExecContext(r.Context(), "INSERT INTO environments(name, color, protected, position, created_at) VALUES(?,?,?,?,?)",
-			*in.Name, color, prot, pos, store.Now())
+		_, err = tx.ExecContext(r.Context(), `INSERT INTO environments(project_id, name, color, protected, position, created_at)
+			VALUES(?,?,?,?,?,?)`, proj.ID, *in.Name, color, prot, pos, store.Now())
 		if err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
 				return errStatus(409, "environment %q already exists", *in.Name)
 			}
 			return err
 		}
-		if env, err = getEnv(r.Context(), tx, *in.Name); err != nil {
+		if env, err = getEnv(r.Context(), tx, pj, *in.Name); err != nil {
 			return err
 		}
-		e := s.ev(r, "env.create", envResource(env.Name), env.Name)
+		e := s.ev(r, "env.create", envResource(pj, env.Name), env.Name)
 		e.Detail = map[string]any{"color": color, "protected": prot}
 		return s.audit.LogTx(r.Context(), tx, e)
 	})
@@ -137,7 +145,7 @@ func (s *Server) handleCreateEnv(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
-	name := chi.URLParam(r, "env")
+	pj, name := project(r), chi.URLParam(r, "env")
 	var in envInput
 	if err := decode(r, &in); err != nil {
 		s.fail(w, r, err)
@@ -147,19 +155,19 @@ func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if !s.authorize(w, r, auth.PermAdmin, envResource(name), name) {
+	if !s.authorize(w, r, auth.PermAdmin, envResource(pj, name), name) {
 		return
 	}
 	var env *Env
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
-		cur, err := getEnv(r.Context(), tx, name)
+		cur, err := getEnv(r.Context(), tx, pj, name)
 		if err != nil {
 			return err
 		}
 		changes := map[string]any{}
 		if in.Name != nil && *in.Name != cur.Name {
-			if !principal(r).Can(auth.PermAdmin, envResource(*in.Name)) {
-				return errStatus(403, "no admin permission on %s", envResource(*in.Name))
+			if !principal(r).Can(auth.PermAdmin, envResource(pj, *in.Name)) {
+				return errStatus(403, "no admin permission on %s", envResource(pj, *in.Name))
 			}
 			changes["name"] = []string{cur.Name, *in.Name}
 			cur.Name = *in.Name
@@ -190,7 +198,7 @@ func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
 		if len(changes) == 0 {
 			return nil
 		}
-		e := s.ev(r, "env.update", envResource(name), name)
+		e := s.ev(r, "env.update", envResource(pj, name), name)
 		e.Reason, e.Detail = in.Reason, map[string]any{"changes": changes}
 		return s.audit.LogTx(r.Context(), tx, e)
 	})
@@ -202,8 +210,8 @@ func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteEnv(w http.ResponseWriter, r *http.Request) {
-	name := chi.URLParam(r, "env")
-	if !s.authorize(w, r, auth.PermAdmin, envResource(name), name) {
+	pj, name := project(r), chi.URLParam(r, "env")
+	if !s.authorize(w, r, auth.PermAdmin, envResource(pj, name), name) {
 		return
 	}
 	if r.URL.Query().Get("confirm") != name {
@@ -212,7 +220,7 @@ func (s *Server) handleDeleteEnv(w http.ResponseWriter, r *http.Request) {
 	}
 	reason := r.URL.Query().Get("reason")
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
-		env, err := getEnv(r.Context(), tx, name)
+		env, err := getEnv(r.Context(), tx, pj, name)
 		if err != nil {
 			return err
 		}
@@ -222,7 +230,7 @@ func (s *Server) handleDeleteEnv(w http.ResponseWriter, r *http.Request) {
 		if _, err := tx.ExecContext(r.Context(), "DELETE FROM environments WHERE id = ?", env.ID); err != nil {
 			return err
 		}
-		e := s.ev(r, "env.delete", envResource(name), name)
+		e := s.ev(r, "env.delete", envResource(pj, name), name)
 		e.Reason = reason
 		return s.audit.LogTx(r.Context(), tx, e)
 	})

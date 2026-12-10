@@ -1,4 +1,5 @@
-import { api, setCsrf, type Env, type Me } from './api';
+import { api, setApiProject, setCsrf, type Env, type Me, type Project } from './api';
+import { setRouteProject } from './router.svelte';
 
 // ---- session ----
 export const session = $state<{ me: Me | null; loaded: boolean }>({ me: null, loaded: false });
@@ -20,7 +21,32 @@ export async function loadMe() {
 
 export const can = (perm: string) => !!session.me?.can[perm];
 
-// ---- environments ----
+// ---- projects ----
+export const projects = $state<{ list: Project[]; current: string; loaded: boolean }>({
+  list: [],
+  current: localStorage.getItem('ceci-project') ?? '',
+  loaded: false,
+});
+
+export async function loadProjects() {
+  projects.list = await api.get<Project[]>('/v1/projects');
+  projects.loaded = true;
+  if (!projects.list.some((p) => p.name === projects.current)) setProject(projects.list[0]?.name ?? '');
+}
+
+/** Make name the current project: API calls and short links use it. */
+export function setProject(name: string) {
+  projects.current = name;
+  setApiProject(name || 'default');
+  setRouteProject(name);
+  if (name) localStorage.setItem('ceci-project', name);
+}
+setProject(projects.current);
+
+export const currentProject = () => projects.list.find((p) => p.name === projects.current);
+export const projectTitle = (name: string) => projects.list.find((p) => p.name === name)?.title || name;
+
+// ---- environments (of the current project) ----
 export const envs = $state<{ list: Env[] }>({ list: [] });
 
 export async function loadEnvs() {
@@ -34,6 +60,7 @@ const storedTheme = localStorage.getItem('ceci-theme');
 export const ui = $state({
   theme: storedTheme === 'light' ? 'light' : 'dark',
   paletteOpen: false,
+  newProjectOpen: false,
   activeEnv: '' as string, // env currently being viewed/edited (tints the top bar)
 });
 

@@ -56,8 +56,8 @@
 
 <div class="page">
   <div class="page-head">
-    <h1>Collections</h1>
-    <span class="sub">Key-value stores per environment, with optional expiry.</span>
+    <h1>Key-value data</h1>
+    <span class="sub">Small pieces of data your apps read and write (feature flags, sessions, locks). Entries can expire on their own.</span>
     {#if can('admin')}<button class="btn primary right" onclick={() => openNew()}><Icon name="plus" /> New collection</button>{/if}
   </div>
 

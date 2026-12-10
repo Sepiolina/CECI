@@ -11,6 +11,20 @@ export class ApiError extends Error {
 let csrf = '';
 let onUnauthorized: () => void = () => {};
 
+// Paths that belong to a project. The UI calls them without a project
+// (`/v1/envs/prod/...`) and the client adds the current one.
+let project = 'default';
+const projectPaths = ['/v1/envs', '/v1/configs', '/v1/compare', '/v1/collections'];
+
+export function setApiProject(name: string) {
+  project = name;
+}
+export function scoped(path: string): string {
+  return projectPaths.some((p) => path === p || path.startsWith(p + '/') || path.startsWith(p + '?'))
+    ? `/v1/projects/${encodeURIComponent(project)}` + path.slice(3)
+    : path;
+}
+
 export function setCsrf(token: string) {
   csrf = token;
 }
@@ -18,12 +32,13 @@ export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn;
 }
 
-type Opts = { headers?: Record<string, string>; raw?: boolean };
+type Opts = { headers?: Record<string, string>; raw?: boolean; allProjects?: boolean };
 
 async function request<T = any>(method: string, path: string, body?: unknown, opts: Opts = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json', ...opts.headers };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (method !== 'GET' && csrf) headers['X-CSRF-Token'] = csrf;
+  if (!opts.allProjects) path = scoped(path);
   const res = await fetch(path, {
     method,
     headers,
@@ -70,13 +85,15 @@ export const q = (params: Record<string, string | number | undefined | null>) =>
 };
 
 // ---- types ----
+export type ProjectEnv = { name: string; color: string; protected: boolean };
+export type Project = { id: number; name: string; title: string; description: string; color: string; position: number; created_at: number; envs: ProjectEnv[]; configs: number; collections: number; services: string[] };
 export type Binding = { role: string; scope: string };
 export type Principal = { id: number; kind: string; name: string; display_name: string; auth_method: string; bindings: Binding[] };
 export type Me = { principal: Principal; csrf?: string; can: Record<string, boolean> };
 export type Env = { id: number; name: string; color: string; protected: boolean; position: number; created_at: number; configs: number; collections: number };
-export type ConfigFile = { id: number; env: string; name: string; format: string; secret_keys: string[]; head_version: number; size: number; sha256: string; created_at: number; updated_at: number; updated_by: string };
+export type ConfigFile = { id: number; project: string; env: string; name: string; format: string; secret_keys: string[]; head_version: number; size: number; sha256: string; created_at: number; updated_at: number; updated_by: string };
 export type ConfigVersion = { version: number; sha256: string; size: number; author: string; message: string; created_at: number };
-export type Collection = { id: number; env: string; name: string; mode: 'persistent' | 'expiring' | 'mixed'; default_ttl: string; max_ttl: string; value_type: 'json' | 'string' | 'bytes'; encrypted: boolean; audit_reads: string; description: string; created_at: number; keys: number };
+export type Collection = { id: number; project: string; env: string; name: string; mode: 'persistent' | 'expiring' | 'mixed'; default_ttl: string; max_ttl: string; value_type: 'json' | 'string' | 'bytes'; encrypted: boolean; audit_reads: string; description: string; created_at: number; keys: number };
 export type Item = { key: string; value?: any; rev: number; labels: Record<string, string>; owner: string; expires_at: number | null; created_at: number; updated_at: number };
 export type AuditEvent = { id: number; ts: number; class: string; request_id: string; actor_id: number; actor_name: string; actor_kind: string; auth_method: string; ip: string; user_agent: string; action: string; resource: string; env: string; outcome: string; reason: string; detail?: Record<string, any>; count: number; prev_hash: string; hash: string };
 export type AuditSettings = { reads: string; read_sample_window: string; retention_events: string; retention_reads: string; max_rows: number };

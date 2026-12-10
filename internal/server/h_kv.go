@@ -26,12 +26,15 @@ import (
 var collNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 var labelKeyRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 
-func collResource(env, coll string) string   { return "env/" + env + "/kv/" + coll }
-func keyResource(env, coll, k string) string { return collResource(env, coll) + "/" + k }
+func collResource(pj, env, coll string) string { return envResource(pj, env) + "/kv/" + coll }
+func keyResource(pj, env, coll, k string) string {
+	return collResource(pj, env, coll) + "/" + k
+}
 
 type Collection struct {
 	ID          int64  `json:"id"`
 	EnvID       int64  `json:"-"`
+	Project     string `json:"project"`
 	Env         string `json:"env"`
 	Name        string `json:"name"`
 	Mode        string `json:"mode"`
@@ -47,15 +50,15 @@ type Collection struct {
 	defaultTTL, maxTTL time.Duration
 }
 
-const collSelect = `SELECT c.id, c.env_id, e.name, c.name, c.mode, c.default_ttl, c.max_ttl, c.value_type, c.encrypted,
+const collSelect = `SELECT c.id, c.env_id, p.name, e.name, c.name, c.mode, c.default_ttl, c.max_ttl, c.value_type, c.encrypted,
 	c.audit_reads, c.description, c.created_at,
 	(SELECT COUNT(*) FROM kv k WHERE k.coll_id = c.id AND (k.expires_at IS NULL OR k.expires_at > ?))
-	FROM collections c JOIN environments e ON e.id = c.env_id`
+	FROM collections c JOIN environments e ON e.id = c.env_id JOIN projects p ON p.id = e.project_id`
 
 func scanColl(sc interface{ Scan(...any) error }) (*Collection, error) {
 	c := &Collection{}
 	var dt, mt int64
-	if err := sc.Scan(&c.ID, &c.EnvID, &c.Env, &c.Name, &c.Mode, &dt, &mt, &c.ValueType, &c.Encrypted, &c.AuditReads,
+	if err := sc.Scan(&c.ID, &c.EnvID, &c.Project, &c.Env, &c.Name, &c.Mode, &dt, &mt, &c.ValueType, &c.Encrypted, &c.AuditReads,
 		&c.Description, &c.CreatedAt, &c.Keys); err != nil {
 		return nil, err
 	}
@@ -64,8 +67,8 @@ func scanColl(sc interface{ Scan(...any) error }) (*Collection, error) {
 	return c, nil
 }
 
-func getColl(ctx context.Context, q store.Querier, env, name string) (*Collection, error) {
-	c, err := scanColl(q.QueryRowContext(ctx, collSelect+" WHERE e.name = ? AND c.name = ?", store.Now(), env, name))
+func getColl(ctx context.Context, q store.Querier, pj, env, name string) (*Collection, error) {
+	c, err := scanColl(q.QueryRowContext(ctx, collSelect+" WHERE p.name = ? AND e.name = ? AND c.name = ?", store.Now(), pj, env, name))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errStatus(404, "collection %s not found in %s", name, env)
 	}
@@ -73,7 +76,7 @@ func getColl(ctx context.Context, q store.Querier, env, name string) (*Collectio
 }
 
 func (s *Server) listColls(r *http.Request, where string, args ...any) ([]*Collection, error) {
-	rows, err := s.st.R.QueryContext(r.Context(), collSelect+where+" ORDER BY e.position, e.id, c.name",
+	rows, err := s.st.R.QueryContext(r.Context(), collSelect+where+" ORDER BY p.position, p.id, e.position, e.id, c.name",
 		append([]any{store.Now()}, args...)...)
 	if err != nil {
 		return nil, err
@@ -86,7 +89,7 @@ func (s *Server) listColls(r *http.Request, where string, args ...any) ([]*Colle
 		if err != nil {
 			return nil, err
 		}
-		if p.Can(auth.PermRead, collResource(c.Env, c.Name)) {
+		if p.Can(auth.PermRead, collResource(c.Project, c.Env, c.Name)) {
 			out = append(out, c)
 		}
 	}
@@ -94,7 +97,8 @@ func (s *Server) listColls(r *http.Request, where string, args ...any) ([]*Colle
 }
 
 func (s *Server) handleListAllCollections(w http.ResponseWriter, r *http.Request) {
-	list, err := s.listColls(r, "")
+	where, args := projectFilter(r)
+	list, err := s.listColls(r, where, args...)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -103,12 +107,12 @@ func (s *Server) handleListAllCollections(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
-	env := chi.URLParam(r, "env")
-	if _, err := getEnv(r.Context(), s.st.R, env); err != nil {
+	pj, env := project(r), chi.URLParam(r, "env")
+	if _, err := getEnv(r.Context(), s.st.R, pj, env); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	list, err := s.listColls(r, " WHERE e.name = ?", env)
+	list, err := s.listColls(r, " WHERE p.name = ? AND e.name = ?", pj, env)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -117,11 +121,11 @@ func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetCollection(w http.ResponseWriter, r *http.Request) {
-	env, name := chi.URLParam(r, "env"), chi.URLParam(r, "coll")
-	if !s.authorize(w, r, auth.PermRead, collResource(env, name), env) {
+	pj, env, name := project(r), chi.URLParam(r, "env"), chi.URLParam(r, "coll")
+	if !s.authorize(w, r, auth.PermRead, collResource(pj, env, name), env) {
 		return
 	}
-	c, err := getColl(r.Context(), s.st.R, env, name)
+	c, err := getColl(r.Context(), s.st.R, pj, env, name)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -166,7 +170,7 @@ func validateTTLs(mode string, def, max time.Duration) error {
 func validAuditReads(v string) bool { return v == "" || v == "sampled" || v == "all" || v == "none" }
 
 func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) {
-	envName := chi.URLParam(r, "env")
+	pj, envName := project(r), chi.URLParam(r, "env")
 	var in collInput
 	if err := decode(r, &in); err != nil {
 		s.fail(w, r, err)
@@ -176,7 +180,7 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 		problem(w, 400, "collection name: letters, digits, '.', '_', '-' (max 64)")
 		return
 	}
-	res := collResource(envName, in.Name)
+	res := collResource(pj, envName, in.Name)
 	if !s.authorize(w, r, auth.PermAdmin, res, envName) {
 		return
 	}
@@ -225,7 +229,7 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 	}
 	var out *Collection
 	err = s.st.Tx(r.Context(), func(tx *store.Tx) error {
-		env, err := getEnv(r.Context(), tx, envName)
+		env, err := getEnv(r.Context(), tx, pj, envName)
 		if err != nil {
 			return err
 		}
@@ -238,7 +242,7 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 			}
 			return err
 		}
-		if out, err = getColl(r.Context(), tx, envName, in.Name); err != nil {
+		if out, err = getColl(r.Context(), tx, pj, envName, in.Name); err != nil {
 			return err
 		}
 		e := s.ev(r, "collection.create", res, envName)
@@ -254,8 +258,8 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) {
-	envName, name := chi.URLParam(r, "env"), chi.URLParam(r, "coll")
-	res := collResource(envName, name)
+	pj, envName, name := project(r), chi.URLParam(r, "env"), chi.URLParam(r, "coll")
+	res := collResource(pj, envName, name)
 	if !s.authorize(w, r, auth.PermAdmin, res, envName) {
 		return
 	}
@@ -270,7 +274,7 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 	}
 	var out *Collection
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
-		c, err := getColl(r.Context(), tx, envName, name)
+		c, err := getColl(r.Context(), tx, pj, envName, name)
 		if err != nil {
 			return err
 		}
@@ -307,7 +311,7 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 			description = ? WHERE id = ?`, def.Milliseconds(), max.Milliseconds(), ar, desc, c.ID); err != nil {
 			return err
 		}
-		if out, err = getColl(r.Context(), tx, envName, name); err != nil {
+		if out, err = getColl(r.Context(), tx, pj, envName, name); err != nil {
 			return err
 		}
 		e := s.ev(r, "collection.update", res, envName)
@@ -322,8 +326,8 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleDeleteCollection(w http.ResponseWriter, r *http.Request) {
-	envName, name := chi.URLParam(r, "env"), chi.URLParam(r, "coll")
-	res := collResource(envName, name)
+	pj, envName, name := project(r), chi.URLParam(r, "env"), chi.URLParam(r, "coll")
+	res := collResource(pj, envName, name)
 	if !s.authorize(w, r, auth.PermAdmin, res, envName) {
 		return
 	}
@@ -332,7 +336,7 @@ func (s *Server) handleDeleteCollection(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
-		c, err := getColl(r.Context(), tx, envName, name)
+		c, err := getColl(r.Context(), tx, pj, envName, name)
 		if err != nil {
 			return err
 		}
@@ -557,21 +561,21 @@ func parseETag(h string) (int64, bool) {
 
 // kvCtx resolves env/collection/key and checks perm.
 func (s *Server) kvCtx(w http.ResponseWriter, r *http.Request, perm auth.Perm, withKey bool) (*Collection, string, bool) {
-	envName, collName := chi.URLParam(r, "env"), chi.URLParam(r, "coll")
+	pj, envName, collName := project(r), chi.URLParam(r, "env"), chi.URLParam(r, "coll")
 	key := ""
-	res := collResource(envName, collName)
+	res := collResource(pj, envName, collName)
 	if withKey {
 		var err error
 		if key, err = keyParam(r); err != nil {
 			s.fail(w, r, err)
 			return nil, "", false
 		}
-		res = keyResource(envName, collName, key)
+		res = keyResource(pj, envName, collName, key)
 	}
 	if !s.authorize(w, r, perm, res, envName) {
 		return nil, "", false
 	}
-	c, err := getColl(r.Context(), s.st.R, envName, collName)
+	c, err := getColl(r.Context(), s.st.R, pj, envName, collName)
 	if err != nil {
 		s.fail(w, r, err)
 		return nil, "", false
@@ -651,7 +655,7 @@ func (s *Server) handleKVList(w http.ResponseWriter, r *http.Request) {
 		next = items[limit-1].Key
 	}
 	if withValues {
-		s.readEvent(r, c, "kv.list", collResource(c.Env, c.Name), map[string]any{"returned": len(items)})
+		s.readEvent(r, c, "kv.list", collResource(c.Project, c.Env, c.Name), map[string]any{"returned": len(items)})
 	}
 	writeJSON(w, 200, map[string]any{"items": items, "next_cursor": next})
 }
@@ -666,7 +670,7 @@ func (s *Server) handleKVGet(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	res := keyResource(c.Env, c.Name, key)
+	res := keyResource(c.Project, c.Env, c.Name, key)
 	if it == nil {
 		problem(w, 404, "key not found")
 		return
@@ -800,7 +804,7 @@ func (s *Server) writeKV(w http.ResponseWriter, r *http.Request, replace bool) {
 		}
 		in.IfRev = &rev
 	}
-	res := keyResource(c.Env, c.Name, key)
+	res := keyResource(c.Project, c.Env, c.Name, key)
 	var it *itemRow
 	var created bool
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
@@ -849,7 +853,7 @@ func (s *Server) handleKVDelete(w http.ResponseWriter, r *http.Request) {
 		}
 		ifRev = &rev
 	}
-	res := keyResource(c.Env, c.Name, key)
+	res := keyResource(c.Project, c.Env, c.Name, key)
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
 		cur, err := getItem(r.Context(), tx, c.ID, key)
 		if err != nil {
@@ -901,7 +905,7 @@ func (s *Server) handleKVIncr(w http.ResponseWriter, r *http.Request) {
 	if in.By != nil {
 		by = *in.By
 	}
-	res := keyResource(c.Env, c.Name, key)
+	res := keyResource(c.Project, c.Env, c.Name, key)
 	var it *itemRow
 	var newVal int64
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
@@ -971,7 +975,7 @@ func (s *Server) handleKVBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	p := principal(r)
 	for i, op := range in.Ops {
-		if !p.Can(auth.PermWrite, keyResource(c.Env, c.Name, op.Key)) {
+		if !p.Can(auth.PermWrite, keyResource(c.Project, c.Env, c.Name, op.Key)) {
 			problem(w, 403, fmt.Sprintf("op %d: no write permission on key %q", i, op.Key))
 			return
 		}
@@ -1007,7 +1011,7 @@ func (s *Server) handleKVBatch(w http.ResponseWriter, r *http.Request) {
 				return errStatus(400, "op %d: op must be put or delete", i)
 			}
 		}
-		e := s.ev(r, "kv.batch", collResource(c.Env, c.Name), c.Env)
+		e := s.ev(r, "kv.batch", collResource(c.Project, c.Env, c.Name), c.Env)
 		if e.Detail == nil {
 			e.Detail = map[string]any{}
 		}

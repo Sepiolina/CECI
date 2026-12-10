@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, setUnauthorizedHandler } from './lib/api';
-  import { link, match, navigate, route } from './lib/router.svelte';
-  import { can, envByName, loadEnvs, loadMe, session, setMe, toastError, toggleTheme, ui } from './lib/state.svelte';
+  import { href, isProjectPath, link, match, navigate, route } from './lib/router.svelte';
+  import { can, currentProject, envByName, envs, loadEnvs, loadMe, loadProjects, projects, session, setMe, setProject, toastError, toggleTheme, ui } from './lib/state.svelte';
   import { shortcut } from './lib/util';
   import Icon from './lib/components/Icon.svelte';
   import Toasts from './lib/components/Toasts.svelte';
@@ -10,6 +10,9 @@
   import CommandPalette from './lib/components/CommandPalette.svelte';
   import Login from './routes/Login.svelte';
   import Dashboard from './routes/Dashboard.svelte';
+  import ProjectHome from './routes/ProjectHome.svelte';
+  import ProjectSwitcher from './lib/components/ProjectSwitcher.svelte';
+  import NewProject from './routes/NewProject.svelte';
   import Configs from './routes/Configs.svelte';
   import ConfigEdit from './routes/ConfigEdit.svelte';
   import Compare from './routes/Compare.svelte';
@@ -26,8 +29,26 @@
 
   onMount(async () => {
     await loadMe();
-    if (session.me) await loadEnvs().catch(toastError);
+    if (session.me) await loadProjects().catch(toastError);
   });
+
+  // The URL names the project (/p/<name>/...); short links to project pages get the current one.
+  $effect(() => {
+    if (!session.me || !projects.loaded) return;
+    if (route.project && route.project !== projects.current && projects.list.some((x) => x.name === route.project)) {
+      setProject(route.project);
+    } else if (!route.project && isProjectPath(route.path) && projects.current) {
+      navigate(href(route.path) + route.search, true);
+    }
+  });
+
+  // Environments belong to the current project.
+  $effect(() => {
+    const name = projects.current;
+    if (session.me && name) loadEnvs().catch(toastError);
+    else envs.list = [];
+  });
+  const missingProject = $derived(projects.loaded && !!route.project && !projects.list.some((x) => x.name === route.project));
 
   $effect(() => {
     document.documentElement.dataset.theme = ui.theme;
@@ -42,7 +63,7 @@
   }
 
   async function onLogin() {
-    await loadEnvs().catch(toastError);
+    await loadProjects().catch(toastError);
   }
 
   function onkey(e: KeyboardEvent) {
@@ -52,19 +73,22 @@
     }
   }
 
-  const nav = $derived([
-    { href: '/', label: 'Dashboard', icon: 'home', show: true },
-    { href: '/configs', label: 'Configs', icon: 'file', show: true },
-    { href: '/compare', label: 'Compare', icon: 'columns', show: true },
-    { href: '/collections', label: 'Collections', icon: 'db', show: true },
-    { href: '/certificates', label: 'Certificates', icon: 'cert', show: true, soon: false },
+  const projectNav = [
+    { href: '/overview', label: 'Overview', icon: 'home' },
+    { href: '/configs', label: 'Config files', icon: 'file' },
+    { href: '/compare', label: 'Compare', icon: 'columns' },
+    { href: '/collections', label: 'Key-value data', icon: 'db' },
+  ];
+  const globalNav = $derived([
+    { href: '/certificates', label: 'Certificates', icon: 'cert', show: true },
     { href: '/audit', label: 'Audit log', icon: 'list', show: can('audit') },
     { href: '/settings', label: 'Settings', icon: 'cog', show: true },
   ]);
 
-  function active(href: string) {
-    return href === '/' ? route.path === '/' : route.path.startsWith(href);
+  function active(h: string) {
+    return h === '/' ? route.path === '/' : route.path.startsWith(h);
   }
+  const inProject = $derived(!!route.project);
 
   const tint = $derived(ui.activeEnv ? envByName(ui.activeEnv) : undefined);
   const p = $derived(route.path);
@@ -87,11 +111,21 @@
         <Icon name="search" size={14} /> <span class="grow">Search…</span> <kbd>⌘K</kbd>
       </button>
       <nav>
-        {#each nav.filter((n) => n.show) as n}
-          <a href={n.href} use:link class:on={active(n.href)}>
-            <Icon name={n.icon} /> <span class="grow">{n.label}</span>
-            {#if n.soon}<span class="badge">soon</span>{/if}
-          </a>
+        <a href="/" use:link class:on={route.path === '/'}><Icon name="grid" /> <span class="grow">All projects</span></a>
+      </nav>
+      <div class="section-label">Project</div>
+      <ProjectSwitcher />
+      {#if projects.current}
+        <nav>
+          {#each projectNav as n}
+            <a href={n.href} use:link class:on={inProject && active(n.href)}><Icon name={n.icon} /> <span class="grow">{n.label}</span></a>
+          {/each}
+        </nav>
+      {/if}
+      <div class="section-label">Shared by all projects</div>
+      <nav>
+        {#each globalNav.filter((n) => n.show) as n}
+          <a href={n.href} use:link class:on={active(n.href)}><Icon name={n.icon} /> <span class="grow">{n.label}</span></a>
         {/each}
       </nav>
       <div class="side-foot">
@@ -108,13 +142,19 @@
       {#if tint}
         <div class="envbar">
           <span class="dot" style="background:var(--tint)"></span>
-          Working in <b>{tint.name}</b>
+          Working in <b>{currentProject()?.title ?? projects.current}</b> › <b>{tint.name}</b>
           {#if tint.protected}<span class="badge err"><Icon name="lock" size={11} /> protected — changes need a reason</span>{/if}
         </div>
       {/if}
-      {#key p}
-        {#if match('/', p)}
+      {#key route.project + p}
+        {#if missingProject}
+          <div class="page"><div class="empty"><div class="big">There is no project called “{route.project}”</div><a href="/" use:link>See all projects</a></div></div>
+        {:else if route.project && projects.current !== route.project}
+          <div class="page faint">Loading…</div>
+        {:else if match('/', p)}
           <Dashboard />
+        {:else if match('/overview', p)}
+          <ProjectHome />
         {:else if match('/configs/:env/:name', p)}
           {@const m = match('/configs/:env/:name', p)!}
           <ConfigEdit env={m.env} name={m.name} />
@@ -142,6 +182,7 @@
     </main>
   </div>
   <CommandPalette onlogout={logout} />
+  {#if ui.newProjectOpen}<NewProject onclose={() => (ui.newProjectOpen = false)} />{/if}
 {/if}
 
 <Dialog />
@@ -165,6 +206,7 @@
   nav a:hover { background: var(--bg-hover); color: var(--text); text-decoration: none; }
   nav a.on { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--text); }
   nav a.on :global(svg) { color: var(--accent-2); }
+  .section-label { margin: 12px 10px 2px; font-size: 10.5px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); }
   .side-foot { margin-top: auto; display: flex; align-items: center; gap: 2px; padding: 8px 4px 0; border-top: 1px solid var(--line); }
   .who { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; color: var(--text-2); font-size: 13px; padding-left: 4px; }
   .main { min-width: 0; }
