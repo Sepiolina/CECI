@@ -2,7 +2,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 BIN := bin/ceci
 
-.PHONY: all web build test run dev clean dist
+.PHONY: all web build test run dev clean dist cecipack release
 
 all: web build
 
@@ -30,5 +30,11 @@ dist: web       ## cross-compile release binaries into dist/
 	done
 	cd dist && sha256sum ceci_* > SHA256SUMS
 
+cecipack:       ## build the release wizard (bin/cecipack)
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/cecipack ./cmd/cecipack
+
+release: web cecipack  ## start the release wizard: makes release/CECI.zip
+	bin/cecipack
+
 clean:
-	rm -rf bin dist
+	rm -rf bin dist release

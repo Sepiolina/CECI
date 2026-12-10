@@ -654,6 +654,8 @@ Services under pm2 use CECI like this:
 
 **Docker**: `docker run -v ceci-data:/var/lib/ceci -p 8443:8443 -e CECI_MASTER_KEY=… ghcr.io/<you>/ceci`.
 
+**`cecipack` (release wizard)**: a separate binary (`cmd/cecipack`, Charm huh/lipgloss/bubbletea) that builds `release/CECI.zip` for a chosen OS/arch and runner (script, pm2, systemd). It cross-compiles `ceci` (CGO-free), renders the templates in `internal/pack/templates` (CRLF for Windows), and writes `release.json` and `SHA256SUMS`. It can also seed a *prefilled* release: projects, app principals, tokens and mTLS certificates are created in-process, and the secrets go to a file outside the zip. `cecipack test` unpacks a zip, checks it, and, when the zip targets the current platform, starts it on free ports, signs in, round-trips a config, and calls the API with an app token and over mTLS. `ceci serve` binds every port before it prints its "CECI is running" box in a terminal, and explains a busy port in plain words.
+
 **Graceful lifecycle**: SIGTERM → stop accepting → drain (10 s) → WAL checkpoint → exit. SIGHUP → reload config, TLS certs and OIDC settings without a restart.
 
 ---
@@ -693,6 +695,7 @@ ceci/
 | **M1: core** ✅ | `init`/`serve`, SQLite + migrations, envelope encryption, local auth + API tokens, environments, configs with versions + key-matrix compare, KV CRUD with TTL + sweeper, audit hash chain, minimal UI, pm2/systemd files. |
 | **M2: PKI and mTLS** ✅ | Internal CA, issue/import/track certs, expiry notifier, bundle download, `enroll`, mTLS auth, CRL/deny-list, file sinks + reload hooks, `ceci run`. |
 | **Projects + easy mode** ✅ | Projects with their own environments, project switcher, all-projects home, getting-started checklist, New project and Connect an app dialogs. |
+| **Release wizard** ✅ | `cecipack`: wizard + `build`/`test` commands, plug-and-play `CECI.zip` for Windows/Linux with script, pm2 or systemd, optional prefilled secrets, live self-test. |
 | **M3: access** | IP policies + auto-map, OIDC login + group mapping, RBAC scopes, RLS with CEL + test panel, protected envs / four-eyes. |
 | **M4: polish** | Text merge view, KV watch (SSE), `ceci agent`, Prometheus metrics, scheduled backups, GoReleaser + Docker + install script. |
 | Later | ACME client for public certs, config references `${kv:…}`, KMS/TPM KEK, Litestream guide, custom roles. |

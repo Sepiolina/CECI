@@ -153,6 +153,45 @@ Access rules follow the same shape: `proj/<project>/env/<env>/config/<name>`; an
 Errors are RFC 9457 `application/problem+json`. Every response has an `X-Request-ID`. Send your
 own to trace a call across services in the audit log.
 
+## Make a release (plug and play zip)
+
+`cecipack` is a friendly wizard that builds `release/CECI.zip` for Windows or Linux:
+
+```bash
+make release          # = build the web app, build bin/cecipack, start the wizard
+```
+
+It asks a few questions (which computer, how to keep CECI running, who can reach it, set up now
+or on first start), shows a summary, builds the zip and offers to test it. The zip contains a
+`CECI/` folder with everything needed:
+
+| File | What it is |
+|---|---|
+| `ceci` / `ceci.exe` | the program |
+| `START-HERE.txt` | five simple steps for whoever unpacks it |
+| `start.sh` or `start.bat` + `start.ps1` | double-click / run to start |
+| `ecosystem.config.js` | when pm2 was chosen (`pm2 start ecosystem.config.js`) |
+| `ceci.service` + `install-service.sh` | when systemd was chosen |
+| `ceci.yaml`, `.env` | settings (address, ports, HTTPS) |
+| `certs/`, `data/` | prefilled mode only: CA, app certificates, database and master key |
+| `release.json`, `SHA256SUMS` | what was built, and file checksums |
+
+By default the secrets are created on the first start, and the admin password is shown in the
+terminal and saved to `data/initial-admin-password`. In **prefilled** mode the projects, apps,
+tokens and certificates are created at build time. Their secrets go to `release/CECI-secrets.txt`,
+which is kept outside the zip.
+
+Scripted use:
+
+```bash
+bin/cecipack build --target windows/amd64 --runner pm2 --host 0.0.0.0 --address 192.168.1.20 --https
+CECIPACK_PASSWORD='long-password' bin/cecipack build --target linux/amd64 --runner systemd \
+  --prefilled --project shop --app shop-api:shop:prod --test
+bin/cecipack test release/CECI.zip   # unpack, check, start it, sign in, try a config, a token and mTLS
+```
+
+The last answers are saved in `release/cecipack.yaml` and offered on the next run.
+
 ## Deploying
 
 - **pm2**: `pm2 start deploy/ecosystem.config.js` (single instance, `interpreter: none`).

@@ -1,0 +1,54 @@
+CECI: start here
+================
+
+Made for: {{.TargetLabel}}
+Web app:  {{.URL}}
+{{- if .MTLSURL}}
+Apps (mTLS): {{.MTLSURL}}
+{{- end}}
+
+1. Put this CECI folder where it should live{{if eq .OS "linux"}} (for example /opt/CECI){{end}}.
+{{if eq .Runner "pm2"}}
+2. Start it with pm2 (install pm2 once: npm install -g pm2):
+     pm2 start ecosystem.config.js
+     pm2 save
+{{- else if eq .Runner "systemd"}}
+2. Install it as a service that starts with the computer:
+     sudo ./install-service.sh
+   (To just try it first:  ./start.sh  and press Ctrl+C to stop.)
+{{- else if eq .OS "windows"}}
+2. Double-click start.bat. Keep the window open while you use CECI.
+   If Windows says "Windows protected your PC", click "More info" > "Run anyway",
+   or right-click start.ps1 > "Run with PowerShell".
+{{- else}}
+2. Open a terminal in this folder and run:
+     ./start.sh
+   Keep it open while you use CECI; Ctrl+C stops it.
+{{- end}}
+
+3. Open {{.URL}} in your browser.
+{{- if .HTTPS}}
+   The browser warns about the certificate the first time: CECI made its own.
+   To remove the warning, trust CECI's certificate on your computer:
+   {{if .Seed}}certs{{.Sep}}ca.pem in this folder{{else}}download it from {{.URL}}/pki/ca.pem{{end}}.
+{{- end}}
+
+4. Sign in as "{{.Admin}}".
+{{- if .Seed}}
+   The password is in CECI-secrets.txt, which was saved NEXT TO the zip (not inside it).
+{{- else}}
+   The password is created on the first start and written to:
+     data{{.Sep}}initial-admin-password
+   Delete that file after you have signed in (and changed the password if you like).
+{{- end}}
+
+5. Click "New project", then "Connect an app". CECI shows what to copy into your app.
+
+Good to know
+------------
+- Back up the data folder. Without data{{.Sep}}master.key nothing in it can be read.
+{{- if eq .Host "0.0.0.0"}}
+- Other computers reach CECI on port {{.Port}}{{if .MTLSURL}} (and {{.MTLSPort}} for apps){{end}}: allow these ports in the firewall.
+{{- end}}
+- Settings are in ceci.yaml; quick overrides go in .env.
+- Check that the files arrived intact: SHA256SUMS lists every file.

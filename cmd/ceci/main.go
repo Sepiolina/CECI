@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/term"
 
@@ -207,9 +209,11 @@ func cmdServe(args []string) error {
 		return err
 	}
 	defer a.Close()
-	if created, pw, err := a.Bootstrap(ctx, "admin", ""); err != nil {
+	created, firstPW, err := a.Bootstrap(ctx, "admin", "")
+	if err != nil {
 		return err
 	} else if created {
+		pw := firstPW
 		pwFile := filepath.Join(cfg.DataDir, "initial-admin-password")
 		_ = os.WriteFile(pwFile, []byte(pw+"\n"), 0o600)
 		log.Warn("first run: created owner 'admin'; the password is in the file below (delete it after signing in)", "file", pwFile)
@@ -252,19 +256,32 @@ func cmdServe(args []string) error {
 	if cfg.MTLSListen != "" && cfg.MTLSListen != cfg.Listen {
 		servers = append(servers, newHTTP(cfg.MTLSListen, cm.TLSConfig(nil, cfg.TLS.ClientAuth == "require")))
 	}
-	errCh := make(chan error, len(servers))
+	// Claim every port first, so a busy port is reported before "CECI is running".
+	listeners := make([]net.Listener, 0, len(servers))
 	for _, hs := range servers {
-		go func(hs *http.Server) {
+		ln, err := net.Listen("tcp", hs.Addr)
+		if err != nil {
+			for _, l := range listeners {
+				l.Close()
+			}
+			cancelBG()
+			return listenError(hs.Addr, err)
+		}
+		listeners = append(listeners, ln)
+	}
+	errCh := make(chan error, len(servers))
+	for i, hs := range servers {
+		go func(hs *http.Server, ln net.Listener) {
 			var err error
 			if hs.TLSConfig != nil {
-				err = hs.ListenAndServeTLS("", "")
+				err = hs.ServeTLS(ln, "", "")
 			} else {
-				err = hs.ListenAndServe()
+				err = hs.Serve(ln)
 			}
 			if !errors.Is(err, http.ErrServerClosed) {
 				errCh <- fmt.Errorf("%s: %w", hs.Addr, err)
 			}
-		}(hs)
+		}(hs, listeners[i])
 	}
 	scheme := "http"
 	if mainTLS != nil {
@@ -276,6 +293,9 @@ func cmdServe(args []string) error {
 	}
 	log.Info("ceci started", append(attrs, "config", used, "data_dir", cfg.DataDir, "master_key_id", a.Keyring.ID(),
 		"ca_fingerprint", cm.CAInfo().Fingerprint)...)
+	if term.IsTerminal(int(os.Stderr.Fd())) {
+		fmt.Fprint(os.Stderr, banner(cfg, scheme, len(servers) > 1, created, firstPW))
+	}
 	if mainTLS == nil && !strings.HasPrefix(cfg.Listen, "127.") && !strings.HasPrefix(cfg.Listen, "localhost") && !strings.HasPrefix(cfg.Listen, "[::1]") {
 		log.Warn("serving plain HTTP on a non-loopback address; set tls.internal: true, tls.cert_file/key_file or use a TLS reverse proxy")
 	}
@@ -409,4 +429,53 @@ func cmdBackup(args []string) error {
 	a.Audit.Log(ctx, auditCLI("system.backup", "database"))
 	fmt.Println("backup written to", *out, "(it is encrypted with the same master key; back that up separately)")
 	return nil
+}
+
+// banner is the friendly "it's running" box shown when serve runs in a terminal.
+func banner(cfg *config.Config, scheme string, mtls, first bool, pw string) string {
+	open := cfg.PublicURL
+	if open == "" || strings.Contains(open, "0.0.0.0") {
+		host, port, _ := net.SplitHostPort(cfg.Listen)
+		if host == "" || host == "0.0.0.0" || host == "::" || strings.HasPrefix(host, "127.") {
+			host = "localhost"
+		}
+		open = scheme + "://" + net.JoinHostPort(host, port)
+	}
+	lines := []string{"CECI is running", "", "  Open in your browser:  " + open}
+	if mtls {
+		host, port, _ := net.SplitHostPort(cfg.MTLSListen)
+		if host == "" || host == "0.0.0.0" || strings.HasPrefix(host, "127.") {
+			host = "localhost"
+		}
+		lines = append(lines, "  Apps with certificates: https://"+net.JoinHostPort(host, port))
+	}
+	if first {
+		lines = append(lines, "", "  First start! Sign in with:", "    user      admin", "    password  "+pw,
+			"  (also saved in "+filepath.Join(cfg.DataDir, "initial-admin-password")+"; delete it after signing in)")
+	}
+	lines = append(lines, "", "  Back up the "+cfg.DataDir+" folder: without its master.key nothing can be read.", "  Stop: press Ctrl+C or close this window.")
+	w := 0
+	for _, l := range lines {
+		w = max(w, utf8.RuneCountInString(l))
+	}
+	var b strings.Builder
+	b.WriteString("\n╭" + strings.Repeat("─", w+2) + "╮\n")
+	for _, l := range lines {
+		b.WriteString("│ " + l + strings.Repeat(" ", w-utf8.RuneCountInString(l)) + " │\n")
+	}
+	b.WriteString("╰" + strings.Repeat("─", w+2) + "╯\n\n")
+	return b.String()
+}
+
+// listenError explains a port that cannot be used in plain words.
+func listenError(addr string, err error) error {
+	_, port, _ := net.SplitHostPort(addr)
+	switch {
+	case errors.Is(err, syscall.EADDRINUSE):
+		return fmt.Errorf("port %s is already used by another program (is CECI already running?). "+
+			"Stop that program, or pick another port: listen / mtls_listen in ceci.yaml, or CECI_LISTEN in .env", port)
+	case errors.Is(err, syscall.EACCES):
+		return fmt.Errorf("not allowed to use port %s: ports below 1024 need administrator rights; pick a port like 8080", port)
+	}
+	return fmt.Errorf("cannot listen on %s: %w", addr, err)
 }

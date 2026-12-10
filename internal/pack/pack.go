@@ -1,0 +1,475 @@
+// Package pack builds a plug-and-play CECI release: one zip with a CECI/
+// folder holding the binary for the target OS, its config, start scripts and
+// (optionally) pm2/systemd files and pre-created data.
+package pack
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Runners: how the release keeps CECI running.
+const (
+	RunScript  = "script"  // start.sh / start.bat
+	RunPM2     = "pm2"     // ecosystem.config.js
+	RunSystemd = "systemd" // ceci.service + install-service.sh (Linux)
+)
+
+// App is a service connected in advance (pre-filled releases only).
+type App struct {
+	Name    string `yaml:"name"`
+	Project string `yaml:"project"`
+	Env     string `yaml:"env"`
+}
+
+// Options describe one release. They are saved as release/cecipack.yaml so a
+// build can be repeated; the admin password is never saved.
+type Options struct {
+	OS         string   `yaml:"os"`          // linux | windows | darwin
+	Arch       string   `yaml:"arch"`        // amd64 | arm64
+	Runner     string   `yaml:"runner"`      // script | pm2 | systemd
+	Host       string   `yaml:"host"`        // bind address: 127.0.0.1 or 0.0.0.0
+	Port       int      `yaml:"port"`        // web UI + API
+	MTLSPort   int      `yaml:"mtls_port"`   // 0 = no mTLS listener
+	PublicHost string   `yaml:"public_host"` // name or IP others use to reach it
+	HTTPS      bool     `yaml:"https"`       // serve the web UI over HTTPS (internal CA)
+	Seed       bool     `yaml:"prefilled"`   // create master key, CA, admin and data now
+	Admin      string   `yaml:"admin"`
+	Projects   []string `yaml:"projects,omitempty"`
+	Apps       []App    `yaml:"apps,omitempty"`
+	Out        string   `yaml:"out"`              // release/CECI.zip
+	Binary     string   `yaml:"binary,omitempty"` // use this binary instead of compiling
+	Version    string   `yaml:"-"`
+	Password   string   `yaml:"-"` // pre-filled admin password; generated when empty
+}
+
+// Defaults are sensible for "run it on this computer".
+func Defaults() Options {
+	return Options{
+		OS: runtime.GOOS, Arch: runtime.GOARCH, Runner: RunScript, Host: "127.0.0.1", Port: 8080, MTLSPort: 8443,
+		PublicHost: "localhost", Admin: "admin", Out: filepath.Join("release", "CECI.zip"),
+	}
+}
+
+var (
+	nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
+	hostRe = regexp.MustCompile(`^[A-Za-z0-9.-]{1,253}$`)
+)
+
+// Targets lists the supported OS/arch pairs.
+var Targets = []struct{ OS, Arch, Label string }{
+	{"windows", "amd64", "Windows · Intel/AMD 64-bit (most PCs)"},
+	{"windows", "arm64", "Windows · ARM (Surface Pro X, Snapdragon laptops)"},
+	{"linux", "amd64", "Linux · Intel/AMD 64-bit (most servers)"},
+	{"linux", "arm64", "Linux · ARM 64-bit (Raspberry Pi 4/5, ARM cloud servers)"},
+	{"darwin", "arm64", "macOS · Apple Silicon (M1 and newer)"},
+	{"darwin", "amd64", "macOS · Intel"},
+}
+
+// Validate checks the options and fills in what can be derived.
+func (o *Options) Validate() error {
+	known := false
+	for _, t := range Targets {
+		known = known || (t.OS == o.OS && t.Arch == o.Arch)
+	}
+	if !known {
+		return fmt.Errorf("unsupported target %s/%s (choose windows, linux or darwin with amd64 or arm64)", o.OS, o.Arch)
+	}
+	switch o.Runner {
+	case RunScript, RunPM2:
+	case RunSystemd:
+		if o.OS != "linux" {
+			return fmt.Errorf("systemd only exists on Linux; use the start script or pm2 for %s", o.OS)
+		}
+	default:
+		return fmt.Errorf("unknown runner %q (script, pm2 or systemd)", o.Runner)
+	}
+	if net.ParseIP(o.Host) == nil {
+		return fmt.Errorf("host must be an IP address such as 127.0.0.1 or 0.0.0.0")
+	}
+	if o.Port < 1 || o.Port > 65535 || o.MTLSPort < 0 || o.MTLSPort > 65535 {
+		return fmt.Errorf("ports must be between 1 and 65535")
+	}
+	if o.MTLSPort == o.Port {
+		return fmt.Errorf("the web port and the mTLS port must differ")
+	}
+	if o.PublicHost == "" {
+		o.PublicHost = "localhost"
+	}
+	if !hostRe.MatchString(o.PublicHost) {
+		return fmt.Errorf("address %q is not a valid host name or IP", o.PublicHost)
+	}
+	if o.Out == "" {
+		o.Out = filepath.Join("release", "CECI.zip")
+	}
+	if o.Admin == "" {
+		o.Admin = "admin"
+	}
+	if !o.Seed && (len(o.Projects) > 0 || len(o.Apps) > 0) {
+		return fmt.Errorf("projects and apps can only be created in a pre-filled release")
+	}
+	for _, p := range o.Projects {
+		if !nameRe.MatchString(p) {
+			return fmt.Errorf("project name %q: use lowercase letters, digits and dashes", p)
+		}
+	}
+	for i, a := range o.Apps {
+		if !nameRe.MatchString(a.Name) {
+			return fmt.Errorf("app name %q: use lowercase letters, digits and dashes", a.Name)
+		}
+		if a.Project == "" {
+			o.Apps[i].Project = "default"
+		}
+		if a.Env == "" {
+			o.Apps[i].Env = "dev"
+		}
+	}
+	return nil
+}
+
+// Exe is the binary's file name on the target.
+func (o *Options) Exe() string {
+	if o.OS == "windows" {
+		return "ceci.exe"
+	}
+	return "ceci"
+}
+
+func (o *Options) Listen() string { return net.JoinHostPort(o.Host, strconv.Itoa(o.Port)) }
+
+func (o *Options) MTLSListen() string {
+	if o.MTLSPort == 0 {
+		return "off"
+	}
+	return net.JoinHostPort(o.Host, strconv.Itoa(o.MTLSPort))
+}
+
+// URL is where people open the web UI.
+func (o *Options) URL() string {
+	scheme, host := "http", o.PublicHost
+	if o.HTTPS {
+		scheme = "https"
+	}
+	if o.Host == "127.0.0.1" || o.Host == "::1" {
+		host = "localhost"
+	}
+	return scheme + "://" + net.JoinHostPort(host, strconv.Itoa(o.Port))
+}
+
+// MTLSURL is where services connect with certificates ("" when off).
+func (o *Options) MTLSURL() string {
+	if o.MTLSPort == 0 {
+		return ""
+	}
+	host := o.PublicHost
+	if o.Host == "127.0.0.1" || o.Host == "::1" {
+		host = "localhost"
+	}
+	return "https://" + net.JoinHostPort(host, strconv.Itoa(o.MTLSPort))
+}
+
+// SaveAnswers writes the options (without secrets) next to the zip.
+func (o *Options) SaveAnswers(path string) error {
+	b, err := yaml.Marshal(o)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, append([]byte("# cecipack answers: cecipack build --from "+filepath.Base(path)+"\n"), b...), 0o644)
+}
+
+// LoadAnswers reads options saved by SaveAnswers.
+func LoadAnswers(path string) (Options, error) {
+	o := Defaults()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return o, err
+	}
+	return o, yaml.Unmarshal(b, &o)
+}
+
+// Step is one stage of a build, reported to the UI.
+type Step struct {
+	Name   string
+	Detail string // filled after the step ran ("skipped: already built")
+}
+
+// Progress receives step updates: start (done=false) and finish (done=true).
+type Progress func(step Step, done bool, err error)
+
+// Result describes a finished release.
+type Result struct {
+	Zip         string
+	Size        int64
+	SHA256      string
+	Files       []string // paths inside the zip
+	SecretsFile string   // pre-filled only: admin password and app tokens, outside the zip
+	Answers     string
+}
+
+// Builder holds what a build needs from the environment.
+type Builder struct {
+	Root string // CECI source checkout (has go.mod); "" when Binary is given
+	Log  io.Writer
+}
+
+// FindRoot looks for the CECI source folder from dir upwards.
+func FindRoot(dir string) (string, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	for d := dir; ; d = filepath.Dir(d) {
+		if b, err := os.ReadFile(filepath.Join(d, "go.mod")); err == nil && strings.HasPrefix(string(b), "module ceci\n") {
+			return d, nil
+		}
+		if filepath.Dir(d) == d {
+			return "", errors.New("run cecipack inside the CECI source folder (the one with go.mod), or pass --binary")
+		}
+	}
+}
+
+// Build creates the release zip.
+func (b *Builder) Build(ctx context.Context, o Options, progress Progress) (*Result, error) {
+	if err := o.Validate(); err != nil {
+		return nil, err
+	}
+	if progress == nil {
+		progress = func(Step, bool, error) {}
+	}
+	stage, err := os.MkdirTemp("", "cecipack-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(stage)
+	dir := filepath.Join(stage, "CECI")
+	if err := os.MkdirAll(filepath.Join(dir, "data"), 0o700); err != nil {
+		return nil, err
+	}
+	res := &Result{Zip: o.Out}
+
+	run := func(name string, fn func() (string, error)) error {
+		st := Step{Name: name}
+		progress(st, false, nil)
+		detail, err := fn()
+		st.Detail = detail
+		progress(st, true, err)
+		return err
+	}
+
+	if o.Binary == "" {
+		if err := run("Build the web app", b.buildWeb(ctx)); err != nil {
+			return nil, err
+		}
+	}
+	if err := run(fmt.Sprintf("Make ceci for %s/%s", o.OS, o.Arch), b.buildBinary(ctx, o, filepath.Join(dir, o.Exe()))); err != nil {
+		return nil, err
+	}
+	if err := run("Write config and start scripts", func() (string, error) {
+		n, err := writeTemplates(dir, o)
+		return fmt.Sprintf("%d files", n), err
+	}); err != nil {
+		return nil, err
+	}
+	var secrets *Secrets
+	if o.Seed {
+		if err := run("Create keys, certificates and data", func() (string, error) {
+			var err error
+			secrets, err = seed(ctx, dir, &o)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("admin %q, %d projects, %d apps", o.Admin, len(secrets.Projects), len(secrets.Apps)), nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if err := run("Pack CECI.zip", func() (string, error) {
+		if err := writeChecksums(dir); err != nil {
+			return "", err
+		}
+		files, err := zipDir(stage, "CECI", o.Out)
+		if err != nil {
+			return "", err
+		}
+		res.Files = files
+		st, err := os.Stat(o.Out)
+		if err != nil {
+			return "", err
+		}
+		res.Size = st.Size()
+		sum, err := fileSHA256(o.Out)
+		if err != nil {
+			return "", err
+		}
+		res.SHA256 = sum
+		if err := os.WriteFile(o.Out+".sha256", []byte(sum+"  "+filepath.Base(o.Out)+"\n"), 0o644); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%d files, %s", len(files), HumanSize(res.Size)), nil
+	}); err != nil {
+		return nil, err
+	}
+	if secrets != nil {
+		res.SecretsFile = strings.TrimSuffix(o.Out, filepath.Ext(o.Out)) + "-secrets.txt"
+		if err := os.WriteFile(res.SecretsFile, []byte(secrets.Text(&o)), 0o600); err != nil {
+			return nil, err
+		}
+	}
+	res.Answers = filepath.Join(filepath.Dir(o.Out), "cecipack.yaml")
+	if err := o.SaveAnswers(res.Answers); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (b *Builder) buildWeb(ctx context.Context) func() (string, error) {
+	return func() (string, error) {
+		if b.Root == "" {
+			return "", errors.New("no source folder")
+		}
+		dist := filepath.Join(b.Root, "internal", "webui", "dist", "index.html")
+		if _, err := os.Stat(dist); err == nil {
+			return "already built", nil
+		}
+		web := filepath.Join(b.Root, "web")
+		npm := "npm"
+		if runtime.GOOS == "windows" {
+			npm = "npm.cmd"
+		}
+		if _, err := exec.LookPath(npm); err != nil {
+			return "", errors.New("the web app is not built and Node.js (npm) is not installed: install Node 20+ from nodejs.org, or run `make web` once")
+		}
+		if _, err := os.Stat(filepath.Join(web, "node_modules")); err != nil {
+			if err := b.cmd(ctx, web, nil, npm, "ci").Run(); err != nil {
+				return "", fmt.Errorf("npm ci: %w", err)
+			}
+		}
+		if err := b.cmd(ctx, web, nil, npm, "run", "build").Run(); err != nil {
+			return "", fmt.Errorf("npm run build: %w", err)
+		}
+		return "built", nil
+	}
+}
+
+func (b *Builder) buildBinary(ctx context.Context, o Options, dst string) func() (string, error) {
+	return func() (string, error) {
+		if o.Binary != "" {
+			if err := copyFile(o.Binary, dst, 0o755); err != nil {
+				return "", err
+			}
+			return "copied " + filepath.Base(o.Binary), nil
+		}
+		if _, err := exec.LookPath("go"); err != nil {
+			return "", errors.New("Go is not installed: get it from go.dev/dl, or pass --binary with a ready-made ceci")
+		}
+		ver := o.Version
+		if ver == "" {
+			ver = "dev"
+		}
+		env := []string{"CGO_ENABLED=0", "GOOS=" + o.OS, "GOARCH=" + o.Arch}
+		c := b.cmd(ctx, b.Root, env, "go", "build", "-trimpath", "-ldflags", "-s -w -X main.version="+ver, "-o", dst, "./cmd/ceci")
+		if err := c.Run(); err != nil {
+			return "", fmt.Errorf("go build: %w", err)
+		}
+		st, err := os.Stat(dst)
+		if err != nil {
+			return "", err
+		}
+		return HumanSize(st.Size()), nil
+	}
+}
+
+func (b *Builder) cmd(ctx context.Context, dir string, env []string, name string, args ...string) *exec.Cmd {
+	c := exec.CommandContext(ctx, name, args...)
+	c.Dir = dir
+	c.Env = append(os.Environ(), env...)
+	if b.Log != nil {
+		c.Stdout, c.Stderr = b.Log, b.Log
+	}
+	return c
+}
+
+func copyFile(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// writeChecksums writes SHA256SUMS for every file in dir (data/ excluded: it changes at runtime).
+func writeChecksums(dir string) error {
+	var lines []string
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, p)
+		rel = filepath.ToSlash(rel)
+		if strings.HasPrefix(rel, "data/") || rel == "SHA256SUMS" {
+			return nil
+		}
+		sum, err := fileSHA256(p)
+		if err != nil {
+			return err
+		}
+		lines = append(lines, sum+"  "+rel)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	sort.Slice(lines, func(i, j int) bool { return lines[i][66:] < lines[j][66:] })
+	return os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+}
+
+// HumanSize formats bytes as "12.3 MB".
+func HumanSize(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	}
+	return fmt.Sprintf("%d B", n)
+}

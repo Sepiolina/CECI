@@ -1,0 +1,16 @@
+# CECI configuration, made by cecipack for {{.OS}}/{{.Arch}}.
+# Paths are relative to this folder: the start scripts run CECI from here.
+# Every key can also be set in .env with a CECI_* variable.
+
+data_dir: ./data                 # database, master key and certificates: back this folder up
+listen: {{.Listen}}{{if eq .Host "0.0.0.0"}}            # web app + API, reachable from other computers{{else}}          # web app + API, this computer only{{end}}
+mtls_listen: {{.MTLSListen}}{{if ne .MTLSListen "off"}}       # where your apps connect with certificates (mTLS){{end}}
+public_url: {{.URL}}
+trusted_proxies: ["127.0.0.1/32", "::1/128"]
+
+tls:
+  internal: {{.HTTPS}}{{if .HTTPS}}                 # the web app uses HTTPS with CECI's own certificate{{end}}
+  hosts: ["{{.PublicHost}}"]     # names in CECI's own certificate
+  client_auth: optional          # optional: apps may use a token or a certificate; require: certificates only
+
+log_level: info
