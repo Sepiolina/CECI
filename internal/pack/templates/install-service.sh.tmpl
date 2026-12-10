@@ -1,0 +1,30 @@
+#!/bin/sh
+# Installs CECI as a service that starts with the computer.
+#   sudo ./install-service.sh            install and start
+#   sudo ./install-service.sh remove     stop and remove (keeps this folder and its data)
+set -e
+DIR=$(cd "$(dirname "$0")" && pwd)
+if [ "$(id -u)" != 0 ]; then echo "Please run it with sudo:  sudo $0 $*"; exit 1; fi
+if [ "$1" = remove ]; then
+  systemctl disable --now ceci 2>/dev/null || true
+  rm -f /etc/systemd/system/ceci.service
+  systemctl daemon-reload
+  echo "CECI service removed. Your data is still in $DIR/data"
+  exit 0
+fi
+id ceci >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$DIR" --shell /usr/sbin/nologin ceci
+chown -R ceci:ceci "$DIR/data"
+chmod 700 "$DIR/data"
+if ! runuser -u ceci -- test -x "$DIR/ceci"; then
+  echo "The 'ceci' user cannot reach $DIR (a home folder is usually private)."
+  echo "Move the folder, for example:  sudo mv \"$DIR\" /opt/CECI  and run /opt/CECI/install-service.sh"
+  exit 1
+fi
+sed "s#@DIR@#$DIR#g" "$DIR/ceci.service" > /etc/systemd/system/ceci.service
+systemctl daemon-reload
+systemctl enable --now ceci
+echo
+echo "CECI is running and starts with the computer."
+echo "  Open:    {{.URL}}"
+echo "  Status:  systemctl status ceci"
+echo "  Logs:    journalctl -u ceci -f"

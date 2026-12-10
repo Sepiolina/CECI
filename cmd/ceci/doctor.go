@@ -1,0 +1,368 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/term"
+
+	"ceci/internal/app"
+	"ceci/internal/certs"
+	"ceci/internal/config"
+	"ceci/internal/crypto"
+)
+
+// cmdDoctor checks an installation and explains each problem in plain words.
+// It never creates the database or a master key.
+func cmdDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "config file")
+	envFile := fs.String("env-file", "", "read KEY=VALUE settings from this file first, like the start scripts do")
+	parseFlags(fs, args)
+	d := newDoctor(os.Stdout)
+	d.title()
+	if *envFile != "" {
+		if err := loadEnvFile(*envFile); err != nil {
+			d.fail("Settings", err.Error(), "")
+			return d.finish()
+		}
+	}
+	d.run(context.Background(), *cfgPath)
+	return d.finish()
+}
+
+type doctor struct {
+	w                  io.Writer
+	color              bool
+	okSym, warnSym     string
+	failSym, infoSym   string
+	problems, warnings int
+}
+
+func newDoctor(w io.Writer) *doctor {
+	d := &doctor{w: w, okSym: "✓", warnSym: "!", failSym: "✗", infoSym: "·"}
+	if f, ok := w.(*os.File); ok && term.IsTerminal(int(f.Fd())) && os.Getenv("NO_COLOR") == "" {
+		d.color = runtime.GOOS != "windows" || os.Getenv("WT_SESSION") != "" // Windows Terminal understands colors
+	}
+	if runtime.GOOS == "windows" && os.Getenv("WT_SESSION") == "" {
+		d.okSym, d.failSym = "√", "×" // in every console font
+	}
+	return d
+}
+
+func (d *doctor) paint(code, s string) string {
+	if !d.color {
+		return s
+	}
+	return "\x1b[" + code + "m" + s + "\x1b[0m"
+}
+
+func (d *doctor) title() {
+	fmt.Fprintln(d.w, d.paint("1;35", "CECI doctor")+"  checks this CECI and says what to fix")
+	fmt.Fprintln(d.w)
+}
+
+func (d *doctor) line(sym, code, name, detail, hint string) {
+	pad := 16 - utf8.RuneCountInString(name)
+	fmt.Fprintf(d.w, "  %s %s%s %s\n", d.paint(code, sym), name, strings.Repeat(" ", max(pad, 1)), detail)
+	if hint != "" {
+		fmt.Fprintf(d.w, "      %s %s\n", d.paint(code, "→"), hint)
+	}
+}
+
+func (d *doctor) ok(name, detail string)   { d.line(d.okSym, "32", name, detail, "") }
+func (d *doctor) info(name, detail string) { d.line(d.infoSym, "90", name, detail, "") }
+func (d *doctor) warn(name, detail, hint string) {
+	d.warnings++
+	d.line(d.warnSym, "33", name, detail, hint)
+}
+func (d *doctor) fail(name, detail, hint string) {
+	d.problems++
+	d.line(d.failSym, "31", name, detail, hint)
+}
+
+func (d *doctor) finish() error {
+	fmt.Fprintln(d.w)
+	switch {
+	case d.problems > 0:
+		fmt.Fprintln(d.w, d.paint("1;31", fmt.Sprintf("%s to fix", plural(d.problems, "problem")))+
+			fmt.Sprintf(", %s. Fix the lines marked %s, then run this again.", plural(d.warnings, "warning"), d.failSym))
+		return exitCode(1)
+	case d.warnings > 0:
+		fmt.Fprintln(d.w, d.paint("1;33", "Works, with "+plural(d.warnings, "warning"))+": see the lines marked !")
+	default:
+		fmt.Fprintln(d.w, d.paint("1;32", "All good!"))
+	}
+	return nil
+}
+
+// exitCode ends the program with this code and no extra message.
+type exitCode int
+
+func (e exitCode) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
+
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
+	}
+	return fmt.Sprintf("%d %ss", n, word)
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func (d *doctor) run(ctx context.Context, cfgPath string) {
+	cfg, used, err := config.Load(cfgPath)
+	if err != nil {
+		d.fail("Settings", err.Error(), "fix ceci.yaml (or the CECI_* variables in .env), or start again from a fresh release")
+		return
+	}
+	if used == "" {
+		d.warn("Settings", "no ceci.yaml found, using built-in defaults", "run this in the CECI folder, or pass --config path/to/ceci.yaml")
+	} else {
+		d.ok("Settings", used)
+	}
+
+	// Data folder.
+	dataDir, _ := filepath.Abs(cfg.DataDir)
+	haveDB := fileExists(cfg.DBPath())
+	if st, err := os.Stat(dataDir); err != nil {
+		d.info("Data folder", dataDir+" (created on first start)")
+	} else if !st.IsDir() {
+		d.fail("Data folder", dataDir+" is a file, not a folder", "move that file away or change data_dir in ceci.yaml")
+		return
+	} else if f, err := os.CreateTemp(dataDir, ".doctor-*"); err != nil {
+		d.fail("Data folder", dataDir+" is read-only for this user", "run CECI as the user that owns this folder, or give it write access")
+	} else {
+		f.Close()
+		os.Remove(f.Name())
+		d.ok("Data folder", dataDir)
+	}
+
+	// Master key.
+	keyOK := d.checkKey(cfg, haveDB)
+
+	// Database and everything inside it.
+	if !haveDB {
+		d.info("Database", "not created yet (first start creates it)")
+	} else if owner := foreignOwner(cfg.DBPath()); owner != "" {
+		d.warn("Database", "not opened: it belongs to the user "+owner+", but this check runs as root",
+			"run it as that user: sudo -u "+owner+" ./ceci doctor --config ceci.yaml")
+	} else if keyOK {
+		d.checkDatabase(ctx, cfg)
+	}
+
+	// Ports.
+	scheme := "http"
+	if cfg.TLS.Internal || cfg.TLS.CertFile != "" {
+		scheme = "https"
+	}
+	running := d.checkPort("Web address", scheme, cfg.Listen, false)
+	if cfg.MTLSListen != "" && cfg.MTLSListen != "off" && cfg.MTLSListen != cfg.Listen {
+		d.checkPort("App port (mTLS)", "https", cfg.MTLSListen, running)
+	}
+	if scheme == "http" && !loopback(cfg.Listen) && !strings.HasPrefix(cfg.PublicURL, "https://") {
+		d.warn("HTTPS", "off, but CECI listens on the network ("+cfg.Listen+"): passwords would travel unencrypted",
+			"set tls.internal: true in ceci.yaml, or put CECI behind an HTTPS proxy and set public_url")
+	} else if scheme == "https" {
+		d.ok("HTTPS", "on")
+	}
+	serviceDoctor(d)
+}
+
+func (d *doctor) checkKey(cfg *config.Config, haveDB bool) bool {
+	spec := cfg.MasterKey
+	if p, ok := strings.CutPrefix(spec, "file:"); ok {
+		st, err := os.Stat(p)
+		if err != nil {
+			if haveDB {
+				d.fail("Master key", p+" is missing", "put master.key back from your backup: without it the data cannot be read")
+			} else {
+				d.info("Master key", "not created yet (first start creates "+p+")")
+			}
+			return false
+		}
+		if _, err := crypto.LoadKEK(spec); err != nil {
+			d.fail("Master key", err.Error(), "this file is damaged: put master.key back from your backup")
+			return false
+		}
+		if runtime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
+			d.warn("Master key", fmt.Sprintf("%s can be read by other users (%v)", p, st.Mode().Perm()), "chmod 600 "+p)
+			return true
+		}
+		d.ok("Master key", p)
+		return true
+	}
+	if _, err := crypto.LoadKEK(spec); err != nil {
+		d.fail("Master key", err.Error(), "set the variable named in master_key before starting CECI")
+		return false
+	}
+	d.ok("Master key", "from "+spec)
+	return true
+}
+
+func (d *doctor) checkDatabase(ctx context.Context, cfg *config.Config) {
+	a, err := app.Open(ctx, cfg, app.NewLogger("error"))
+	if err != nil {
+		hint := ""
+		if strings.Contains(err.Error(), "does not match") {
+			hint = "this master.key belongs to another database: use the key that was saved with this data folder"
+		}
+		d.fail("Database", err.Error(), hint)
+		return
+	}
+	defer a.Close()
+	var check string
+	var version int
+	_ = a.Store.R.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version)
+	if err := a.Store.R.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&check); err != nil || check != "ok" {
+		d.fail("Database", fmt.Sprintf("damaged (%v%s)", err, check), "stop CECI and restore the newest backup (ceci backup makes one)")
+		return
+	}
+	size := ""
+	if st, err := os.Stat(cfg.DBPath()); err == nil {
+		size = fmt.Sprintf(", %.1f MB", float64(st.Size())/(1<<20))
+	}
+	d.ok("Database", fmt.Sprintf("%s (schema %d%s)", cfg.DBPath(), version, size))
+
+	if res, err := a.Audit.Verify(ctx); err != nil {
+		d.fail("Audit log", err.Error(), "")
+	} else if !res.OK {
+		d.fail("Audit log", "the history was changed outside CECI", "run `ceci audit verify` for details; restore a backup if this was not expected")
+	} else {
+		var rows int64
+		for _, c := range res.Chains {
+			rows += c.Rows
+		}
+		d.ok("Audit log", fmt.Sprintf("%d events, nothing changed", rows))
+	}
+
+	var users, owners int
+	_ = a.Store.R.QueryRowContext(ctx, "SELECT COUNT(*) FROM principals WHERE kind = 'user' AND disabled = 0").Scan(&users)
+	_ = a.Store.R.QueryRowContext(ctx, `SELECT COUNT(DISTINCT p.id) FROM principals p JOIN role_bindings b ON b.principal_id = p.id
+		WHERE p.kind = 'user' AND p.disabled = 0 AND b.role = 'owner'`).Scan(&owners)
+	switch {
+	case users == 0:
+		d.info("Sign-in", "no users yet (first start creates admin)")
+	case owners == 0:
+		d.warn("Sign-in", plural(users, "user")+", but no active owner", "ceci admin reset-password NAME helps if the owner lost the password")
+	default:
+		d.ok("Sign-in", plural(users, "user")+", "+plural(owners, "owner"))
+	}
+	if pw := filepath.Join(cfg.DataDir, "initial-admin-password"); fileExists(pw) {
+		d.warn("First password", pw+" still exists", "sign in, change the password, then delete this file")
+	}
+
+	cm, err := a.Certs(ctx)
+	if err != nil {
+		d.fail("Certificates", err.Error(), "")
+		return
+	}
+	ca := cm.CAInfo()
+	soonest := min(ca.Root.NotAfter, ca.Intermediate.NotAfter)
+	switch days := time.Until(time.UnixMilli(soonest)).Hours() / 24; {
+	case days < 0:
+		d.fail("Own CA", "CECI's certificate authority has expired", "rotate it: ceci ca rotate-intermediate")
+	case days < 90:
+		d.warn("Own CA", fmt.Sprintf("CECI's certificate authority expires in %.0f days", days), "rotate it: ceci ca rotate-intermediate")
+	default:
+		d.ok("Own CA", "CECI's certificate authority, valid until "+time.UnixMilli(soonest).Format("2006-01-02"))
+	}
+	list, err := cm.List(ctx, certs.ListFilter{})
+	if err != nil {
+		d.fail("Certificates", err.Error(), "")
+		return
+	}
+	var expired, soon []string
+	for _, c := range list {
+		switch c.Status {
+		case "expired":
+			expired = append(expired, c.Name)
+		case "critical", "warning":
+			soon = append(soon, c.Name)
+		}
+	}
+	switch {
+	case len(expired) > 0:
+		d.warn("Certificates", fmt.Sprintf("%d expired: %s", len(expired), short(expired)), "renew or delete them on the Certificates page")
+	case len(soon) > 0:
+		d.warn("Certificates", fmt.Sprintf("%d expire soon: %s", len(soon), short(soon)), "renew them on the Certificates page")
+	default:
+		d.ok("Certificates", fmt.Sprintf("%d tracked, none expiring soon", len(list)))
+	}
+}
+
+func short(names []string) string {
+	if len(names) > 3 {
+		return strings.Join(names[:3], ", ") + ", …"
+	}
+	return strings.Join(names, ", ")
+}
+
+// checkPort reports whether addr is free, used by CECI, or used by another program.
+func (d *doctor) checkPort(name, scheme, addr string, ceciRunning bool) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		d.fail(name, fmt.Sprintf("%q is not host:port", addr), "use something like 127.0.0.1:8080")
+		return false
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err == nil {
+		ln.Close()
+		d.ok(name, fmt.Sprintf("port %s is free (CECI is not running)", port))
+		return false
+	}
+	if !addrInUse(err) {
+		d.fail(name, listenError(addr, err).Error(), "")
+		return false
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	url := scheme + "://" + net.JoinHostPort(host, port)
+	if ceciRunning || isCECI(url) {
+		d.ok(name, "CECI is running at "+url)
+		return true
+	}
+	d.fail(name, "port "+port+" is used by another program",
+		"stop that program, or pick another port in ceci.yaml (listen / mtls_listen) or .env (CECI_LISTEN)")
+	return false
+}
+
+func isCECI(url string) bool {
+	hc := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{
+		// Only asks "who is there?" on this computer; nothing secret is sent.
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	resp, err := hc.Get(url + "/readyz")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	return resp.Header.Get("X-Request-ID") != "" && strings.Contains(string(b), "status")
+}
+
+func loopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}

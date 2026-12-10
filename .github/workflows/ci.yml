@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build the web app
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Type-check the web app
+        if: runner.os == 'Linux'
+        working-directory: web
+        run: npm run check
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test ./...
+
+      # Builds release/CECI.zip for this runner's OS and starts it for real:
+      # sign in, a config, the audit log and `ceci doctor`.
+      - name: Build a release and test it
+        run: go run ./cmd/cecipack build --runner script --out release/CECI.zip --test
+
+      # GitHub's Windows runners are administrators, so the real Windows
+      # service can be installed, started, checked and removed.
+      - name: Windows service round trip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          go run ./cmd/cecipack build --runner service --port 18080 --mtls-port 18443 --out svc/CECI.zip
+          Expand-Archive svc/CECI.zip -DestinationPath svc
+          Set-Location svc/CECI
+          try {
+            .\ceci.exe service install --config "$PWD\ceci.yaml"
+            .\ceci.exe service start
+            .\ceci.exe service status
+            $r = Invoke-WebRequest http://127.0.0.1:18080/readyz -UseBasicParsing
+            if ($r.StatusCode -ne 200) { throw "readyz: $($r.StatusCode)" }
+            if (-not (Test-Path data\initial-admin-password)) { throw "the first-start password file is missing" }
+            .\ceci.exe doctor --config ceci.yaml --env-file .env
+            .\ceci.exe service install --config "$PWD\ceci.yaml"   # running it again updates the service
+            .\ceci.exe service stop
+          } finally {
+            if (Test-Path ceci.log) { Get-Content ceci.log -Tail 30 }
+            .\ceci.exe service remove
+          }

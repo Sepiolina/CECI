@@ -1,0 +1,417 @@
+package auth
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"ceci/internal/crypto"
+	"ceci/internal/store"
+)
+
+var (
+	ErrInvalidCredentials = errors.New("invalid username or password")
+	ErrRateLimited        = errors.New("too many failed attempts, try again later")
+	ErrNotFound           = store.ErrNotFound
+	nameRe                = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._@-]{0,63}$`)
+)
+
+const TokenPrefix = "ceci_pat_"
+
+type Service struct {
+	st         *store.Store
+	sessionTTL time.Duration
+
+	fmu      sync.Mutex
+	failures map[string][]time.Time
+}
+
+func NewService(st *store.Store, sessionTTL time.Duration) *Service {
+	return &Service{st: st, sessionTTL: sessionTTL, failures: map[string][]time.Time{}}
+}
+
+func ValidName(n string) bool { return nameRe.MatchString(n) }
+
+// PrincipalInfo is the stored view of a principal.
+type PrincipalInfo struct {
+	ID          int64     `json:"id"`
+	Kind        string    `json:"kind"`
+	Name        string    `json:"name"`
+	DisplayName string    `json:"display_name"`
+	Disabled    bool      `json:"disabled"`
+	CreatedAt   int64     `json:"created_at"`
+	Bindings    []Binding `json:"bindings"`
+	HasPassword bool      `json:"has_password"`
+}
+
+// CreatePrincipal inserts a user or service with role bindings (and password for users).
+func CreatePrincipal(ctx context.Context, tx *store.Tx, kind, name, display, password string, bindings []Binding) (int64, error) {
+	if !ValidName(name) {
+		return 0, fmt.Errorf("invalid name %q (letters, digits, . _ @ -)", name)
+	}
+	if kind != "user" && kind != "service" {
+		return 0, errors.New("kind must be user or service")
+	}
+	now := store.Now()
+	res, err := tx.ExecContext(ctx, "INSERT INTO principals(kind, name, display_name, created_at) VALUES(?,?,?,?)",
+		kind, name, display, now)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return 0, fmt.Errorf("%q already exists", name)
+		}
+		return 0, err
+	}
+	id, _ := res.LastInsertId()
+	if err := SetBindings(ctx, tx, id, bindings); err != nil {
+		return 0, err
+	}
+	if password != "" {
+		if err := SetPassword(ctx, tx, id, name, password); err != nil {
+			return 0, err
+		}
+	}
+	return id, nil
+}
+
+func SetBindings(ctx context.Context, tx *store.Tx, id int64, bindings []Binding) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM role_bindings WHERE principal_id = ?", id); err != nil {
+		return err
+	}
+	for _, b := range bindings {
+		if !ValidRole(b.Role) {
+			return fmt.Errorf("unknown role %q", b.Role)
+		}
+		if b.Scope == "" {
+			b.Scope = "*"
+		}
+		b.Scope = NormalizeScope(b.Scope)
+		if !ValidGlob(b.Scope) {
+			return fmt.Errorf("invalid scope %q", b.Scope)
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO role_bindings(principal_id, role, scope) VALUES(?,?,?)",
+			id, b.Role, b.Scope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ValidatePassword(pw string) error {
+	if len(pw) < 10 {
+		return errors.New("password must be at least 10 characters")
+	}
+	return nil
+}
+
+func SetPassword(ctx context.Context, tx *store.Tx, id int64, name, pw string) error {
+	if err := ValidatePassword(pw); err != nil {
+		return err
+	}
+	h := crypto.HashPassword(pw)
+	_, err := tx.ExecContext(ctx, `INSERT INTO credentials(principal_id, kind, lookup, secret_hash, created_at)
+		VALUES(?, 'password', ?, ?, ?) ON CONFLICT(kind, lookup) DO UPDATE SET secret_hash = excluded.secret_hash`,
+		id, name, h, store.Now())
+	if err != nil {
+		return err
+	}
+	// Changing a password ends all other sessions.
+	_, err = tx.ExecContext(ctx, "DELETE FROM sessions WHERE principal_id = ?", id)
+	return err
+}
+
+func (s *Service) loadPrincipal(ctx context.Context, q store.Querier, id int64) (*Principal, error) {
+	p := &Principal{ID: id}
+	var disabled bool
+	err := q.QueryRowContext(ctx, "SELECT kind, name, display_name, disabled FROM principals WHERE id = ?", id).
+		Scan(&p.Kind, &p.Name, &p.DisplayName, &disabled)
+	if errors.Is(err, sql.ErrNoRows) || disabled {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	p.Bindings, err = loadBindings(ctx, q, id)
+	return p, err
+}
+
+// PrincipalByID loads an enabled principal (used for mTLS).
+func (s *Service) PrincipalByID(ctx context.Context, id int64) (*Principal, error) {
+	return s.loadPrincipal(ctx, s.st.R, id)
+}
+
+func loadBindings(ctx context.Context, q store.Querier, id int64) ([]Binding, error) {
+	rows, err := q.QueryContext(ctx, "SELECT role, scope FROM role_bindings WHERE principal_id = ? ORDER BY id", id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Binding{}
+	for rows.Next() {
+		var b Binding
+		if err := rows.Scan(&b.Role, &b.Scope); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) checkRate(key string) bool {
+	s.fmu.Lock()
+	defer s.fmu.Unlock()
+	cut := time.Now().Add(-15 * time.Minute)
+	keep := s.failures[key][:0]
+	for _, t := range s.failures[key] {
+		if t.After(cut) {
+			keep = append(keep, t)
+		}
+	}
+	s.failures[key] = keep
+	return len(keep) < 10
+}
+
+func (s *Service) fail(key string) {
+	s.fmu.Lock()
+	s.failures[key] = append(s.failures[key], time.Now())
+	s.fmu.Unlock()
+}
+
+// Login checks a username/password. ip is used for rate limiting.
+func (s *Service) Login(ctx context.Context, name, pw, ip string) (*Principal, error) {
+	if !s.checkRate("ip:"+ip) || !s.checkRate("user:"+name) {
+		return nil, ErrRateLimited
+	}
+	var id int64
+	var hash string
+	err := s.st.R.QueryRowContext(ctx, `SELECT c.principal_id, c.secret_hash FROM credentials c
+		JOIN principals p ON p.id = c.principal_id
+		WHERE c.kind = 'password' AND c.lookup = ? AND p.disabled = 0 AND p.kind = 'user'`, name).Scan(&id, &hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		crypto.DummyVerify(pw)
+		s.fail("ip:" + ip)
+		s.fail("user:" + name)
+		return nil, ErrInvalidCredentials
+	}
+	if err != nil {
+		return nil, err
+	}
+	ok, err := crypto.VerifyPassword(hash, pw)
+	if err != nil || !ok {
+		s.fail("ip:" + ip)
+		s.fail("user:" + name)
+		return nil, ErrInvalidCredentials
+	}
+	return s.loadPrincipal(ctx, s.st.R, id)
+}
+
+// CreateSession stores a new session and returns the cookie value.
+func (s *Service) CreateSession(ctx context.Context, tx *store.Tx, p *Principal, ip, ua string) (string, error) {
+	raw := crypto.RandomToken(32)
+	csrf := crypto.RandomToken(24)
+	now := store.Now()
+	_, err := tx.ExecContext(ctx, `INSERT INTO sessions(id_hash, principal_id, csrf, ip, user_agent, created_at, expires_at)
+		VALUES(?,?,?,?,?,?,?)`, crypto.SHA256Hex([]byte(raw)), p.ID, csrf, ip, truncate(ua, 255), now,
+		now+s.sessionTTL.Milliseconds())
+	if err != nil {
+		return "", err
+	}
+	p.Method, p.CSRF, p.SessionHash = "session", csrf, crypto.SHA256Hex([]byte(raw))
+	return raw, nil
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+func (s *Service) SessionPrincipal(ctx context.Context, raw string) (*Principal, error) {
+	h := crypto.SHA256Hex([]byte(raw))
+	var id, exp int64
+	var csrf string
+	err := s.st.R.QueryRowContext(ctx, "SELECT principal_id, csrf, expires_at FROM sessions WHERE id_hash = ?", h).
+		Scan(&id, &csrf, &exp)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && exp < store.Now()) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	p, err := s.loadPrincipal(ctx, s.st.R, id)
+	if err != nil {
+		return nil, err
+	}
+	p.Method, p.CSRF, p.SessionHash = "session", csrf, h
+	return p, nil
+}
+
+func (s *Service) DeleteSession(ctx context.Context, tx *store.Tx, hash string) error {
+	_, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE id_hash = ?", hash)
+	return err
+}
+
+// TokenInfo is the public view of an API token.
+type TokenInfo struct {
+	ID            string   `json:"id"`
+	PrincipalID   int64    `json:"principal_id"`
+	PrincipalName string   `json:"principal_name"`
+	Name          string   `json:"name"`
+	Scopes        []string `json:"scopes"`
+	ExpiresAt     *int64   `json:"expires_at"`
+	LastUsedAt    *int64   `json:"last_used_at"`
+	CreatedAt     int64    `json:"created_at"`
+}
+
+// CreateToken creates an API token and returns its full secret value (shown once).
+func CreateToken(ctx context.Context, tx *store.Tx, principalID int64, name string, scopes []string, ttl time.Duration) (string, TokenInfo, error) {
+	for i, sc := range scopes {
+		sc = NormalizeScope(sc)
+		if _, ok := ParseScope(sc); !ok {
+			return "", TokenInfo{}, fmt.Errorf("invalid scope %q (use glob:perm, e.g. proj/shop/env/test/**:read)", sc)
+		}
+		scopes[i] = sc
+	}
+	if scopes == nil {
+		scopes = []string{}
+	}
+	id := strings.ToLower(crypto.RandomToken(9))
+	id = strings.NewReplacer("-", "x", "_", "y").Replace(id)
+	secret := crypto.RandomToken(32)
+	now := store.Now()
+	var exp *int64
+	if ttl > 0 {
+		e := now + ttl.Milliseconds()
+		exp = &e
+	}
+	sj, _ := json.Marshal(scopes)
+	_, err := tx.ExecContext(ctx, `INSERT INTO credentials(principal_id, kind, lookup, secret_hash, name, scopes, expires_at, created_at)
+		VALUES(?, 'token', ?, ?, ?, ?, ?, ?)`, principalID, id, crypto.SHA256Hex([]byte(secret)), name, string(sj), exp, now)
+	if err != nil {
+		return "", TokenInfo{}, err
+	}
+	return TokenPrefix + id + "_" + secret, TokenInfo{ID: id, PrincipalID: principalID, Name: name, Scopes: scopes,
+		ExpiresAt: exp, CreatedAt: now}, nil
+}
+
+// TokenPrincipal authenticates a bearer token.
+func (s *Service) TokenPrincipal(ctx context.Context, tok string) (*Principal, error) {
+	rest, ok := strings.CutPrefix(tok, TokenPrefix)
+	if !ok {
+		return nil, ErrNotFound
+	}
+	id, secret, ok := strings.Cut(rest, "_")
+	if !ok {
+		return nil, ErrNotFound
+	}
+	var pid int64
+	var hash, scopesJSON string
+	var exp sql.NullInt64
+	err := s.st.R.QueryRowContext(ctx, `SELECT principal_id, secret_hash, scopes, expires_at FROM credentials
+		WHERE kind = 'token' AND lookup = ?`, id).Scan(&pid, &hash, &scopesJSON, &exp)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	if crypto.SHA256Hex([]byte(secret)) != hash || (exp.Valid && exp.Int64 < store.Now()) {
+		return nil, ErrNotFound
+	}
+	p, err := s.loadPrincipal(ctx, s.st.R, pid)
+	if err != nil {
+		return nil, err
+	}
+	var scopes []string
+	_ = json.Unmarshal([]byte(scopesJSON), &scopes)
+	for _, sc := range scopes {
+		if parsed, ok := ParseScope(sc); ok {
+			p.TokenScopes = append(p.TokenScopes, parsed)
+		}
+	}
+	p.Method, p.TokenID = "token", id
+	// last_used_at is best effort and coarse (once a minute) to avoid a write per request.
+	go func() {
+		now := store.Now()
+		_, _ = s.st.W.Exec(`UPDATE credentials SET last_used_at = ? WHERE kind = 'token' AND lookup = ?
+			AND (last_used_at IS NULL OR last_used_at < ?)`, now, id, now-60_000)
+	}()
+	return p, nil
+}
+
+func ListTokens(ctx context.Context, q store.Querier, principalID int64) ([]TokenInfo, error) {
+	sqlq := `SELECT c.lookup, c.principal_id, p.name, c.name, c.scopes, c.expires_at, c.last_used_at, c.created_at
+		FROM credentials c JOIN principals p ON p.id = c.principal_id WHERE c.kind = 'token'`
+	args := []any{}
+	if principalID > 0 {
+		sqlq += " AND c.principal_id = ?"
+		args = append(args, principalID)
+	}
+	rows, err := q.QueryContext(ctx, sqlq+" ORDER BY c.created_at DESC", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TokenInfo{}
+	for rows.Next() {
+		var t TokenInfo
+		var sj string
+		var exp, used sql.NullInt64
+		if err := rows.Scan(&t.ID, &t.PrincipalID, &t.PrincipalName, &t.Name, &sj, &exp, &used, &t.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(sj), &t.Scopes)
+		if exp.Valid {
+			t.ExpiresAt = &exp.Int64
+		}
+		if used.Valid {
+			t.LastUsedAt = &used.Int64
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func ListPrincipals(ctx context.Context, q store.Querier) ([]PrincipalInfo, error) {
+	rows, err := q.QueryContext(ctx, `SELECT p.id, p.kind, p.name, p.display_name, p.disabled, p.created_at,
+		EXISTS(SELECT 1 FROM credentials c WHERE c.principal_id = p.id AND c.kind = 'password')
+		FROM principals p ORDER BY p.kind DESC, p.name`)
+	if err != nil {
+		return nil, err
+	}
+	var out []PrincipalInfo
+	for rows.Next() {
+		var p PrincipalInfo
+		if err := rows.Scan(&p.ID, &p.Kind, &p.Name, &p.DisplayName, &p.Disabled, &p.CreatedAt, &p.HasPassword); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	rows.Close()
+	for i := range out {
+		if out[i].Bindings, err = loadBindings(ctx, q, out[i].ID); err != nil {
+			return nil, err
+		}
+	}
+	if out == nil {
+		out = []PrincipalInfo{}
+	}
+	return out, nil
+}
+
+// CountOwners returns how many enabled principals hold the global owner role.
+func CountOwners(ctx context.Context, q store.Querier) (int, error) {
+	var n int
+	err := q.QueryRowContext(ctx, `SELECT COUNT(DISTINCT p.id) FROM principals p JOIN role_bindings b ON b.principal_id = p.id
+		WHERE b.role = 'owner' AND b.scope IN ('*','**') AND p.disabled = 0`).Scan(&n)
+	return n, err
+}
+
+// CleanupSessions removes expired sessions.
+func (s *Service) CleanupSessions(ctx context.Context) {
+	_, _ = s.st.W.ExecContext(ctx, "DELETE FROM sessions WHERE expires_at < ?", store.Now())
+}

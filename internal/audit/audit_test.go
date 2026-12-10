@@ -1,0 +1,103 @@
+package audit
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"ceci/internal/config"
+	"ceci/internal/store"
+)
+
+func newLogger(t *testing.T) (*Logger, *store.Store) {
+	t.Helper()
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	l, err := New(context.Background(), st, config.Default().Audit, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l, st
+}
+
+func TestChainAndTamper(t *testing.T) {
+	ctx := context.Background()
+	l, st := newLogger(t)
+	for i := 0; i < 5; i++ {
+		l.Log(ctx, Event{Action: "x.write", Resource: "r", ActorName: "a"})
+		l.Log(ctx, Event{Class: ClassRead, Action: "x.read", Resource: "r", ActorName: "a"})
+	}
+	res, err := l.Verify(ctx)
+	if err != nil || !res.OK || res.Chains[ClassEvent].Rows != 5 || res.Chains[ClassRead].Rows != 5 {
+		t.Fatalf("verify: %+v %v", res, err)
+	}
+	if _, err := st.W.Exec("UPDATE audit SET actor_name = 'mallory' WHERE id = 3"); err != nil {
+		t.Fatal(err)
+	}
+	res, _ = l.Verify(ctx)
+	if res.OK {
+		t.Fatal("tampering not detected")
+	}
+}
+
+func TestPruneKeepsChainValid(t *testing.T) {
+	ctx := context.Background()
+	l, st := newLogger(t)
+	for i := 0; i < 6; i++ {
+		l.Log(ctx, Event{Class: ClassRead, Action: "x.read", Resource: "r"})
+		l.Log(ctx, Event{Action: "x.write", Resource: "r"})
+	}
+	// Age the first 3 rows of each class past retention.
+	old := time.Now().Add(-400 * 24 * time.Hour).UnixMilli()
+	if _, err := st.W.Exec("UPDATE audit SET ts = ? WHERE id <= 6", old); err != nil {
+		t.Fatal(err)
+	}
+	// ts is hashed, so rewrite hashes as if those rows were written long ago.
+	rehash(t, l, st)
+	n, err := l.Prune(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n[ClassRead] != 3 || n[ClassEvent] != 3 {
+		t.Fatalf("pruned %v", n)
+	}
+	res, _ := l.Verify(ctx)
+	if !res.OK {
+		t.Fatalf("chain invalid after prune: %+v", res)
+	}
+}
+
+func TestSampling(t *testing.T) {
+	ctx := context.Background()
+	l, st := newLogger(t)
+	for i := 0; i < 10; i++ {
+		l.Read(ctx, Event{Action: "kv.get", Resource: "env/x/kv/c/k", ActorID: 1}, "")
+	}
+	l.FlushSamples(ctx, true)
+	var rows, total int
+	st.R.QueryRow("SELECT COUNT(*), SUM(count) FROM audit WHERE class = 'read'").Scan(&rows, &total)
+	if rows != 2 || total != 10 {
+		t.Fatalf("want 2 rows totalling 10 reads, got %d rows / %d", rows, total)
+	}
+}
+
+func rehash(t *testing.T, l *Logger, st *store.Store) {
+	for _, class := range []string{ClassEvent, ClassRead} {
+		list, _ := l.List(context.Background(), Query{Class: class, Limit: 500})
+		prev := genesis
+		for i := len(list) - 1; i >= 0; i-- {
+			e := list[i]
+			h := computeHash(prev, &e, "")
+			if _, err := st.W.Exec("UPDATE audit SET prev_hash = ?, hash = ? WHERE id = ?", prev, h, e.ID); err != nil {
+				t.Fatal(err)
+			}
+			prev = h
+		}
+	}
+}

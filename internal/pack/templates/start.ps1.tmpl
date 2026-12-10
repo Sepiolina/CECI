@@ -1,0 +1,14 @@
+# Starts CECI from this folder. Right-click this file > "Run with PowerShell".
+Set-Location -LiteralPath $PSScriptRoot
+# Files from a downloaded zip are blocked by Windows until unblocked.
+Unblock-File -LiteralPath .\ceci.exe -ErrorAction SilentlyContinue
+if (Test-Path .env) {
+  Get-Content .env | ForEach-Object {
+    if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') {
+      [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2].Trim().Trim('"'), 'Process')
+    }
+  }
+}
+Write-Host "CECI is starting. Open {{.URL}} in your browser."
+& .\ceci.exe serve --config ceci.yaml
+if ($LASTEXITCODE -ne 0) { Read-Host "CECI stopped with an error. Press Enter to close" }

@@ -1,0 +1,26 @@
+# systemd unit, made by cecipack. install-service.sh fills in @DIR@ and copies it.
+[Unit]
+Description=CECI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ceci
+Group=ceci
+WorkingDirectory=@DIR@
+EnvironmentFile=-@DIR@/.env
+ExecStart=@DIR@/ceci serve --config @DIR@/ceci.yaml
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+{{- if .LowPort}}
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+{{- end}}
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=@DIR@/data
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+@echo off
+rem Starts CECI from this folder. Close this window (or press Ctrl+C) to stop it.
+cd /d "%~dp0"
+if exist .env for /f "usebackq eol=# tokens=1,* delims==" %%a in (".env") do set "%%a=%%b"
+title CECI
+echo CECI is starting. Open {{.URL}} in your browser.
+ceci.exe serve --config ceci.yaml
+if errorlevel 1 pause

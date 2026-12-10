@@ -1,0 +1,62 @@
+name: Release
+
+# Push a tag like v1.2.0 to publish ready-to-run zips for Windows and Linux.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # git describe gives the version
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build the web app
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Test
+        run: go test ./...
+
+      # Each zip has the start script plus a service installer (Windows service
+      # or systemd). Secrets are created on the first start.
+      - name: Build the zips and cecipack
+        run: |
+          mkdir -p out
+          for t in windows/amd64:service windows/arm64:service linux/amd64:systemd linux/arm64:systemd; do
+            target=${t%:*}; runner=${t#*:}
+            go run ./cmd/cecipack build --target "$target" --runner "$runner" --out "build/${target/\//-}/CECI.zip"
+            cp "build/${target/\//-}/CECI.zip" "out/CECI-${target/\//-}.zip"
+          done
+          v=$(git describe --tags --always)
+          for t in windows/amd64 linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do
+            os=${t%/*}; arch=${t#*/}; ext=; [ "$os" = windows ] && ext=.exe
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$v" \
+              -o "out/cecipack-$os-$arch$ext" ./cmd/cecipack
+          done
+          cd out && sha256sum * > SHA256SUMS
+
+      - name: Check the Linux zip
+        run: go run ./cmd/cecipack test out/CECI-linux-amd64.zip
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --title "CECI $GITHUB_REF_NAME" --generate-notes

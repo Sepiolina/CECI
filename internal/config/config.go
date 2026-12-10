@@ -1,0 +1,321 @@
+// Package config loads ceci.yaml and environment variable overrides.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Duration is a time.Duration that also accepts a "d" (day) suffix in YAML, e.g. "365d".
+type Duration time.Duration
+
+func (d Duration) D() time.Duration { return time.Duration(d) }
+
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
+	v, err := ParseDuration(n.Value)
+	if err != nil {
+		return err
+	}
+	*d = Duration(v)
+	return nil
+}
+
+func (d Duration) MarshalYAML() (any, error) { return FormatDuration(time.Duration(d)), nil }
+
+// ParseDuration parses Go durations plus a day suffix ("7d", "1d12h"). "0" and "" mean zero.
+func ParseDuration(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "0" {
+		return 0, nil
+	}
+	var total time.Duration
+	if i := strings.Index(s, "d"); i > 0 {
+		days, err := strconv.Atoi(s[:i])
+		if err != nil {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
+		total = time.Duration(days) * 24 * time.Hour
+		s = s[i+1:]
+		if s == "" {
+			return total, nil
+		}
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	return total + d, nil
+}
+
+// FormatDuration prints compact durations: "7d", "1d12h", "30m", "1h30m", "45s". Zero is "0".
+func FormatDuration(d time.Duration) string {
+	if d == 0 {
+		return "0"
+	}
+	if d < time.Second {
+		return d.String()
+	}
+	var b strings.Builder
+	for _, u := range []struct {
+		n time.Duration
+		s string
+	}{{24 * time.Hour, "d"}, {time.Hour, "h"}, {time.Minute, "m"}, {time.Second, "s"}} {
+		if d >= u.n {
+			fmt.Fprintf(&b, "%d%s", d/u.n, u.s)
+			d %= u.n
+		}
+	}
+	return b.String()
+}
+
+type Config struct {
+	DataDir        string       `yaml:"data_dir"`
+	Listen         string       `yaml:"listen"`
+	MTLSListen     string       `yaml:"mtls_listen"`
+	PublicURL      string       `yaml:"public_url"`
+	TrustedProxies []string     `yaml:"trusted_proxies"`
+	TLS            TLSConfig    `yaml:"tls"`
+	MasterKey      string       `yaml:"master_key"`
+	Auth           AuthConfig   `yaml:"auth"`
+	Audit          AuditConfig  `yaml:"audit"`
+	KV             KVConfig     `yaml:"kv"`
+	PKI            PKIConfig    `yaml:"pki"`
+	Inject         InjectConfig `yaml:"inject"`
+	Notify         NotifyConfig `yaml:"notify"`
+	LogLevel       string       `yaml:"log_level"`
+}
+
+type TLSConfig struct {
+	CertFile string `yaml:"cert_file"` // your own server certificate for `listen`
+	KeyFile  string `yaml:"key_file"`
+	// Internal serves `listen` over HTTPS with a certificate from CECI's own CA.
+	Internal bool `yaml:"internal"`
+	// Hosts are extra DNS names / IPs for CECI's own server certificate.
+	Hosts []string `yaml:"hosts"`
+	// ClientAuth for the mTLS listener: optional (tokens still work) or require.
+	ClientAuth string `yaml:"client_auth"`
+}
+
+type PKIConfig struct {
+	DefaultTTL Duration `yaml:"default_ttl"` // leaf certificates
+	ServerTTL  Duration `yaml:"server_ttl"`  // CECI's own server certificate
+}
+
+type InjectConfig struct {
+	// AllowedDirs limits where file bindings may write. Default: <data_dir>/out.
+	AllowedDirs []string `yaml:"allowed_dirs"`
+	// AllowHooks lets bindings run a reload command after writing files.
+	AllowHooks bool `yaml:"allow_hooks"`
+}
+
+type NotifyConfig struct {
+	CertExpiryDays []int     `yaml:"cert_expiry_days"`
+	Webhooks       []Webhook `yaml:"webhooks"`
+}
+
+type Webhook struct {
+	URL    string `yaml:"url" json:"url"`
+	Format string `yaml:"format" json:"format"` // json | slack | discord | ntfy
+}
+
+type AuthConfig struct {
+	SessionTTL Duration `yaml:"session_ttl"`
+}
+
+type AuditConfig struct {
+	Reads            string          `yaml:"reads"` // sampled | all | none
+	ReadSampleWindow Duration        `yaml:"read_sample_window"`
+	Retention        RetentionConfig `yaml:"retention"`
+	MaxRows          int             `yaml:"max_rows"`
+	Stream           string          `yaml:"stream"` // none | stdout | file:/path
+}
+
+type RetentionConfig struct {
+	Events Duration `yaml:"events"` // writes, auth, denials, reveals
+	Reads  Duration `yaml:"reads"`  // sampled service reads
+}
+
+type KVConfig struct {
+	SweepInterval Duration `yaml:"sweep_interval"`
+	MaxValueSize  int      `yaml:"max_value_size"`
+}
+
+func Default() *Config {
+	return &Config{
+		DataDir:        "./data",
+		Listen:         "127.0.0.1:8080",
+		MTLSListen:     "127.0.0.1:8443",
+		TLS:            TLSConfig{ClientAuth: "optional"},
+		PKI:            PKIConfig{DefaultTTL: Duration(90 * 24 * time.Hour), ServerTTL: Duration(90 * 24 * time.Hour)},
+		Inject:         InjectConfig{AllowHooks: true},
+		Notify:         NotifyConfig{CertExpiryDays: []int{30, 7, 1}},
+		TrustedProxies: []string{"127.0.0.1/32", "::1/128"},
+		Auth:           AuthConfig{SessionTTL: Duration(7 * 24 * time.Hour)},
+		Audit: AuditConfig{
+			Reads:            "sampled",
+			ReadSampleWindow: Duration(10 * time.Minute),
+			Retention: RetentionConfig{
+				Events: Duration(365 * 24 * time.Hour),
+				Reads:  Duration(30 * 24 * time.Hour),
+			},
+			Stream: "none",
+		},
+		KV:       KVConfig{SweepInterval: Duration(30 * time.Second), MaxValueSize: 1 << 20},
+		LogLevel: "info",
+	}
+}
+
+// Load reads the config file at path. If path is empty it tries ./ceci.yaml and
+// /etc/ceci/ceci.yaml, and falls back to defaults if neither exists.
+// Environment variables (CECI_*) override file values.
+func Load(path string) (*Config, string, error) {
+	cfg := Default()
+	if path == "" {
+		for _, p := range []string{"ceci.yaml", "/etc/ceci/ceci.yaml"} {
+			if _, err := os.Stat(p); err == nil {
+				path = p
+				break
+			}
+		}
+	}
+	if path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, "", err
+		}
+		if err := yaml.Unmarshal(b, cfg); err != nil {
+			return nil, "", fmt.Errorf("parse %s: %w", path, err)
+		}
+	}
+	applyEnv(cfg)
+	if cfg.MasterKey == "" {
+		cfg.MasterKey = "file:" + filepath.Join(cfg.DataDir, "master.key")
+	}
+	return cfg, path, cfg.Validate()
+}
+
+func applyEnv(c *Config) {
+	set := func(name string, dst *string) {
+		if v, ok := os.LookupEnv(name); ok && v != "" {
+			*dst = v
+		}
+	}
+	set("CECI_DATA_DIR", &c.DataDir)
+	set("CECI_LISTEN", &c.Listen)
+	set("CECI_MTLS_LISTEN", &c.MTLSListen)
+	set("CECI_PUBLIC_URL", &c.PublicURL)
+	set("CECI_TLS_CERT_FILE", &c.TLS.CertFile)
+	set("CECI_TLS_KEY_FILE", &c.TLS.KeyFile)
+	set("CECI_LOG_LEVEL", &c.LogLevel)
+	if v := os.Getenv("CECI_MASTER_KEY_FILE"); v != "" {
+		c.MasterKey = "file:" + v
+	}
+	if os.Getenv("CECI_MASTER_KEY") != "" {
+		c.MasterKey = "env:CECI_MASTER_KEY"
+	}
+}
+
+func (c *Config) Validate() error {
+	switch c.Audit.Reads {
+	case "sampled", "all", "none":
+	default:
+		return errors.New("audit.reads must be sampled, all or none")
+	}
+	if (c.TLS.CertFile == "") != (c.TLS.KeyFile == "") {
+		return errors.New("tls.cert_file and tls.key_file must be set together")
+	}
+	if c.MTLSListen == "off" || c.MTLSListen == "none" {
+		c.MTLSListen = ""
+	}
+	switch c.TLS.ClientAuth {
+	case "":
+		c.TLS.ClientAuth = "optional"
+	case "optional", "require":
+	default:
+		return errors.New("tls.client_auth must be optional or require")
+	}
+	if c.TLS.Internal && c.TLS.CertFile != "" {
+		return errors.New("set either tls.internal or tls.cert_file, not both")
+	}
+	if c.PKI.DefaultTTL.D() <= 0 {
+		c.PKI.DefaultTTL = Duration(90 * 24 * time.Hour)
+	}
+	if c.PKI.ServerTTL.D() <= 0 {
+		c.PKI.ServerTTL = Duration(90 * 24 * time.Hour)
+	}
+	if len(c.Inject.AllowedDirs) == 0 {
+		c.Inject.AllowedDirs = []string{filepath.Join(c.DataDir, "out")}
+	}
+	for i, d := range c.Inject.AllowedDirs {
+		abs, err := filepath.Abs(d)
+		if err != nil {
+			return err
+		}
+		c.Inject.AllowedDirs[i] = abs
+	}
+	if c.KV.SweepInterval.D() < time.Second {
+		c.KV.SweepInterval = Duration(time.Second)
+	}
+	if c.KV.MaxValueSize <= 0 {
+		c.KV.MaxValueSize = 1 << 20
+	}
+	if c.Audit.ReadSampleWindow.D() <= 0 {
+		c.Audit.ReadSampleWindow = Duration(10 * time.Minute)
+	}
+	return nil
+}
+
+func (c *Config) DBPath() string { return filepath.Join(c.DataDir, "ceci.db") }
+
+// Example is written by `ceci init`.
+const Example = `# CECI configuration. Every key can also be set via CECI_* environment variables.
+data_dir: %s
+listen: 127.0.0.1:8080          # web UI + API (plain HTTP unless tls below is set)
+mtls_listen: 127.0.0.1:8443     # HTTPS for services, with client certificates (mTLS); "off" to disable
+# public_url: https://ceci.internal:8443
+trusted_proxies: ["127.0.0.1/32", "::1/128"]   # X-Forwarded-For is only honoured from these
+
+tls:
+  internal: false               # true: serve listen over HTTPS with a certificate from CECI's own CA
+  cert_file: ""                 # or your own certificate for listen
+  key_file: ""
+  hosts: []                     # extra names/IPs for CECI's server certificate, e.g. [ceci.internal, 10.0.0.5]
+  client_auth: optional         # mTLS listener: optional (tokens also accepted) | require
+
+pki:
+  default_ttl: 90d              # issued certificates
+  server_ttl: 90d               # CECI's own server certificate (renewed automatically)
+
+inject:
+  allowed_dirs: []              # where certificate files may be written; default <data_dir>/out
+  allow_hooks: true             # allow reload commands (e.g. "pm2 reload api") after writing
+
+notify:
+  cert_expiry_days: [30, 7, 1]  # editable in Settings → Notifications
+  webhooks: []                  # - { url: https://hooks.slack.com/..., format: slack }   (json | slack | discord | ntfy)
+
+master_key: file:%s             # or env:CECI_MASTER_KEY
+
+auth:
+  session_ttl: 7d
+
+audit:
+  reads: sampled                # sampled | all | none
+  read_sample_window: 10m
+  retention:
+    events: 365d                # writes, logins, denials, secret reveals
+    reads: 30d                  # sampled service reads
+  max_rows: 0                   # 0 = no cap
+  stream: none                  # none | stdout | file:/var/log/ceci/audit.jsonl
+
+kv:
+  sweep_interval: 30s
+  max_value_size: 1048576
+`

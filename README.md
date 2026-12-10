@@ -1,0 +1,277 @@
+# CECI
+
+**C**ertificate · **E**nvironment · **C**ollections kv **I**nterface — a self-hosted, single-binary
+control plane for environment configs, key-value collections and certificates.
+
+- **Projects**: one CECI holds many projects (a shop, a blog, an API…). Each has its own
+  environments, config files and data, and apps connected to one cannot see another.
+- **Made to be easy**: a *New project* dialog, a getting-started checklist, and *Connect an app*,
+  which creates the app's login and shows copy-paste code (curl, `ceci run`, Node.js, Python).
+- **One binary, one SQLite file.** The web app is built into the binary. No other services needed.
+- **Configs per environment** (`.env`, JSON, YAML, TOML, text), versioned, **compared side by side**
+  as a key matrix or a text diff, with secrets masked until revealed.
+- **KV collections**: persistent, expiring (TTL) or mixed; REST CRUD with ETags, compare-and-swap,
+  atomic batches and counters.
+- **Encrypted at rest** (AES-256-GCM, per-record keys wrapped by a master key).
+- **Audit log**: append-only and hash-chained; writes, sign-ins, denials and reveals are always kept,
+  service reads are sampled; retention is configurable.
+- **Services & tokens** with role + scope access (`env/prod/**`), optional per-token scopes.
+- **Certificates**: a built-in CA issues server/client certificates in one click; imported
+  certificates (PEM or PKCS#12) are tracked too. Expiry alerts go to webhooks (JSON, Slack, Discord,
+  ntfy). Certificates auto-renew and can be written to files on this server with a reload command.
+- **mTLS for services**: a service enrolls with `ceci enroll` (its key never leaves its host) or
+  downloads a ready bundle, then calls CECI with its certificate instead of a token.
+
+See [DESIGN.md](DESIGN.md) for the full design and roadmap.
+
+![Compare](docs/screenshots/compare-keys.png)
+
+## Status
+
+| Milestone | State |
+|---|---|
+| M1 core: configs, compare, KV, encryption, local auth, tokens, audit, web app, pm2/systemd | **done** |
+| M2 certificates: internal CA, tracking + expiry alerts, bundle download, mTLS, file injection | **done** |
+| M3 access: IP allow-lists per env, OIDC sign-in, row-level security | planned |
+| M4 polish: live updates (SSE), `ceci agent`, metrics, scheduled backups, release builds | planned |
+
+## Quick start
+
+Requirements to build: Go 1.26+, Node 20+.
+
+```bash
+make            # builds the web app, then bin/ceci
+```
+
+```bash
+bin/ceci init --data-dir ./data      # creates master key, database, owner "admin" (password printed once), ceci.yaml
+```
+
+```bash
+bin/ceci serve                       # http://127.0.0.1:8080
+```
+
+**Back up `data/master.key` separately.** Without it the database cannot be decrypted.
+
+If you run `ceci serve` without `init`, it creates the key and the `admin` user on first start and
+writes the password to `data/initial-admin-password`.
+
+## Using it from a service
+
+The easy way: open a project, click **Connect an app**, pick an environment and copy what it shows.
+
+By hand: create a service in **Settings → Services & tokens** (e.g. `billing` with access to
+`proj/shop/env/prod/**`), create a token for it, then:
+
+```bash
+# config as .env / JSON / YAML / shell exports
+curl -H "Authorization: Bearer $CECI_TOKEN" "http://127.0.0.1:8080/v1/projects/shop/envs/prod/configs/api.env?format=dotenv"
+```
+
+```bash
+# write a key that expires in 30 minutes
+curl -X PUT -H "Authorization: Bearer $CECI_TOKEN" -d '{"value": {"user": 42}, "ttl": "30m"}' \
+  http://127.0.0.1:8080/v1/envs/prod/kv/sessions/user:42
+```
+
+```bash
+# create only if absent (a simple lock); 412 if it exists
+curl -X PUT -H "Authorization: Bearer $CECI_TOKEN" -H 'If-None-Match: *' -d '{"value": "worker-1", "ttl": 60}' \
+  http://127.0.0.1:8080/v1/envs/prod/kv/locks/nightly-job
+```
+
+## Certificates and mTLS
+
+`ceci init` creates an internal CA (ECDSA P-384 root, P-256 intermediate) and prints its
+fingerprint. Besides the main listener, CECI serves an **mTLS listener** (`mtls_listen`, default
+`127.0.0.1:8443`) with its own certificate from that CA, renewed automatically.
+
+Give a service its own identity (certificate SAN `ceci://svc/billing`) in one of two ways:
+
+- **Enroll** (recommended): *Certificates → Enroll a service* gives a one-time command to run on the
+  service host. The key is generated there; only a signing request is sent.
+
+  ```bash
+  ceci enroll --server https://127.0.0.1:8443 --token ceci_enr_… --ca-fingerprint sha256:… --out ./tls
+  ```
+
+- **Download**: *Issue certificate* → one-time link to a zip with `cert.pem`, `key.pem`, chain,
+  `bundle.p12`, README and connection examples (curl, Node, Python, Go, nginx).
+
+Then call CECI with the certificate instead of a token:
+
+```bash
+curl --cert tls/cert.pem --key tls/key.pem --cacert tls/ca.pem \
+  https://127.0.0.1:8443/v1/envs/prod/configs/billing.env?format=dotenv
+```
+
+```bash
+# from cron: renew over mTLS when less than 30 days are left
+ceci renew --server https://127.0.0.1:8443 --dir ./tls --if-expiring 30d
+```
+
+```bash
+# start a process with configs and certificate paths in its environment
+ceci run --project shop --env prod --config billing.env --cert billing -- ./billing-server
+```
+
+For services on the same machine, add **Files on this server** to a certificate: CECI writes
+`cert.pem`, `key.pem`, `chain.pem`, `fullchain.pem` and `ca.pem` to a directory under
+`inject.allowed_dirs`, rewrites them on renewal, and runs an optional reload command
+(`systemctl reload nginx`). Revoked certificates are listed in `/pki/crl.pem` and rejected at once.
+
+### API overview (v1)
+
+Project data lives under `/v1/projects/{project}/…`. The same paths without the project prefix
+(`/v1/envs/prod/…`) refer to the project named `default`, so links from before projects keep working.
+Access rules follow the same shape: `proj/<project>/env/<env>/config/<name>`; an old rule written
+`env/prod/**` means `proj/default/env/prod/**`.
+
+| | |
+|---|---|
+| `GET/POST /v1/projects`, `GET/PATCH/DELETE /v1/projects/{project}` | projects (delete needs `?confirm=<name>`) |
+| `GET/POST /v1/envs`, `PATCH/DELETE /v1/envs/{env}` | environments |
+| `GET/PUT/DELETE /v1/envs/{env}/configs/{name}` | config content (`?format=raw\|json\|yaml\|dotenv\|export`, `?version=N`) |
+| `GET .../configs/{name}/versions`, `POST .../rollback` | history |
+| `GET /v1/compare?name=api.env&envs=dev,prod` | key matrix (secrets masked, hashes shown) |
+| `GET .../configs/{name}/reveal?key=K` | one secret value (audited) |
+| `GET/POST /v1/envs/{env}/collections`, `PATCH/DELETE .../{coll}` | collections |
+| `GET /v1/envs/{env}/kv/{coll}?prefix=&label=k=v&cursor=` | list keys |
+| `GET/PUT/PATCH/DELETE /v1/envs/{env}/kv/{coll}/{key}` | key CRUD (`ETag`, `If-Match`, `If-None-Match: *`) |
+| `POST .../kv/{coll}/{key}/incr`, `POST .../kv/{coll}/_batch` | counters, atomic batches |
+| `GET /v1/audit`, `GET /v1/audit/verify`, `GET/PUT /v1/settings/audit` | audit log, chain check, retention |
+| `GET/POST /v1/principals`, `GET/POST/DELETE /v1/tokens` | services, users, tokens |
+| `GET /v1/certs?status=&source=`, `GET/PATCH/DELETE /v1/certs/{cert}` | certificates |
+| `POST /v1/certs/issue`, `POST /v1/certs/import`, `PUT /v1/certs/{cert}/import` | issue, import, replace |
+| `POST /v1/certs/{cert}/renew`, `POST .../revoke` | renew, revoke |
+| `GET .../pem`, `GET .../bundle`, `POST .../download-link` | PEM, zip bundle, one-time link |
+| `GET/POST .../bindings`, `PUT/DELETE .../bindings/{id}`, `POST .../apply` | files on this server |
+| `GET/POST/DELETE /v1/enroll-tokens`, `POST /v1/enroll`, `POST /v1/pki/renew` | enrollment, CSR renewal |
+| `GET /v1/pki`, `POST /v1/pki/rotate-intermediate`, `GET /pki/ca.pem\|chain.pem\|crl.pem` | CA |
+| `GET/PUT /v1/settings/notify`, `POST .../test` | expiry alerts |
+
+Errors are RFC 9457 `application/problem+json`. Every response has an `X-Request-ID`. Send your
+own to trace a call across services in the audit log.
+
+## Make a release (plug and play zip)
+
+`cecipack` is a friendly wizard that builds `release/CECI.zip` for Windows or Linux:
+
+```bash
+make release          # = build the web app, build bin/cecipack, start the wizard
+```
+
+It asks a few questions (which computer, how to keep CECI running, who can reach it, set up now
+or on first start), shows a summary, builds the zip and offers to test it. The zip contains a
+`CECI/` folder with everything needed:
+
+| File | What it is |
+|---|---|
+| `ceci` / `ceci.exe` | the program |
+| `START-HERE.txt` | five simple steps for whoever unpacks it |
+| `start.sh` or `start.bat` + `start.ps1` | double-click / run to start |
+| `check.bat` or `check.sh` | runs `ceci doctor`: checks everything and says what to fix |
+| `ecosystem.config.js` | when pm2 was chosen (`pm2 start ecosystem.config.js`) |
+| `ceci.service` + `install-service.sh` | when systemd was chosen (Linux) |
+| `install-service.bat` + `remove-service.bat` | when the Windows service was chosen: double-click, click Yes |
+| `ceci.yaml`, `.env` | settings (address, ports, HTTPS) |
+| `certs/`, `data/` | prefilled mode only: CA, app certificates, database and master key |
+| `release.json`, `SHA256SUMS` | what was built, and file checksums |
+
+By default the secrets are created on the first start, and the admin password is shown in the
+terminal and saved to `data/initial-admin-password`. In **prefilled** mode the projects, apps,
+tokens and certificates are created at build time. Their secrets go to `release/CECI-secrets.txt`,
+which is kept outside the zip.
+
+Scripted use:
+
+```bash
+bin/cecipack build --target windows/amd64 --runner pm2 --host 0.0.0.0 --address 192.168.1.20 --https
+CECIPACK_PASSWORD='long-password' bin/cecipack build --target linux/amd64 --runner systemd \
+  --prefilled --project shop --app shop-api:shop:prod --test
+bin/cecipack test release/CECI.zip   # unpack, check, start it, sign in, try a config, a token and mTLS
+bin/cecipack doctor                  # can this computer make releases? (Go, Node.js, git, folders)
+```
+
+The last answers are saved in `release/cecipack.yaml` and offered on the next run.
+
+### Something wrong? `ceci doctor`
+
+`ceci doctor` (or `check.bat` / `check.sh` in a release) checks the settings, data folder, master
+key, database, audit log, sign-in, certificates and ports, and says in plain words what to fix.
+It never creates anything, works while CECI is running, and exits with 1 when there is a problem.
+
+```
+  ✓ Settings         ceci.yaml
+  ✓ Master key       data/master.key
+  ✓ Database         data/ceci.db (schema 3, 0.2 MB)
+  ! First password   data/initial-admin-password still exists
+      → sign in, change the password, then delete this file
+  ✗ Web address      port 8080 is used by another program
+      → stop that program, or pick another port in ceci.yaml (listen / mtls_listen) or .env (CECI_LISTEN)
+```
+
+### Windows service
+
+`ceci service install|start|stop|status|remove` runs CECI as a Windows service that starts with
+the computer, restarts after a crash and logs to `ceci.log` next to `ceci.yaml`. It needs an
+administrator window; `install-service.bat` asks Windows for that by itself. The service runs as
+LocalSystem by default (`--account` picks another account, which then needs write access to the
+CECI folder). Running `install` again updates the service.
+
+### CI and published releases
+
+`.github/workflows/ci.yml` runs vet, the Go tests and a live release test on Linux and Windows, and
+on Windows also installs, checks and removes the real service. Pushing a `v*` tag runs
+`.github/workflows/release.yml`, which publishes `CECI-windows-{amd64,arm64}.zip`,
+`CECI-linux-{amd64,arm64}.zip` and `cecipack` binaries.
+
+## Deploying
+
+- **pm2**: `pm2 start deploy/ecosystem.config.js` (single instance, `interpreter: none`).
+- **systemd**: `sudo deploy/install.sh systemd` installs the binary, a `ceci` user, `/etc/ceci/ceci.yaml`
+  and `/var/lib/ceci`, and enables the hardened unit in `deploy/ceci.service`.
+- **Docker**: `docker build -f deploy/Dockerfile -t ceci .`, then
+  `docker run -p 8080:8080 -v ceci-data:/data -e CECI_LISTEN=0.0.0.0:8080 ceci`.
+- **Release binaries**: `make dist` cross-compiles for Linux/macOS/Windows into `dist/` with checksums.
+
+Plain HTTP is meant for localhost. To expose CECI, set `tls.internal: true` (a certificate from
+CECI's own CA; add names in `tls.hosts`), set `tls.cert_file`/`tls.key_file`, or put it behind a TLS
+reverse proxy and list the proxy in `trusted_proxies`. If the mTLS listener should be reachable from
+other hosts, set `mtls_listen: 0.0.0.0:8443`; set it to `off` to disable it.
+
+## CLI
+
+```
+ceci init     [--data-dir DIR] [--admin NAME] [--password PW]
+ceci serve    [--config FILE] [--env-file FILE]
+ceci doctor   [--config FILE] [--env-file FILE]
+ceci service  install|start|stop|status|remove      # Windows
+ceci admin    reset-password NAME
+ceci audit    verify | prune
+ceci backup   --out FILE
+ceci ca       show | rotate-intermediate
+
+# on a service host
+ceci enroll   --server URL --token T --ca-fingerprint FP --out DIR
+ceci renew    --server URL --dir DIR [--if-expiring 30d]
+ceci run      [--project P] [--env E] [--config NAME]... [--cert NAME] -- CMD ARGS
+ceci version
+```
+
+## Development
+
+```bash
+make run        # terminal 1: API + embedded UI on :8080
+```
+
+```bash
+make dev        # terminal 2: Vite dev server with hot reload, proxying /v1 to :8080
+```
+
+```bash
+make test       # go vet, go test, svelte-check
+```
+
+Layout: `cmd/ceci` (CLI), `internal/{config,store,crypto,audit,auth,configs,pki,certs,server,webui,app}`,
+`web/` (Svelte 5 + Vite app, built into `internal/webui/dist`), `deploy/`.

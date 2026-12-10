@@ -1,0 +1,329 @@
+package server
+
+import (
+	"database/sql"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"ceci/internal/auth"
+	"ceci/internal/config"
+	"ceci/internal/store"
+)
+
+func (s *Server) handleListPrincipals(w http.ResponseWriter, r *http.Request) {
+	if !s.authorize(w, r, auth.PermAdmin, "principals", "") {
+		return
+	}
+	list, err := auth.ListPrincipals(r.Context(), s.st.R)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, list)
+}
+
+type principalInput struct {
+	Kind        string          `json:"kind"`
+	Name        string          `json:"name"`
+	DisplayName *string         `json:"display_name"`
+	Password    string          `json:"password"`
+	Disabled    *bool           `json:"disabled"`
+	Bindings    *[]auth.Binding `json:"bindings"`
+}
+
+// canGrant prevents privilege escalation: only owners may grant the owner role.
+func canGrant(p *auth.Principal, bindings []auth.Binding) error {
+	for _, b := range bindings {
+		if b.Role == "owner" && !p.IsOwner() {
+			return errStatus(403, "only an owner can grant the owner role")
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleCreatePrincipal(w http.ResponseWriter, r *http.Request) {
+	if !s.authorize(w, r, auth.PermAdmin, "principals", "") {
+		return
+	}
+	var in principalInput
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if in.Kind == "" {
+		in.Kind = "service"
+	}
+	if in.Kind == "service" && in.Password != "" {
+		problem(w, 400, "services authenticate with tokens, not passwords")
+		return
+	}
+	if in.Kind == "user" && in.Password == "" {
+		problem(w, 400, "users need a password")
+		return
+	}
+	bindings := []auth.Binding{}
+	if in.Bindings != nil {
+		bindings = *in.Bindings
+	}
+	if err := canGrant(principal(r), bindings); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	display := ""
+	if in.DisplayName != nil {
+		display = *in.DisplayName
+	}
+	var id int64
+	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		var err error
+		if id, err = auth.CreatePrincipal(r.Context(), tx, in.Kind, in.Name, display, in.Password, bindings); err != nil {
+			return errStatus(400, "%s", err.Error())
+		}
+		e := s.ev(r, "principal.create", "principal/"+in.Name, "")
+		e.Detail = map[string]any{"kind": in.Kind, "bindings": bindings}
+		return s.audit.LogTx(r.Context(), tx, e)
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 201, map[string]any{"id": id})
+}
+
+func (s *Server) loadPrincipalInfo(r *http.Request, q store.Querier, id int64) (*auth.PrincipalInfo, error) {
+	list, err := auth.ListPrincipals(r.Context(), q)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if list[i].ID == id {
+			return &list[i], nil
+		}
+	}
+	return nil, errStatus(404, "principal not found")
+}
+
+func (s *Server) handleUpdatePrincipal(w http.ResponseWriter, r *http.Request) {
+	if !s.authorize(w, r, auth.PermAdmin, "principals", "") {
+		return
+	}
+	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	var in principalInput
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if in.Kind != "" || in.Name != "" {
+		problem(w, 400, "kind and name cannot be changed")
+		return
+	}
+	me := principal(r)
+	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		cur, err := s.loadPrincipalInfo(r, tx, id)
+		if err != nil {
+			return err
+		}
+		changes := map[string]any{}
+		for _, b := range cur.Bindings {
+			if b.Role == "owner" && !me.IsOwner() {
+				return errStatus(403, "only an owner can change another owner")
+			}
+		}
+		if in.DisplayName != nil {
+			if _, err := tx.ExecContext(r.Context(), "UPDATE principals SET display_name = ? WHERE id = ?", *in.DisplayName, id); err != nil {
+				return err
+			}
+			changes["display_name"] = *in.DisplayName
+		}
+		if in.Disabled != nil {
+			if *in.Disabled && id == me.ID {
+				return errStatus(400, "you cannot disable yourself")
+			}
+			if _, err := tx.ExecContext(r.Context(), "UPDATE principals SET disabled = ? WHERE id = ?", *in.Disabled, id); err != nil {
+				return err
+			}
+			if *in.Disabled {
+				if _, err := tx.ExecContext(r.Context(), "DELETE FROM sessions WHERE principal_id = ?", id); err != nil {
+					return err
+				}
+			}
+			changes["disabled"] = *in.Disabled
+		}
+		if in.Bindings != nil {
+			if err := canGrant(me, *in.Bindings); err != nil {
+				return err
+			}
+			if err := auth.SetBindings(r.Context(), tx, id, *in.Bindings); err != nil {
+				return errStatus(400, "%s", err.Error())
+			}
+			changes["bindings"] = *in.Bindings
+		}
+		if in.Password != "" {
+			if cur.Kind != "user" {
+				return errStatus(400, "services do not have passwords")
+			}
+			if err := auth.SetPassword(r.Context(), tx, id, cur.Name, in.Password); err != nil {
+				return errStatus(400, "%s", err.Error())
+			}
+			changes["password"] = "reset"
+		}
+		if n, err := auth.CountOwners(r.Context(), tx); err != nil {
+			return err
+		} else if n == 0 {
+			return errStatus(400, "there must be at least one enabled owner")
+		}
+		e := s.ev(r, "principal.update", "principal/"+cur.Name, "")
+		e.Detail = map[string]any{"changes": changes}
+		return s.audit.LogTx(r.Context(), tx, e)
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (s *Server) handleDeletePrincipal(w http.ResponseWriter, r *http.Request) {
+	if !s.authorize(w, r, auth.PermAdmin, "principals", "") {
+		return
+	}
+	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	me := principal(r)
+	if id == me.ID {
+		problem(w, 400, "you cannot delete yourself")
+		return
+	}
+	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		cur, err := s.loadPrincipalInfo(r, tx, id)
+		if err != nil {
+			return err
+		}
+		for _, b := range cur.Bindings {
+			if b.Role == "owner" && !me.IsOwner() {
+				return errStatus(403, "only an owner can delete another owner")
+			}
+		}
+		if _, err := tx.ExecContext(r.Context(), "DELETE FROM principals WHERE id = ?", id); err != nil {
+			return err
+		}
+		if n, err := auth.CountOwners(r.Context(), tx); err != nil {
+			return err
+		} else if n == 0 {
+			return errStatus(400, "there must be at least one enabled owner")
+		}
+		e := s.ev(r, "principal.delete", "principal/"+cur.Name, "")
+		e.Detail = map[string]any{"kind": cur.Kind}
+		return s.audit.LogTx(r.Context(), tx, e)
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
+	p := principal(r)
+	var pid int64
+	if !p.CanAny(auth.PermAdmin) || r.URL.Query().Get("mine") == "1" {
+		pid = p.ID
+	}
+	list, err := auth.ListTokens(r.Context(), s.st.R, pid)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, list)
+}
+
+func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Name        string   `json:"name"`
+		PrincipalID int64    `json:"principal_id"`
+		Scopes      []string `json:"scopes"`
+		TTL         string   `json:"ttl"`
+	}
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	p := principal(r)
+	if in.PrincipalID == 0 {
+		in.PrincipalID = p.ID
+	}
+	if in.PrincipalID != p.ID && !s.authorize(w, r, auth.PermAdmin, "principals", "") {
+		return
+	}
+	if p.Method == "token" && len(p.TokenScopes) > 0 {
+		problem(w, 403, "scoped tokens cannot create tokens")
+		return
+	}
+	ttl, err := config.ParseDuration(in.TTL)
+	if err != nil {
+		problem(w, 400, "ttl: "+err.Error())
+		return
+	}
+	if in.Name == "" {
+		in.Name = "token"
+	}
+	var secret string
+	var ti auth.TokenInfo
+	err = s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		var target string
+		err := tx.QueryRowContext(r.Context(), "SELECT name FROM principals WHERE id = ? AND disabled = 0", in.PrincipalID).Scan(&target)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errStatus(404, "principal not found")
+		} else if err != nil {
+			return err
+		}
+		if secret, ti, err = auth.CreateToken(r.Context(), tx, in.PrincipalID, in.Name, in.Scopes, time.Duration(ttl)); err != nil {
+			return errStatus(400, "%s", err.Error())
+		}
+		ti.PrincipalName = target
+		e := s.ev(r, "token.create", "principal/"+target, "")
+		e.Detail = map[string]any{"token_id": ti.ID, "name": in.Name, "scopes": ti.Scopes, "ttl": in.TTL}
+		return s.audit.LogTx(r.Context(), tx, e)
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 201, map[string]any{"token": secret, "info": ti})
+}
+
+func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	p := principal(r)
+	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
+		var owner int64
+		var pname string
+		err := tx.QueryRowContext(r.Context(), `SELECT c.principal_id, p.name FROM credentials c JOIN principals p ON p.id = c.principal_id
+			WHERE c.kind = 'token' AND c.lookup = ?`, id).Scan(&owner, &pname)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errStatus(404, "token not found")
+		} else if err != nil {
+			return err
+		}
+		if owner != p.ID && !p.CanAny(auth.PermAdmin) {
+			return errStatus(403, "not your token")
+		}
+		if _, err := tx.ExecContext(r.Context(), "DELETE FROM credentials WHERE kind = 'token' AND lookup = ?", id); err != nil {
+			return err
+		}
+		e := s.ev(r, "token.revoke", "principal/"+pname, "")
+		if e.Detail == nil {
+			e.Detail = map[string]any{}
+		}
+		e.Detail["revoked_token_id"] = id
+		return s.audit.LogTx(r.Context(), tx, e)
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
+}

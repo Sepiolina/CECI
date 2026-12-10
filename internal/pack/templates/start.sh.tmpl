@@ -1,0 +1,10 @@
+#!/bin/sh
+# Starts CECI from this folder. Stop it with Ctrl+C.
+cd "$(dirname "$0")" || exit 1
+{{- if eq .OS "darwin"}}
+# macOS marks downloaded files as "quarantined"; this lets ceci run.
+xattr -d com.apple.quarantine ./ceci 2>/dev/null
+{{- end}}
+if [ -f .env ]; then set -a; . ./.env; set +a; fi
+echo "CECI is starting. Open {{.URL}} in your browser."
+exec ./ceci serve --config ceci.yaml

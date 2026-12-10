@@ -1,0 +1,7 @@
+@echo off
+rem Checks this CECI and says what to fix.
+cd /d "%~dp0"
+title CECI check
+ceci.exe doctor --config ceci.yaml --env-file .env
+echo.
+pause

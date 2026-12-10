@@ -1,0 +1,36 @@
+// pm2 process file, made by cecipack.
+//   Start:               pm2 start ecosystem.config.js
+//   Keep after reboot:   pm2 save   (and once: pm2 startup)
+//   Logs:                pm2 logs ceci
+// CECI is a native program (interpreter "none") and must run as a single
+// instance: its SQLite database has one writer.
+const fs = require('fs');
+const path = require('path');
+
+// KEY=value lines from .env are passed to CECI.
+const env = {};
+try {
+  for (const line of fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (m) env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+  }
+} catch {}
+
+module.exports = {
+  apps: [
+    {
+      name: 'ceci',
+      cwd: __dirname,
+      script: path.join(__dirname, '{{.Exe}}'),
+      args: 'serve --config ceci.yaml',
+      interpreter: 'none',
+      exec_mode: 'fork',
+      instances: 1,
+      autorestart: true,
+      max_restarts: 10,
+      restart_delay: 2000,
+      kill_timeout: 15000,
+      env,
+    },
+  ],
+};
