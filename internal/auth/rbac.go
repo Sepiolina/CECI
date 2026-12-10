@@ -207,3 +207,57 @@ func (p *Principal) ScopesAllow(perm Perm, resource string) bool {
 	}
 	return false
 }
+
+// Sees reports whether the principal can reach anything at or below resource,
+// such as a project ("proj/shop") or an environment ("proj/shop/env/dev").
+// A binding counts when its scope could match resource or a path under it;
+// for a scoped API token, one of the token's scopes must reach it as well.
+// It decides what lists show and what exists from the caller's point of view.
+func (p *Principal) Sees(resource string) bool {
+	if p == nil {
+		return false
+	}
+	bound := false
+	for _, b := range p.Bindings {
+		if len(Roles[b.Role]) > 0 && reaches(b.Scope, resource) {
+			bound = true
+			break
+		}
+	}
+	if !bound {
+		return false
+	}
+	if len(p.TokenScopes) == 0 {
+		return true
+	}
+	for _, s := range p.TokenScopes {
+		if reaches(s.Glob, resource) {
+			return true
+		}
+	}
+	return false
+}
+
+// reaches reports whether glob matches resource or some path below it.
+func reaches(glob, resource string) bool {
+	if glob == "*" || glob == "**" {
+		return true
+	}
+	return reachSegs(strings.Split(glob, "/"), strings.Split(resource, "/"))
+}
+
+func reachSegs(g, r []string) bool {
+	for {
+		switch {
+		case len(r) == 0:
+			return true // the rest of the glob can match a path under resource
+		case len(g) == 0:
+			return false
+		case g[0] == "**":
+			return true
+		case g[0] != "*" && g[0] != r[0]:
+			return false
+		}
+		g, r = g[1:], r[1:]
+	}
+}

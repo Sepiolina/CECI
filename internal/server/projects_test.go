@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 )
@@ -59,7 +60,7 @@ func TestProjects(t *testing.T) {
 	tok := c.must(201, "POST", "/v1/tokens", map[string]any{"principal_id": svc["id"], "name": "t"})
 	sc := &client{t: t, base: c.base, hc: &http.Client{}, token: tok["token"].(string)}
 	sc.must(200, "GET", base+"/envs/prod/configs/api.env", nil)
-	sc.must(403, "GET", "/v1/envs/prod/configs/api.env", nil)
+	sc.must(404, "GET", "/v1/envs/prod/configs/api.env", nil) // another project looks missing
 	_, _, b = sc.do("GET", "/v1/projects", nil, nil)
 	if !contains(string(b), "my-shop-api") || contains(string(b), `"name":"default"`) {
 		t.Fatalf("service project list: %s", b)
@@ -91,4 +92,79 @@ func countOf(s, sub string) int {
 		}
 	}
 	return n
+}
+
+// TestProjectIsolation checks that a client of one project learns nothing
+// about another project's environments: not by listing, not through the
+// dashboard numbers, and not through a token scoped to one project.
+func TestProjectIsolation(t *testing.T) {
+	c, _ := setup(t)
+	c.must(201, "POST", "/v1/projects", map[string]any{"name": "shop"})
+	c.must(201, "POST", "/v1/projects", map[string]any{"name": "blog", "envs": []string{"dev", "secret-env"}})
+	c.must(201, "PUT", "/v1/projects/blog/envs/dev/configs/app.env", map[string]any{"content": "A=1\n"})
+
+	newClient := func(name string, bindings []map[string]string, scopes []string) *client {
+		t.Helper()
+		pr := c.must(201, "POST", "/v1/principals", map[string]any{"kind": "service", "name": name, "bindings": bindings})
+		tok := c.must(201, "POST", "/v1/tokens", map[string]any{"principal_id": pr["id"], "name": "t", "scopes": scopes})
+		return &client{t: t, base: c.base, hc: &http.Client{}, token: tok["token"].(string)}
+	}
+	// A project admin of shop, a service of shop/dev, and a token of an
+	// instance-wide principal that is scoped down to shop only.
+	shopAdmin := newClient("shop-admin", []map[string]string{{"role": "admin", "scope": "proj/shop/**"}}, nil)
+	shopDev := newClient("shop-dev", []map[string]string{{"role": "service", "scope": "proj/shop/env/dev/**"}}, nil)
+	scoped := newClient("ops", []map[string]string{{"role": "admin", "scope": "**"}}, []string{"proj/shop/**:read", "proj/shop/**:admin"})
+
+	for name, cl := range map[string]*client{"shop-admin": shopAdmin, "shop-dev": shopDev, "scoped token": scoped} {
+		_, _, b := cl.do("GET", "/v1/projects", nil, nil)
+		if contains(string(b), "blog") || contains(string(b), "secret-env") || !contains(string(b), `"name":"shop"`) {
+			t.Errorf("%s: project list leaks or misses: %s", name, b)
+		}
+		for _, path := range []string{"/v1/projects/blog", "/v1/projects/blog/envs", "/v1/projects/blog/configs",
+			"/v1/projects/blog/collections", "/v1/projects/blog/envs/dev/configs/app.env", "/v1/projects/nope/envs"} {
+			code, _, b := cl.do("GET", path, nil, nil)
+			if code != 404 || contains(string(b), "secret-env") {
+				t.Errorf("%s: GET %s = %d %s, want 404", name, path, code, b)
+			}
+		}
+		st := cl.must(200, "GET", "/v1/stats", nil)
+		if st["projects"].(float64) != 1 || st["configs"].(float64) != 0 {
+			t.Errorf("%s: stats count other projects: %v", name, st)
+		}
+		if _, ok := st["recent"]; ok {
+			t.Errorf("%s: stats show the instance audit trail", name)
+		}
+	}
+	// Inside its own project, shop-dev sees only dev.
+	_, _, b := shopDev.do("GET", "/v1/projects/shop", nil, nil)
+	if contains(string(b), "staging") || contains(string(b), "prod") || !contains(string(b), `"name":"dev"`) {
+		t.Errorf("shop-dev sees other environments of shop: %s", b)
+	}
+	_, _, b = shopDev.do("GET", "/v1/projects/shop/envs", nil, nil)
+	if contains(string(b), "prod") {
+		t.Errorf("shop-dev env list: %s", b)
+	}
+	// A project admin cannot list or revoke other principals' tokens.
+	_, _, b = shopAdmin.do("GET", "/v1/tokens", nil, nil)
+	if contains(string(b), "shop-dev") || contains(string(b), `"ops"`) {
+		t.Errorf("project admin lists other tokens: %s", b)
+	}
+	code, _, b := c.do("GET", "/v1/tokens", nil, nil)
+	var toks []map[string]any
+	_ = json.Unmarshal(b, &toks)
+	revoked := 0
+	for _, tk := range toks {
+		if tk["principal_name"] == "shop-dev" {
+			shopAdmin.must(403, "DELETE", "/v1/tokens/"+tk["id"].(string), nil)
+			revoked++
+		}
+	}
+	if code != 200 || revoked != 1 {
+		t.Fatalf("owner token list: %d %s", code, b)
+	}
+	// Each failed look at another project is in the audit log as a denial.
+	au := c.must(200, "GET", "/v1/audit?outcome=deny&resource=proj/blog", nil)
+	if len(au["items"].([]any)) == 0 {
+		t.Errorf("denied project access was not audited")
+	}
 }

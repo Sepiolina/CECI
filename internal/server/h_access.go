@@ -229,7 +229,7 @@ func (s *Server) handleDeletePrincipal(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
 	p := principal(r)
 	var pid int64
-	if !p.CanAny(auth.PermAdmin) || r.URL.Query().Get("mine") == "1" {
+	if !p.Can(auth.PermAdmin, "principals") || r.URL.Query().Get("mine") == "1" {
 		pid = p.ID
 	}
 	list, err := auth.ListTokens(r.Context(), s.st.R, pid)
@@ -308,7 +308,7 @@ func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 		} else if err != nil {
 			return err
 		}
-		if owner != p.ID && !p.CanAny(auth.PermAdmin) {
+		if owner != p.ID && !p.Can(auth.PermAdmin, "principals") {
 			return errStatus(403, "not your token")
 		}
 		if _, err := tx.ExecContext(r.Context(), "DELETE FROM credentials WHERE kind = 'token' AND lookup = ?", id); err != nil {

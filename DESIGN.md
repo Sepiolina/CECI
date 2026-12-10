@@ -276,6 +276,24 @@ Built-in roles (custom roles possible later):
 
 A **RoleBinding** is `(principal|group, role, scope)` where scope is a resource-path glob: `*`, `env/test/**`, `env/prod/kv/sessions`.
 
+### 6.2a Project isolation
+
+A principal sees a project, or an environment in it, only when one of its bindings could reach something inside it. For an API token with scopes, one of the token's scopes must reach it as well, so a token scoped to `proj/shop/**` sees only `shop`, even when its principal is an instance owner.
+
+- A project the caller cannot see answers **404 "not found"**, exactly like a project that does not exist, on every `/v1/projects/{project}/…` route and the legacy routes. Each refusal is audited as a denial.
+- Project lists, a project's environment list and its counts include only the environments the caller can see.
+- `/v1/stats` counts only visible projects and environments. Instance-wide numbers (audit events, certificates) and the recent audit trail are only for principals with `audit` on `audit` or `read` on `cert/*`.
+- Being admin of one project does not make a principal an instance admin: listing or revoking other principals' tokens, and seeing the master key ID and data folder in `/v1/info`, need `admin` on `principals`.
+
+### 6.2b Private KV rows
+
+Every KV row has an **owner** (the principal that created it) and an **access** setting:
+
+- `shared` (default): the collection's access rules apply, as before.
+- `private`: only the owner and principals with `admin` on the collection can read, write, increment or delete it. To everyone else the key does not exist: `GET` and `DELETE` answer 404 and lists skip it. Writing to it answers 403, because the key is taken. Every refusal is audited.
+
+Set it with `"access": "private"` in the body of `PUT`/`PATCH` (or a `_batch` put). Only the owner or an admin can change it. An admin's write keeps the row's owner and access. The web UI has an Access field in the key editor, and a lock badge on private rows.
+
 ### 6.3 Row-level security (optional per collection)
 
 Each KV row carries `owner_id` (principal that created it) and `labels` (a JSON map). When `rls: on`, the collection holds CEL policies per action:
@@ -393,6 +411,24 @@ GET    /healthz  /readyz  /metrics
 - **Key rotation**: `ceci rotate-kek` re-wraps DEKs only, which is fast.
 - **Hardening**: TLS 1.2+ (1.3 preferred), HSTS, CSRF tokens on UI forms, `SameSite=Strict` cookies, strict CSP (no inline scripts), per-IP and per-principal rate limits, login backoff.
 - **Backups**: `ceci backup --out ceci-2026-12-10.db` uses the SQLite online backup API, with an optional schedule and retention. Backups stay encrypted with the same KEK, so **back up the KEK separately**.
+
+### 9.1 Post-quantum baseline
+
+The threat is a future quantum computer. Shor's algorithm breaks RSA and elliptic curves, and Grover's algorithm halves the strength of symmetric keys. Data recorded today can be decrypted later ("harvest now, decrypt later"). CECI follows the NIST PQC (FIPS 203) and CNSA 2.0 baseline:
+
+| Area | What CECI uses | Quantum status |
+|---|---|---|
+| Values at rest (configs, KV, private keys, webhook secrets) | AES-256-GCM, a fresh 256-bit data key per record, wrapped by a 256-bit master key | Safe: about 128-bit security against Grover. No RSA or EC is involved at rest. |
+| Master key and data keys | Exactly 32 bytes, enforced. A data key of any other size is never used to decrypt | Safe |
+| KV collections | Encrypted by default. Unencrypted collections need `kv.allow_unencrypted: true`, and `ceci doctor` warns about them | — |
+| Traffic to CECI (HTTPS, mTLS) | Hybrid key exchange X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024 (ML-KEM, FIPS 203, combined with a classical curve), offered first and listed explicitly | Safe against recorded-traffic attacks for TLS 1.3 clients that support it (Go 1.24+, current Chrome, Firefox, Edge and OpenSSL 3.5+) |
+| `tls.post_quantum` | `prefer` (default): hybrid first, classical clients still connect. `require`: TLS 1.3 with hybrid ML-KEM only | — |
+| Passwords | argon2id | Safe (memory-hard, symmetric) |
+| Tokens and sessions | 256-bit random secrets, stored as SHA-256 | Safe (preimage resistance stays about 128-bit) |
+| Audit hash chain | SHA-256 | Collision search about 2^85 with quantum algorithms; acceptable for tamper evidence |
+| Certificates from the internal CA | ECDSA and RSA signatures | **Classical.** Forging a signature needs a quantum computer at the time of the attack, not later, so recorded traffic stays safe. ML-DSA certificates (FIPS 204) will follow once Go's `crypto/x509` and TLS clients accept them. |
+
+`ceci doctor` prints a **Post-quantum** line and an **Encryption** line. `/v1/info` reports the same under `crypto`.
 
 ---
 

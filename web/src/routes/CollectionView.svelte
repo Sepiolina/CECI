@@ -20,7 +20,7 @@
   let loading = $state(false);
 
   // editor drawer
-  let editing = $state<{ isNew: boolean; key: string; value: string; ttl: string; ttlMode: 'keep' | 'set' | 'none' | 'default'; labels: string; rev: number } | null>(null);
+  let editing = $state<{ isNew: boolean; key: string; value: string; ttl: string; ttlMode: 'keep' | 'set' | 'none' | 'default'; labels: string; rev: number; access: 'shared' | 'private' } | null>(null);
   let settingsOpen = $state(false);
   let sf = $state({ description: '', default_ttl: '', max_ttl: '', audit_reads: '' });
 
@@ -81,10 +81,10 @@
   }
 
   function openNew() {
-    editing = { isNew: true, key: prefix, value: coll?.value_type === 'json' ? '{\n  \n}' : '', ttl: '', ttlMode: 'default', labels: '', rev: 0 };
+    editing = { isNew: true, key: prefix, value: coll?.value_type === 'json' ? '{\n  \n}' : '', ttl: '', ttlMode: 'default', labels: '', rev: 0, access: 'shared' };
   }
   function openItem(it: Item) {
-    editing = { isNew: false, key: it.key, value: fmtValue(it.value), ttl: '', ttlMode: 'keep', labels: labelsText(it.labels), rev: it.rev };
+    editing = { isNew: false, key: it.key, value: fmtValue(it.value), ttl: '', ttlMode: 'keep', labels: labelsText(it.labels), rev: it.rev, access: it.access ?? 'shared' };
   }
 
   function parseValue(s: string): unknown {
@@ -110,6 +110,8 @@
     const ed = editing;
     try {
       const body: Record<string, unknown> = { value: parseValue(ed.value), labels: parseLabels(ed.labels) };
+      const cur = items.find((i) => i.key === ed.key);
+      if (ed.isNew ? ed.access === 'private' : ed.access !== (cur?.access ?? 'shared')) body.access = ed.access;
       if (ed.ttlMode === 'set') body.ttl = ed.ttl;
       else if (ed.ttlMode === 'none') body.ttl = null;
       const path = `${kvBase}/${enc(ed.key)}`;
@@ -140,7 +142,7 @@
       toast(`Deleted ${it.key}`, 'ok', {
         label: 'Undo',
         fn: async () => {
-          const body: Record<string, unknown> = { value: it.value, labels: it.labels };
+          const body: Record<string, unknown> = { value: it.value, labels: it.labels, access: it.access };
           if (it.expires_at !== null) {
             const secs = Math.floor((it.expires_at - Date.now()) / 1000);
             if (secs <= 0) return toast('The key would already have expired', 'info');
@@ -231,7 +233,7 @@
       <tbody>
         {#each visible as it (it.key)}
           <tr class="click" onclick={() => openItem(it)} class:sel={editing?.key === it.key}>
-            <td class="mono nowrap"><b>{it.key}</b></td>
+            <td class="mono nowrap"><b>{it.key}</b>{#if it.access === 'private'} <span class="badge" title="Private: only {it.owner || 'its owner'} and admins can see or change it"><Icon name="lock" size={11} /> private</span>{/if}</td>
             <td class="mono faint ellipsis" style="max-width:380px">{preview(it.value)}</td>
             <td>
               <div class="row wrap" style="gap:4px">
@@ -287,6 +289,12 @@
           {#if ed.ttlMode === 'keep'}{@const it = items.find((i) => i.key === ed.key)}<span class="hint">Currently expires in {remaining(it?.expires_at ?? null, now)}</span>{/if}
         </div>
       {/if}
+      <label class="field">Access <span class="hint">private: only the key's owner and admins can see or change it</span>
+        <select class="input" bind:value={ed.access} disabled={!writable}>
+          <option value="shared">shared: everyone with access to this collection</option>
+          <option value="private">private: owner and admins only</option>
+        </select>
+      </label>
       <label class="field">Labels <span class="hint">one key=value per line; filterable</span>
         <textarea class="input" rows="3" bind:value={ed.labels} readonly={!writable} placeholder="team=web"></textarea>
       </label>

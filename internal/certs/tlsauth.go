@@ -144,12 +144,28 @@ func (m *Manager) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error)
 
 // ---- mTLS ----
 
+// KeyExchange returns the minimum TLS version and key exchange groups for a
+// post_quantum policy. Hybrid ML-KEM groups (FIPS 203 combined with a
+// classical curve) come first, so every TLS 1.3 client that supports them
+// gets a key exchange that recorded traffic cannot be broken by a future
+// quantum computer ("harvest now, decrypt later"). They are listed
+// explicitly so a GODEBUG setting cannot silently turn them off.
+func KeyExchange(policy string) (uint16, []tls.CurveID) {
+	hybrid := []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
+	if policy == "require" {
+		return tls.VersionTLS13, hybrid
+	}
+	return tls.VersionTLS12, append(hybrid, tls.X25519, tls.CurveP256, tls.CurveP384)
+}
+
 // TLSConfig returns the server TLS settings: CECI's own certificate (or
 // fixed, when given) and client certificates verified against the internal CA.
 func (m *Manager) TLSConfig(fixed *tls.Certificate, requireClient bool) *tls.Config {
+	minVersion, curves := KeyExchange(m.cfg.TLS.PostQuantum)
 	cfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		ClientAuth: tls.RequestClientCert, // verification happens in VerifyConnection
+		MinVersion:       minVersion,
+		CurvePreferences: curves,
+		ClientAuth:       tls.RequestClientCert, // verification happens in VerifyConnection
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {
 				if requireClient {
