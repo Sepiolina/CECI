@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"errors"
 	"net/http"
 	"os"
@@ -10,6 +11,7 @@ import (
 
 	"ceci/internal/audit"
 	"ceci/internal/auth"
+	"ceci/internal/crypto"
 	"ceci/internal/store"
 )
 
@@ -131,8 +133,16 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"version": s.version, "uptime_s": int64(time.Since(s.started).Seconds()),
-		"go": runtime.Version(), "tls": s.cfg.TLS.CertFile != "" || s.cfg.TLS.Internal, "mtls_listen": s.cfg.MTLSListen}
-	if principal(r).CanAny(auth.PermAdmin) {
+		"go": runtime.Version(), "tls": s.cfg.TLS.CertFile != "" || s.cfg.TLS.Internal, "mtls_listen": s.cfg.MTLSListen,
+		"kv_allow_unencrypted": s.cfg.KV.AllowUnencrypted,
+		"crypto": map[string]string{
+			"at_rest":          crypto.AtRest,
+			"tls_post_quantum": s.cfg.TLS.PostQuantum,
+			"tls_key_exchange": "X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024 (hybrid ML-KEM)",
+			"password_hashing": "argon2id",
+			"token_hashing":    "SHA-256 of 256-bit random secrets",
+		}}
+	if principal(r).Can(auth.PermAdmin, "principals") { // instance admins only
 		out["master_key_id"] = s.kr.ID()
 		out["data_dir"] = s.cfg.DataDir
 		if st, err := os.Stat(s.cfg.DBPath()); err == nil {
@@ -145,22 +155,80 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	now := store.Now()
+	me := principal(r)
 	out := map[string]any{}
-	counts := map[string]string{
-		"envs":          "SELECT COUNT(*) FROM environments",
-		"projects":      "SELECT COUNT(*) FROM projects",
-		"configs":       "SELECT COUNT(*) FROM config_files",
-		"collections":   "SELECT COUNT(*) FROM collections",
-		"keys":          "SELECT COUNT(*) FROM kv WHERE expires_at IS NULL OR expires_at > ?1",
-		"expiring_1h":   "SELECT COUNT(*) FROM kv WHERE expires_at > ?1 AND expires_at <= ?1 + 3600000",
-		"events_24h":    "SELECT COUNT(*) FROM audit WHERE class = 'event' AND ts > ?1 - 86400000",
-		"reads_24h":     "SELECT COALESCE(SUM(count), 0) FROM audit WHERE class = 'read' AND ts > ?1 - 86400000",
-		"denied_24h":    "SELECT COUNT(*) FROM audit WHERE outcome = 'deny' AND ts > ?1 - 86400000",
-		"certs":         "SELECT COUNT(*) FROM certificates WHERE source != 'ca'",
-		"certs_soon":    "SELECT COUNT(*) FROM certificates WHERE source != 'ca' AND revoked_at IS NULL AND not_after > ?1 AND not_after <= ?1 + 2592000000",
-		"certs_expired": "SELECT COUNT(*) FROM certificates WHERE source != 'ca' AND revoked_at IS NULL AND not_after <= ?1",
+
+	// Project data is counted only in the environments the caller can see, so
+	// one project's client learns nothing about another project's size.
+	rows, err := s.st.R.QueryContext(ctx, `SELECT p.id, p.name, e.id, e.name FROM projects p
+		LEFT JOIN environments e ON e.project_id = p.id`)
+	if err != nil {
+		s.fail(w, r, err)
+		return
 	}
-	for k, q := range counts {
+	projects := map[int64]bool{}
+	envIDs := []any{}
+	for rows.Next() {
+		var pid int64
+		var pname string
+		var eid sql.NullInt64
+		var ename sql.NullString
+		if err := rows.Scan(&pid, &pname, &eid, &ename); err != nil {
+			rows.Close()
+			s.fail(w, r, err)
+			return
+		}
+		if !me.Sees(projectResource(pname)) {
+			continue
+		}
+		projects[pid] = true
+		if eid.Valid && me.Sees(envResource(pname, ename.String)) {
+			envIDs = append(envIDs, eid.Int64)
+		}
+	}
+	rows.Close()
+	out["projects"], out["envs"] = int64(len(projects)), int64(len(envIDs))
+	in := "-1"
+	if len(envIDs) > 0 {
+		in = strings.TrimSuffix(strings.Repeat("?,", len(envIDs)), ",")
+	}
+	byEnv := map[string]string{
+		"configs":     "SELECT COUNT(*) FROM config_files WHERE env_id IN (" + in + ")",
+		"collections": "SELECT COUNT(*) FROM collections WHERE env_id IN (" + in + ")",
+		"keys": `SELECT COUNT(*) FROM kv JOIN collections c ON c.id = kv.coll_id WHERE c.env_id IN (` + in + `)
+			AND (kv.expires_at IS NULL OR kv.expires_at > ?)`,
+		"expiring_1h": `SELECT COUNT(*) FROM kv JOIN collections c ON c.id = kv.coll_id WHERE c.env_id IN (` + in + `)
+			AND kv.expires_at > ? AND kv.expires_at <= ? + 3600000`,
+	}
+	for k, q := range byEnv {
+		args := append([]any{}, envIDs...)
+		switch k {
+		case "keys":
+			args = append(args, now)
+		case "expiring_1h":
+			args = append(args, now, now)
+		}
+		var n int64
+		if err := s.st.R.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		out[k] = n
+	}
+
+	// Instance-wide numbers only for those who may see the whole instance.
+	global := map[string]string{}
+	if me.Can(auth.PermAudit, "audit") {
+		global["events_24h"] = "SELECT COUNT(*) FROM audit WHERE class = 'event' AND ts > ?1 - 86400000"
+		global["reads_24h"] = "SELECT COALESCE(SUM(count), 0) FROM audit WHERE class = 'read' AND ts > ?1 - 86400000"
+		global["denied_24h"] = "SELECT COUNT(*) FROM audit WHERE outcome = 'deny' AND ts > ?1 - 86400000"
+	}
+	if me.Can(auth.PermRead, "cert/*") {
+		global["certs"] = "SELECT COUNT(*) FROM certificates WHERE source != 'ca'"
+		global["certs_soon"] = "SELECT COUNT(*) FROM certificates WHERE source != 'ca' AND revoked_at IS NULL AND not_after > ?1 AND not_after <= ?1 + 2592000000"
+		global["certs_expired"] = "SELECT COUNT(*) FROM certificates WHERE source != 'ca' AND revoked_at IS NULL AND not_after <= ?1"
+	}
+	for k, q := range global {
 		var n int64
 		var args []any
 		if strings.Contains(q, "?1") {
@@ -172,7 +240,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		}
 		out[k] = n
 	}
-	if principal(r).CanAny(auth.PermAudit) {
+	if me.Can(auth.PermAudit, "audit") {
 		recent, err := s.audit.List(ctx, audit.Query{Class: audit.ClassEvent, Limit: 8})
 		if err != nil {
 			s.fail(w, r, err)

@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"ceci/internal/audit"
 	"ceci/internal/auth"
 	"ceci/internal/config"
 	"ceci/internal/store"
@@ -216,6 +217,10 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 	if in.Encrypted != nil {
 		enc = *in.Encrypted
 	}
+	if !enc && !s.cfg.KV.AllowUnencrypted {
+		problem(w, 400, "collections are always encrypted; set kv.allow_unencrypted: true in ceci.yaml to allow unencrypted ones")
+		return
+	}
 	ar, desc := "", ""
 	if in.AuditReads != nil {
 		ar = *in.AuditReads
@@ -362,6 +367,7 @@ type Item struct {
 	Rev       int64             `json:"rev"`
 	Labels    map[string]string `json:"labels"`
 	Owner     string            `json:"owner"`
+	Access    string            `json:"access"` // shared | private (owner and admins only)
 	ExpiresAt *int64            `json:"expires_at"`
 	CreatedAt int64             `json:"created_at"`
 	UpdatedAt int64             `json:"updated_at"`
@@ -389,14 +395,55 @@ func keyParam(r *http.Request) (string, error) {
 
 func kvAAD(collID int64, key string) []byte { return []byte(fmt.Sprintf("kv/%d/%s", collID, key)) }
 
-const itemSelect = `SELECT k.key, k.value, k.dek, k.rev, k.labels, k.owner_id, COALESCE(p.name, ''), k.expires_at,
+const (
+	accessShared  = "shared"
+	accessPrivate = "private"
+)
+
+// kvAdmin reports whether p administers the collection: admins see and
+// change every row, private ones included.
+func kvAdmin(p *auth.Principal, c *Collection) bool {
+	return p.Can(auth.PermAdmin, collResource(c.Project, c.Env, c.Name))
+}
+
+// rowAllowed reports whether p may read or write the row: every row of the
+// collection for shared rows, only the owner and admins for private rows.
+func rowAllowed(p *auth.Principal, c *Collection, it *itemRow) bool {
+	if it.Access != accessPrivate {
+		return true
+	}
+	return (p != nil && it.ownerID.Valid && it.ownerID.Int64 == p.ID) || kvAdmin(p, c)
+}
+
+// denyRow records a refused access to a private row. Reads and deletes answer
+// 404, so a private key is invisible to everyone but its owner and admins.
+func (s *Server) denyRow(r *http.Request, c *Collection, action, key string) {
+	e := s.ev(r, action, keyResource(c.Project, c.Env, c.Name, key), c.Env)
+	e.Outcome, e.Reason = audit.OutcomeDeny, "private key: only its owner and admins"
+	s.audit.Log(r.Context(), e)
+}
+
+func errPrivate(key string) error {
+	return &httpError{status: 403, msg: fmt.Sprintf("key %q is private: only its owner and admins can change it", key), privateKey: key}
+}
+
+// auditPrivate logs a write refused inside a transaction (the transaction
+// rolled back, and SQLite has one writer, so it is logged afterwards).
+func (s *Server) auditPrivate(r *http.Request, c *Collection, action string, err error) {
+	var he *httpError
+	if errors.As(err, &he) && he.privateKey != "" {
+		s.denyRow(r, c, action, he.privateKey)
+	}
+}
+
+const itemSelect = `SELECT k.key, k.value, k.dek, k.rev, k.labels, k.owner_id, COALESCE(p.name, ''), k.access, k.expires_at,
 	k.created_at, k.updated_at FROM kv k LEFT JOIN principals p ON p.id = k.owner_id`
 
 func scanItem(sc interface{ Scan(...any) error }) (*itemRow, error) {
 	it := &itemRow{}
 	var labels string
 	var exp sql.NullInt64
-	if err := sc.Scan(&it.Key, &it.raw, &it.dek, &it.Rev, &labels, &it.ownerID, &it.Owner, &exp, &it.CreatedAt, &it.UpdatedAt); err != nil {
+	if err := sc.Scan(&it.Key, &it.raw, &it.dek, &it.Rev, &labels, &it.ownerID, &it.Owner, &it.Access, &exp, &it.CreatedAt, &it.UpdatedAt); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(labels), &it.Labels)
@@ -609,6 +656,10 @@ func (s *Server) handleKVList(w http.ResponseWriter, r *http.Request) {
 	withValues := q.Get("values") != "0"
 	sqlq := itemSelect + " WHERE k.coll_id = ? AND (k.expires_at IS NULL OR k.expires_at > ?)"
 	args := []any{c.ID, store.Now()}
+	if me := principal(r); !kvAdmin(me, c) { // private rows of others are not listed
+		sqlq += " AND (k.access = 'shared' OR k.owner_id = ?)"
+		args = append(args, me.ID)
+	}
 	if pfx := q.Get("prefix"); pfx != "" {
 		sqlq += " AND k.key >= ? AND substr(k.key, 1, ?) = ?"
 		args = append(args, pfx, utf8.RuneCountInString(pfx), pfx)
@@ -671,6 +722,10 @@ func (s *Server) handleKVGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res := keyResource(c.Project, c.Env, c.Name, key)
+	if it != nil && !rowAllowed(principal(r), c, it) {
+		s.denyRow(r, c, "kv.get", key)
+		it = nil
+	}
 	if it == nil {
 		problem(w, 404, "key not found")
 		return
@@ -697,13 +752,30 @@ type kvWrite struct {
 	TTL    json.RawMessage    `json:"ttl"`
 	Labels *map[string]string `json:"labels"`
 	IfRev  *int64             `json:"if_rev,omitempty"` // 0 = must not exist
+	Access *string            `json:"access"`           // shared | private; owner or admin only
 }
 
 // applyPut writes one key inside tx. replace=true for PUT semantics.
-func (s *Server) applyPut(ctx context.Context, tx *store.Tx, c *Collection, key string, in kvWrite, ownerID int64, replace bool) (*itemRow, bool, error) {
+func (s *Server) applyPut(ctx context.Context, tx *store.Tx, c *Collection, key string, in kvWrite, p *auth.Principal, replace bool) (*itemRow, bool, error) {
 	cur, err := getItem(ctx, tx, c.ID, key)
 	if err != nil {
 		return nil, false, err
+	}
+	if cur != nil && !rowAllowed(p, c, cur) {
+		return nil, false, errPrivate(key)
+	}
+	access := accessShared
+	if cur != nil {
+		access = cur.Access
+	}
+	if in.Access != nil && *in.Access != access {
+		if *in.Access != accessShared && *in.Access != accessPrivate {
+			return nil, false, errStatus(400, "access must be shared or private")
+		}
+		if cur != nil && !(cur.ownerID.Valid && cur.ownerID.Int64 == p.ID) && !kvAdmin(p, c) {
+			return nil, false, errStatus(403, "only the owner of key %q or an admin can change its access", key)
+		}
+		access = *in.Access
 	}
 	if in.IfRev != nil {
 		if (*in.IfRev == 0 && cur != nil) || (*in.IfRev != 0 && (cur == nil || cur.Rev != *in.IfRev)) {
@@ -755,8 +827,8 @@ func (s *Server) applyPut(ctx context.Context, tx *store.Tx, c *Collection, key 
 	rev := int64(1)
 	created := now
 	owner := any(nil)
-	if ownerID > 0 {
-		owner = ownerID
+	if p != nil && p.ID > 0 {
+		owner = p.ID
 	}
 	if cur != nil {
 		rev, created = cur.Rev+1, cur.CreatedAt
@@ -765,12 +837,17 @@ func (s *Server) applyPut(ctx context.Context, tx *store.Tx, c *Collection, key 
 		}
 	}
 	// INSERT OR REPLACE also overwrites an expired-but-not-yet-swept row.
-	_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO kv(coll_id, key, value, dek, rev, owner_id, labels, expires_at,
-		created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, c.ID, key, stored, dek, rev, owner, string(lj), exp, created, now)
+	_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO kv(coll_id, key, value, dek, rev, owner_id, labels, access, expires_at,
+		created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, c.ID, key, stored, dek, rev, owner, string(lj), access, exp, created, now)
 	if err != nil {
 		return nil, false, err
 	}
-	it := &itemRow{Item: Item{Key: key, Rev: rev, Labels: labels, ExpiresAt: exp, CreatedAt: created, UpdatedAt: now}}
+	it := &itemRow{Item: Item{Key: key, Rev: rev, Labels: labels, Access: access, ExpiresAt: exp, CreatedAt: created, UpdatedAt: now}}
+	if cur != nil {
+		it.Owner = cur.Owner
+	} else if p != nil {
+		it.Owner = p.Name
+	}
 	return it, cur == nil, nil
 }
 
@@ -809,7 +886,7 @@ func (s *Server) writeKV(w http.ResponseWriter, r *http.Request, replace bool) {
 	var created bool
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
 		var err error
-		it, created, err = s.applyPut(r.Context(), tx, c, key, in, principal(r).ID, replace)
+		it, created, err = s.applyPut(r.Context(), tx, c, key, in, principal(r), replace)
 		if err != nil {
 			return err
 		}
@@ -821,10 +898,11 @@ func (s *Server) writeKV(w http.ResponseWriter, r *http.Request, replace bool) {
 		if e.Detail == nil {
 			e.Detail = map[string]any{}
 		}
-		e.Detail["rev"], e.Detail["expires_at"] = it.Rev, it.ExpiresAt
+		e.Detail["rev"], e.Detail["expires_at"], e.Detail["access"] = it.Rev, it.ExpiresAt, it.Access
 		return s.audit.LogTx(r.Context(), tx, e)
 	})
 	if err != nil {
+		s.auditPrivate(r, c, "kv.write", err)
 		s.fail(w, r, err)
 		return
 	}
@@ -854,10 +932,14 @@ func (s *Server) handleKVDelete(w http.ResponseWriter, r *http.Request) {
 		ifRev = &rev
 	}
 	res := keyResource(c.Project, c.Env, c.Name, key)
+	hidden := false
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
 		cur, err := getItem(r.Context(), tx, c.ID, key)
 		if err != nil {
 			return err
+		}
+		if cur != nil && !rowAllowed(principal(r), c, cur) {
+			hidden, cur = true, nil // logged after the transaction (one writer at a time)
 		}
 		if cur == nil {
 			return errStatus(404, "key not found")
@@ -875,6 +957,9 @@ func (s *Server) handleKVDelete(w http.ResponseWriter, r *http.Request) {
 		e.Detail["rev"] = cur.Rev
 		return s.audit.LogTx(r.Context(), tx, e)
 	})
+	if hidden {
+		s.denyRow(r, c, "kv.delete", key)
+	}
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -914,6 +999,9 @@ func (s *Server) handleKVIncr(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		var n int64
+		if cur != nil && !rowAllowed(principal(r), c, cur) {
+			return errPrivate(key)
+		}
 		if cur != nil {
 			v, err := s.decodeValue(c, cur)
 			if err != nil {
@@ -937,7 +1025,7 @@ func (s *Server) handleKVIncr(w http.ResponseWriter, r *http.Request) {
 		} else {
 			raw, _ = json.Marshal(strconv.FormatInt(newVal, 10))
 		}
-		it, _, err = s.applyPut(r.Context(), tx, c, key, kvWrite{Value: raw, TTL: in.TTL}, principal(r).ID, false)
+		it, _, err = s.applyPut(r.Context(), tx, c, key, kvWrite{Value: raw, TTL: in.TTL}, principal(r), false)
 		if err != nil {
 			return err
 		}
@@ -949,6 +1037,7 @@ func (s *Server) handleKVIncr(w http.ResponseWriter, r *http.Request) {
 		return s.audit.LogTx(r.Context(), tx, e)
 	})
 	if err != nil {
+		s.auditPrivate(r, c, "kv.incr", err)
 		s.fail(w, r, err)
 		return
 	}
@@ -990,7 +1079,7 @@ func (s *Server) handleKVBatch(w http.ResponseWriter, r *http.Request) {
 			keys = append(keys, op.Key)
 			switch op.Op {
 			case "put", "":
-				it, _, err := s.applyPut(r.Context(), tx, c, op.Key, op, p.ID, true)
+				it, _, err := s.applyPut(r.Context(), tx, c, op.Key, op, p, true)
 				if err != nil {
 					return fmt.Errorf("op %d: %w", i, err)
 				}
@@ -999,6 +1088,9 @@ func (s *Server) handleKVBatch(w http.ResponseWriter, r *http.Request) {
 				cur, err := getItem(r.Context(), tx, c.ID, op.Key)
 				if err != nil {
 					return err
+				}
+				if cur != nil && !rowAllowed(p, c, cur) {
+					return fmt.Errorf("op %d: %w", i, errPrivate(op.Key))
 				}
 				if op.IfRev != nil && (cur == nil || cur.Rev != *op.IfRev) {
 					return errStatus(412, "op %d: precondition failed for key %q", i, op.Key)
@@ -1019,6 +1111,7 @@ func (s *Server) handleKVBatch(w http.ResponseWriter, r *http.Request) {
 		return s.audit.LogTx(r.Context(), tx, e)
 	})
 	if err != nil {
+		s.auditPrivate(r, c, "kv.batch", err)
 		var he *httpError
 		if errors.As(err, &he) {
 			problem(w, he.status, err.Error())

@@ -18,6 +18,18 @@ import (
 
 const wrapVersion byte = 1
 
+// Key sizes. Everything CECI stores is protected with symmetric 256-bit keys:
+// AES-256 keeps about 128 bits of security even against Grover's algorithm,
+// which is the post-quantum baseline (NIST PQC guidance, CNSA 2.0). Nothing at
+// rest depends on RSA or elliptic curves, which a quantum computer could break.
+const (
+	KEKSize = 32 // master key (key-encryption key), AES-256
+	DEKSize = 32 // per-record data key, AES-256
+)
+
+// AtRest describes the at-rest encryption, for /v1/info and `ceci doctor`.
+const AtRest = "AES-256-GCM envelope encryption: a fresh 256-bit data key per record, wrapped by the 256-bit master key, bound to the record's path"
+
 var ErrDecrypt = errors.New("decryption failed")
 
 // Keyring holds the key-encryption key (KEK).
@@ -54,8 +66,8 @@ func LoadKEK(spec string) (*Keyring, error) {
 }
 
 func NewKeyring(key []byte) (*Keyring, error) {
-	if len(key) != 32 {
-		return nil, errors.New("master key must be 32 bytes")
+	if len(key) != KEKSize {
+		return nil, errors.New("master key must be 32 bytes (AES-256)")
 	}
 	aead, err := newGCM(key)
 	if err != nil {
@@ -66,10 +78,10 @@ func NewKeyring(key []byte) (*Keyring, error) {
 }
 
 func decodeKey(s string) ([]byte, error) {
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == 32 {
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == KEKSize {
 		return b, nil
 	}
-	if b, err := hex.DecodeString(s); err == nil && len(b) == 32 {
+	if b, err := hex.DecodeString(s); err == nil && len(b) == KEKSize {
 		return b, nil
 	}
 	return nil, errors.New("master key must be 32 bytes, base64 or hex encoded")
@@ -83,7 +95,7 @@ func GenerateKEKFile(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	key := RandomBytes(32)
+	key := RandomBytes(KEKSize)
 	return os.WriteFile(path, []byte(base64.StdEncoding.EncodeToString(key)+"\n"), 0o400)
 }
 
@@ -93,7 +105,7 @@ func (k *Keyring) ID() string { return k.id }
 // Seal encrypts plaintext with a fresh data key bound to aad (e.g. the
 // resource path). It returns the ciphertext and the wrapped data key.
 func (k *Keyring) Seal(plaintext, aad []byte) (ct, wrapped []byte, err error) {
-	dek := RandomBytes(32)
+	dek := RandomBytes(DEKSize)
 	aead, err := newGCM(dek)
 	if err != nil {
 		return nil, nil, err
@@ -112,6 +124,9 @@ func (k *Keyring) Open(ct, wrapped, aad []byte) ([]byte, error) {
 	dek, err := openWith(k.kek, wrapped[1:], append([]byte("dek:"), aad...))
 	if err != nil {
 		return nil, err
+	}
+	if len(dek) != DEKSize { // never decrypt with a weaker key, whatever the database holds
+		return nil, ErrDecrypt
 	}
 	aead, err := newGCM(dek)
 	if err != nil {

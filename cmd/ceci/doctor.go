@@ -180,6 +180,7 @@ func (d *doctor) run(ctx context.Context, cfgPath string) {
 	} else if scheme == "https" {
 		d.ok("HTTPS", "on")
 	}
+	d.checkPostQuantum(cfg, scheme == "https" || cfg.MTLSListen != "")
 	serviceDoctor(d)
 }
 
@@ -237,6 +238,15 @@ func (d *doctor) checkDatabase(ctx context.Context, cfg *config.Config) {
 		size = fmt.Sprintf(", %.1f MB", float64(st.Size())/(1<<20))
 	}
 	d.ok("Database", fmt.Sprintf("%s (schema %d%s)", cfg.DBPath(), version, size))
+
+	var plain int
+	_ = a.Store.R.QueryRowContext(ctx, "SELECT COUNT(*) FROM collections WHERE encrypted = 0").Scan(&plain)
+	if plain > 0 {
+		d.warn("Encryption", fmt.Sprintf("%s store values unencrypted in the database", plural(plain, "collection")),
+			"move their keys to an encrypted collection (the default), then delete the old one")
+	} else {
+		d.ok("Encryption", "every stored value and private key is AES-256-GCM encrypted")
+	}
 
 	if res, err := a.Audit.Verify(ctx); err != nil {
 		d.fail("Audit log", err.Error(), "")
@@ -365,4 +375,17 @@ func loopback(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// checkPostQuantum reports the post-quantum posture: 256-bit symmetric keys at
+// rest, and hybrid ML-KEM key exchange on CECI's HTTPS listeners.
+func (d *doctor) checkPostQuantum(cfg *config.Config, https bool) {
+	switch {
+	case !https:
+		d.info("Post-quantum", "data at rest uses AES-256; turn on HTTPS to also protect traffic")
+	case cfg.TLS.PostQuantum == "require":
+		d.ok("Post-quantum", "AES-256 at rest; HTTPS accepts only TLS 1.3 with hybrid ML-KEM key exchange")
+	default:
+		d.ok("Post-quantum", "AES-256 at rest; HTTPS offers hybrid ML-KEM key exchange first (classical clients still allowed)")
+	}
 }

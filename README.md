@@ -150,6 +150,19 @@ Access rules follow the same shape: `proj/<project>/env/<env>/config/<name>`; an
 | `GET /v1/pki`, `POST /v1/pki/rotate-intermediate`, `GET /pki/ca.pem\|chain.pem\|crl.pem` | CA |
 | `GET/PUT /v1/settings/notify`, `POST .../test` | expiry alerts |
 
+**Isolation.** A client of one project cannot see another project. Its routes answer 404 as if the
+project did not exist, and lists and dashboard numbers leave it out. A token scoped to
+`proj/shop/**` is limited the same way, even if its principal can do more.
+
+**Private keys in a collection.** Send `"access": "private"` when writing a key. From then on only
+its owner (whoever created it) and admins of the collection can read, change or delete it. For
+everyone else it does not show up.
+
+**Post-quantum.** Everything stored is AES-256-GCM encrypted with 256-bit keys, and collections
+cannot be unencrypted unless `kv.allow_unencrypted: true`. HTTPS offers hybrid ML-KEM key exchange
+(X25519MLKEM768) first. Set `tls.post_quantum: require` to refuse clients without it. See
+DESIGN.md §9.1.
+
 Errors are RFC 9457 `application/problem+json`. Every response has an `X-Request-ID`. Send your
 own to trace a call across services in the audit log.
 

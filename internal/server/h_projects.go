@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 
+	"ceci/internal/audit"
 	"ceci/internal/auth"
 	"ceci/internal/store"
 )
@@ -53,28 +55,32 @@ func getProject(ctx context.Context, q store.Querier, name string) (*Project, er
 	return p, err
 }
 
-// fill loads a project's environments, counts and the services that can reach it.
-func (s *Server) fillProject(ctx context.Context, q store.Querier, p *Project) error {
+// fillProject loads the project's environments the caller can see, their
+// config and collection counts, and the services that can reach the project.
+func (s *Server) fillProject(ctx context.Context, q store.Querier, me *auth.Principal, p *Project) error {
 	p.Envs, p.Services = []ProjectEnv{}, []string{}
-	rows, err := q.QueryContext(ctx, "SELECT name, color, protected FROM environments WHERE project_id = ? ORDER BY position, id", p.ID)
+	rows, err := q.QueryContext(ctx, `SELECT e.name, e.color, e.protected,
+		(SELECT COUNT(*) FROM config_files f WHERE f.env_id = e.id),
+		(SELECT COUNT(*) FROM collections c WHERE c.env_id = e.id)
+		FROM environments e WHERE e.project_id = ? ORDER BY e.position, e.id`, p.ID)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
 		var e ProjectEnv
-		if err := rows.Scan(&e.Name, &e.Color, &e.Protected); err != nil {
+		var nc, nk int
+		if err := rows.Scan(&e.Name, &e.Color, &e.Protected, &nc, &nk); err != nil {
 			rows.Close()
 			return err
 		}
+		if !me.Sees(envResource(p.Name, e.Name)) {
+			continue
+		}
 		p.Envs = append(p.Envs, e)
+		p.Configs += nc
+		p.Collections += nk
 	}
 	rows.Close()
-	if err := q.QueryRowContext(ctx, `SELECT
-		(SELECT COUNT(*) FROM config_files f JOIN environments e ON e.id = f.env_id WHERE e.project_id = ?),
-		(SELECT COUNT(*) FROM collections c JOIN environments e ON e.id = c.env_id WHERE e.project_id = ?)`, p.ID, p.ID).
-		Scan(&p.Configs, &p.Collections); err != nil {
-		return err
-	}
 	rows, err = q.QueryContext(ctx, `SELECT DISTINCT pr.name FROM principals pr JOIN role_bindings b ON b.principal_id = pr.id
 		WHERE pr.kind = 'service' AND b.scope LIKE ? ORDER BY pr.name`, projectResource(p.Name)+"/%")
 	if err != nil {
@@ -91,23 +97,9 @@ func (s *Server) fillProject(ctx context.Context, q store.Querier, p *Project) e
 	return rows.Err()
 }
 
-// canSeeProject reports whether any of the principal's bindings reach into the project.
-func canSeeProject(p *auth.Principal, name string) bool {
-	res := projectResource(name)
-	if p.Can(auth.PermRead, res) || p.Can(auth.PermAdmin, res) {
-		return true
-	}
-	for _, b := range p.Bindings {
-		segs := strings.Split(b.Scope, "/")
-		if segs[0] == "*" || segs[0] == "**" {
-			return true
-		}
-		if len(segs) >= 2 && auth.Match(segs[0]+"/"+segs[1], res) {
-			return true
-		}
-	}
-	return false
-}
+// canSeeProject reports whether any of the principal's bindings (and, for a
+// scoped token, its scopes) reach into the project.
+func canSeeProject(p *auth.Principal, name string) bool { return p.Sees(projectResource(name)) }
 
 type projectKey struct{}
 
@@ -128,6 +120,15 @@ func (s *Server) withProject(legacy bool) func(http.Handler) http.Handler {
 					s.fail(w, r, err)
 					return
 				}
+			}
+			// A project the caller has no access to looks the same as one that
+			// does not exist, so other projects' names and environments stay hidden.
+			if !canSeeProject(principal(r), pc.name) {
+				e := s.ev(r, "authz.read", projectResource(pc.name), "")
+				e.Outcome, e.Reason = audit.OutcomeDeny, "no access to this project"
+				s.audit.Log(r.Context(), e)
+				problem(w, 404, fmt.Sprintf("project %q not found", pc.name))
+				return
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), projectKey{}, pc)))
 		})
@@ -175,7 +176,7 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		if !canSeeProject(me, p.Name) {
 			continue
 		}
-		if err := s.fillProject(r.Context(), s.st.R, p); err != nil {
+		if err := s.fillProject(r.Context(), s.st.R, principal(r), p); err != nil {
 			s.fail(w, r, err)
 			return
 		}
@@ -192,7 +193,7 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := getProject(r.Context(), s.st.R, name)
 	if err == nil {
-		err = s.fillProject(r.Context(), s.st.R, p)
+		err = s.fillProject(r.Context(), s.st.R, principal(r), p)
 	}
 	if err != nil {
 		s.fail(w, r, err)
@@ -332,7 +333,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		if out, err = getProject(r.Context(), tx, name); err != nil {
 			return err
 		}
-		return s.fillProject(r.Context(), tx, out)
+		return s.fillProject(r.Context(), tx, principal(r), out)
 	})
 	if err != nil {
 		s.fail(w, r, err)
@@ -387,7 +388,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		out = p
-		if err := s.fillProject(r.Context(), tx, p); err != nil {
+		if err := s.fillProject(r.Context(), tx, principal(r), p); err != nil {
 			return err
 		}
 		if len(changes) == 0 {

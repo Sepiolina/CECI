@@ -12,7 +12,10 @@
   let creating = $state(false);
   let f = $state({ env: '', name: '', mode: 'persistent', default_ttl: '1h', max_ttl: '', value_type: 'json', encrypted: true, description: '' });
 
+  let allowPlain = $state(false);
+
   onMount(async () => {
+    api.get<{ kv_allow_unencrypted?: boolean }>('/v1/info').then((i) => (allowPlain = !!i.kv_allow_unencrypted), () => {});
     try {
       list = await api.get<Collection[]>('/v1/collections');
     } catch (e) {
@@ -132,7 +135,11 @@
         </select>
       </label>
       <label class="field">At rest
-        <label class="check" style="height:32px"><input type="checkbox" bind:checked={f.encrypted} /> Encrypt values</label>
+        {#if allowPlain}
+          <label class="check" style="height:32px"><input type="checkbox" bind:checked={f.encrypted} /> Encrypt values</label>
+        {:else}
+          <span class="hint" style="height:32px;display:flex;align-items:center"><Icon name="lock" size={12} />&nbsp;AES-256-GCM, always</span>
+        {/if}
       </label>
       <label class="field full">Description
         <input class="input" bind:value={f.description} placeholder="optional" />

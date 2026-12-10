@@ -34,3 +34,41 @@ func TestCan(t *testing.T) {
 		t.Fatal("token scopes must narrow permissions")
 	}
 }
+
+func TestSees(t *testing.T) {
+	cases := []struct {
+		scope    string
+		tokens   []string
+		resource string
+		want     bool
+	}{
+		{"**", nil, "proj/shop", true},
+		{"proj/shop/**", nil, "proj/shop", true},
+		{"proj/shop/**", nil, "proj/blog", false},
+		{"proj/shop/env/dev/**", nil, "proj/shop", true},
+		{"proj/shop/env/dev/**", nil, "proj/shop/env/dev", true},
+		{"proj/shop/env/dev/**", nil, "proj/shop/env/prod", false},
+		{"proj/shop/env/dev/kv/carts", nil, "proj/shop/env/dev", true},
+		{"proj/*/env/dev/**", nil, "proj/blog/env/dev", true},
+		{"proj/*/env/dev/**", nil, "proj/blog/env/prod", false},
+		{"cert/api", nil, "proj/shop", false},
+		{"audit", nil, "proj/shop", false},
+		// A project-scoped token of a principal bound everywhere sees only its project.
+		{"**", []string{"proj/shop/**:read"}, "proj/shop", true},
+		{"**", []string{"proj/shop/**:read"}, "proj/blog", false},
+		{"**", []string{"proj/shop/env/dev/**:read"}, "proj/shop/env/prod", false},
+	}
+	for _, c := range cases {
+		p := &Principal{Bindings: []Binding{{Role: "viewer", Scope: c.scope}}}
+		for _, ts := range c.tokens {
+			s, ok := ParseScope(ts)
+			if !ok {
+				t.Fatalf("bad scope %q", ts)
+			}
+			p.TokenScopes = append(p.TokenScopes, s)
+		}
+		if got := p.Sees(c.resource); got != c.want {
+			t.Errorf("scope %q tokens %v: Sees(%q) = %v, want %v", c.scope, c.tokens, c.resource, got, c.want)
+		}
+	}
+}

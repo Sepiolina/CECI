@@ -101,6 +101,10 @@ type TLSConfig struct {
 	Hosts []string `yaml:"hosts"`
 	// ClientAuth for the mTLS listener: optional (tokens still work) or require.
 	ClientAuth string `yaml:"client_auth"`
+	// PostQuantum is the key exchange policy of CECI's HTTPS listeners:
+	// "prefer" offers hybrid ML-KEM (post-quantum) key exchange first and still
+	// accepts classical clients; "require" accepts only TLS 1.3 with hybrid ML-KEM.
+	PostQuantum string `yaml:"post_quantum"`
 }
 
 type PKIConfig struct {
@@ -145,6 +149,9 @@ type RetentionConfig struct {
 type KVConfig struct {
 	SweepInterval Duration `yaml:"sweep_interval"`
 	MaxValueSize  int      `yaml:"max_value_size"`
+	// AllowUnencrypted lets new collections store values without encryption.
+	// Off by default: every value at rest is AES-256-GCM encrypted.
+	AllowUnencrypted bool `yaml:"allow_unencrypted"`
 }
 
 func Default() *Config {
@@ -152,7 +159,7 @@ func Default() *Config {
 		DataDir:        "./data",
 		Listen:         "127.0.0.1:8080",
 		MTLSListen:     "127.0.0.1:8443",
-		TLS:            TLSConfig{ClientAuth: "optional"},
+		TLS:            TLSConfig{ClientAuth: "optional", PostQuantum: "prefer"},
 		PKI:            PKIConfig{DefaultTTL: Duration(90 * 24 * time.Hour), ServerTTL: Duration(90 * 24 * time.Hour)},
 		Inject:         InjectConfig{AllowHooks: true},
 		Notify:         NotifyConfig{CertExpiryDays: []int{30, 7, 1}},
@@ -212,6 +219,7 @@ func applyEnv(c *Config) {
 	set("CECI_MTLS_LISTEN", &c.MTLSListen)
 	set("CECI_PUBLIC_URL", &c.PublicURL)
 	set("CECI_TLS_CERT_FILE", &c.TLS.CertFile)
+	set("CECI_TLS_POST_QUANTUM", &c.TLS.PostQuantum)
 	set("CECI_TLS_KEY_FILE", &c.TLS.KeyFile)
 	set("CECI_LOG_LEVEL", &c.LogLevel)
 	if v := os.Getenv("CECI_MASTER_KEY_FILE"); v != "" {
@@ -240,6 +248,13 @@ func (c *Config) Validate() error {
 	case "optional", "require":
 	default:
 		return errors.New("tls.client_auth must be optional or require")
+	}
+	switch c.TLS.PostQuantum {
+	case "":
+		c.TLS.PostQuantum = "prefer"
+	case "prefer", "require":
+	default:
+		return errors.New("tls.post_quantum must be prefer or require")
 	}
 	if c.TLS.Internal && c.TLS.CertFile != "" {
 		return errors.New("set either tls.internal or tls.cert_file, not both")
@@ -288,6 +303,7 @@ tls:
   key_file: ""
   hosts: []                     # extra names/IPs for CECI's server certificate, e.g. [ceci.internal, 10.0.0.5]
   client_auth: optional         # mTLS listener: optional (tokens also accepted) | require
+  post_quantum: prefer          # prefer: hybrid ML-KEM key exchange first, classical still accepted | require: TLS 1.3 + ML-KEM only
 
 pki:
   default_ttl: 90d              # issued certificates
@@ -318,4 +334,5 @@ audit:
 kv:
   sweep_interval: 30s
   max_value_size: 1048576
+  allow_unencrypted: false      # true lets new collections store values unencrypted (not recommended)
 `

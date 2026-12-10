@@ -238,7 +238,14 @@ func TestCertificates(t *testing.T) {
 	if bytes.Equal(before, after) {
 		t.Fatal("renewal did not rewrite the bound files")
 	}
-	if log, _ := os.ReadFile(filepath.Join(outDir, "reload.log")); strings.Count(string(log), "reloaded") < 2 {
+	// The reload hook runs after the files are written; on Windows cmd.exe
+	// takes a moment to start, so wait for it rather than read at once.
+	var log []byte
+	for i := 0; i < 250 && strings.Count(string(log), "reloaded") < 2; i++ {
+		time.Sleep(20 * time.Millisecond)
+		log, _ = os.ReadFile(filepath.Join(outDir, "reload.log"))
+	}
+	if strings.Count(string(log), "reloaded") < 2 {
 		t.Errorf("reload hook should have run twice, log: %q", log)
 	}
 	// The files form a valid TLS key pair.

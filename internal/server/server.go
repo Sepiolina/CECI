@@ -478,8 +478,9 @@ func problem(w http.ResponseWriter, status int, detail string) {
 
 // httpError maps known errors to statuses.
 type httpError struct {
-	status int
-	msg    string
+	status     int
+	msg        string
+	privateKey string // set when the refusal is about a private KV row
 }
 
 func (e *httpError) Error() string { return e.msg }

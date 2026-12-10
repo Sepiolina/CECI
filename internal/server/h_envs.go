@@ -61,7 +61,7 @@ func (s *Server) handleListEnvs(w http.ResponseWriter, r *http.Request) {
 			s.fail(w, r, err)
 			return
 		}
-		if p.Can(auth.PermRead, envResource(pj, e.Name)) || p.CanAny(auth.PermAdmin) {
+		if p.Sees(envResource(pj, e.Name)) {
 			out = append(out, e)
 		}
 	}
