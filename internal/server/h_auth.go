@@ -33,6 +33,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		err = errLocalLoginOff
 	}
 	if err != nil {
+		s.metrics.deny("login")
 		e := s.ev(r, "auth.login", "principal/"+body.Username, "")
 		e.ActorName, e.AuthMethod, e.Outcome, e.Reason = body.Username, "password", audit.OutcomeDeny, err.Error()
 		s.audit.Log(r.Context(), e)
@@ -247,6 +248,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		out[k] = n
+	}
+	if s.backups != nil && me.Can(auth.PermAdmin, backupResource) {
+		out["backup"] = s.backups.Status(ctx)
 	}
 	if me.Can(auth.PermAudit, "audit") {
 		recent, err := s.audit.List(ctx, audit.Query{Class: audit.ClassEvent, Limit: 8})

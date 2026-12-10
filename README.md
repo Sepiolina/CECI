@@ -33,7 +33,7 @@ See [DESIGN.md](DESIGN.md) for the full design and roadmap.
 | M1 core: configs, compare, KV, encryption, local auth, tokens, audit, web app, pm2/systemd | **done** |
 | M2 certificates: internal CA, tracking + expiry alerts, bundle download, mTLS, file injection | **done** |
 | M3 access: IP allow-lists per env, OIDC sign-in, row-level security | **done** (auto-map by IP and four-eyes approval come later) |
-| M4 polish: live updates (SSE), `ceci agent`, metrics, scheduled backups, release builds | planned |
+| M4 polish: scheduled backups + restore, Prometheus metrics, live updates (SSE), `ceci agent` | **done** (merge view and Docker/GoReleaser come later) |
 
 ## Quick start
 
@@ -75,6 +75,18 @@ curl -X PUT -H "Authorization: Bearer $CECI_TOKEN" -d '{"value": {"user": 42}, "
 ```
 
 ```bash
+# live: each change to the collection as it happens (Server-Sent Events); values=1 adds the new value
+curl -N -H "Authorization: Bearer $CECI_TOKEN" "http://127.0.0.1:8080/v1/envs/prod/kv/flags?watch=1&values=1"
+# event: put     data: {"key":"dark-mode","rev":3,"value":true,...}
+# event: delete  /  event: expire  /  event: reload (list again)  /  event: reconnect
+```
+
+A watcher only receives changes it could read anyway: roles, private keys, row-level security and the
+environment's network policy all apply, re-checked for each event. A stream ends after 15 minutes so
+that revoked access takes effect; reconnect (browsers' `EventSource` does this by itself). The web app
+uses the same streams: collection and config pages update as changes happen.
+
+```bash
 # create only if absent (a simple lock); 412 if it exists
 curl -X PUT -H "Authorization: Bearer $CECI_TOKEN" -H 'If-None-Match: *' -d '{"value": "worker-1", "ttl": 60}' \
   http://127.0.0.1:8080/v1/envs/prod/kv/locks/nightly-job
@@ -113,6 +125,18 @@ ceci renew --server https://127.0.0.1:8443 --dir ./tls --if-expiring 30d
 ```bash
 # start a process with configs and certificate paths in its environment
 ceci run --project shop --env prod --config billing.env --cert billing -- ./billing-server
+```
+
+**`ceci agent`** keeps a host's certificates up to date without cron: it renews the host's own
+identity before it expires (the new key is made on the host), and writes the files of certificates
+the service owns in CECI (issued "for service" in the web app) to local folders, running a reload
+command when they change. It only downloads a key when CECI holds a newer certificate.
+
+```bash
+ceci agent --example > agent.yaml      # then set server, identity (from ceci enroll) and certs
+ceci agent --config agent.yaml --once  # try it
+ceci agent --config agent.yaml --systemd | sudo tee /etc/systemd/system/ceci-agent.service
+#   Windows: ceci service install --agent --config agent.yaml
 ```
 
 For services on the same machine, add **Files on this server** to a certificate: CECI writes
@@ -277,6 +301,37 @@ on Windows also installs, checks and removes the real service. Pushing a `v*` ta
 `.github/workflows/release.yml`, which publishes `CECI-windows-{amd64,arm64}.zip`,
 `CECI-linux-{amd64,arm64}.zip` and `cecipack` binaries.
 
+## Backups
+
+CECI backs itself up: by default every night at 03:00 into `<data_dir>/backups`, keeping the newest 14
+(`backup.schedule`, `backup.dir`, `backup.keep` in `ceci.yaml`; `schedule: off` turns it off). Each copy
+is checked with SQLite's integrity check before it counts. **Settings → Backups** shows the last result
+and has *Back up now*; the dashboard and `ceci doctor` warn when the last backup failed or none ran for
+longer than the schedule allows.
+
+Restore with CECI stopped: `ceci restore <data_dir>/backups/ceci-….db`. It checks the file and that it
+was made with your master key, keeps the current database as `ceci.db.before-restore-…`, then swaps it.
+Backups are encrypted with the master key: **keep a copy of `master.key` somewhere else**, and put
+`backup.dir` on another disk or a synced folder to survive a failed disk.
+
+## Metrics
+
+`/metrics` serves Prometheus metrics: requests and latency per route, refusals by reason, keys and
+expired keys, seconds until each certificate expires, database size and backup state. It holds counts
+and names only, never values or who did what. It answers addresses in `metrics.allow_cidrs` (default:
+this machine) and tokens with read on `metrics`, e.g. a service `prometheus` bound `viewer` @ `metrics`:
+
+```yaml
+scrape_configs:
+  - job_name: ceci
+    scheme: https
+    authorization: { credentials_file: /etc/prometheus/ceci-token }
+    static_configs: [{ targets: ["ceci.internal:8443"] }]
+```
+
+Useful alerts: `ceci_cert_expiry_seconds < 7*86400`, `ceci_backup_last_ok == 0`,
+`time() - ceci_backup_last_success_timestamp_seconds > 2*86400`, `rate(ceci_denied_total[10m]) > 1`.
+
 ## Deploying
 
 - **pm2**: `pm2 start deploy/ecosystem.config.js` (single instance, `interpreter: none`).
@@ -301,12 +356,14 @@ ceci service  install|start|stop|status|remove      # Windows
 ceci admin    reset-password NAME
 ceci audit    verify | prune
 ceci backup   --out FILE
+ceci restore  [--yes] BACKUP.db                     # with CECI stopped
 ceci ca       show | rotate-intermediate
 
 # on a service host
 ceci enroll   --server URL --token T --ca-fingerprint FP --out DIR
 ceci renew    --server URL --dir DIR [--if-expiring 30d]
 ceci run      [--project P] [--env E] [--config NAME]... [--cert NAME] -- CMD ARGS
+ceci agent    [--config agent.yaml] [--once] | --example | --systemd
 ceci version
 ```
 

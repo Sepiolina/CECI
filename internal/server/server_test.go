@@ -16,6 +16,7 @@ import (
 
 	"ceci/internal/app"
 	"ceci/internal/audit"
+	"ceci/internal/backup"
 	"ceci/internal/certs"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
@@ -79,6 +80,7 @@ type testEnv struct {
 	certs   *certs.Manager
 	handler http.Handler
 	dir     string
+	srv     *Server
 }
 
 func setupFull(t *testing.T) (*client, *app.App, *testEnv) {
@@ -107,7 +109,12 @@ func setupFull(t *testing.T) (*client, *app.App, *testEnv) {
 	if err := cm.EnsureServerCert(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	srv, err := New(Deps{Config: cfg, Store: a.Store, Keyring: a.Keyring, Audit: a.Audit, Certs: cm, Log: log, Version: "test"})
+	cfg.Backup = config.BackupConfig{Dir: filepath.Join(dir, "backups"), Keep: 3}
+	bm, err := backup.New(a.Store, cfg.Backup, a.Audit, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Deps{Config: cfg, Store: a.Store, Keyring: a.Keyring, Audit: a.Audit, Certs: cm, Backups: bm, Log: log, Version: "test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +124,7 @@ func setupFull(t *testing.T) (*client, *app.App, *testEnv) {
 	c := &client{t: t, base: ts.URL, hc: &http.Client{Jar: jar}}
 	me := c.must(200, "POST", "/v1/auth/login", map[string]string{"username": "admin", "password": "correct-horse-battery"})
 	c.csrf = me["csrf"].(string)
-	return c, a, &testEnv{cfg: cfg, certs: cm, handler: srv.Handler(), dir: dir}
+	return c, a, &testEnv{cfg: cfg, certs: cm, handler: srv.Handler(), dir: dir, srv: srv}
 }
 
 func TestEndToEnd(t *testing.T) {

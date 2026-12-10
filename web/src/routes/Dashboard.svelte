@@ -31,6 +31,9 @@
     if (!stats) return out;
     if (stats.certs_expired > 0) out.push({ text: `${stats.certs_expired} certificate${stats.certs_expired === 1 ? ' has' : 's have'} expired`, href: '/certificates?filter=attention', bad: true });
     if (stats.certs_soon > 0) out.push({ text: `${stats.certs_soon} certificate${stats.certs_soon === 1 ? '' : 's'} expire${stats.certs_soon === 1 ? 's' : ''} within 30 days`, href: '/certificates?filter=attention' });
+    if (stats.backup?.last_at && !stats.backup.last_ok) out.push({ text: `The last backup failed: ${stats.backup.last_error}`, href: '/settings/backups', bad: true });
+    else if (stats.backup?.stale) out.push({ text: 'No backup for longer than the schedule allows', href: '/settings/backups', bad: true });
+    else if (stats.backup && !stats.backup.schedule) out.push({ text: 'Backups are not scheduled', href: '/settings/backups' });
     if (stats.denied_24h > 0) out.push({ text: `${stats.denied_24h} request${stats.denied_24h === 1 ? ' was' : 's were'} refused in the last 24 hours`, href: '/audit?outcome=deny', bad: true });
     return out;
   });

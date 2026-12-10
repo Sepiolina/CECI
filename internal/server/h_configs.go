@@ -358,6 +358,9 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			if err := s.audit.LogTx(r.Context(), tx, e); err != nil {
 				return err
 			}
+			if v, ok := detail["version"].(int); ok {
+				s.publishAfter(tx, change{Kind: "config", Op: "put", Project: pj, Env: envName, Name: name, Rev: int64(v)})
+			}
 		}
 		result, err = getConfig(r.Context(), tx, pj, envName, name)
 		return err
@@ -425,6 +428,7 @@ func (s *Server) handleDeleteConfig(w http.ResponseWriter, r *http.Request) {
 		if _, err := tx.ExecContext(r.Context(), "DELETE FROM config_files WHERE id = ?", c.ID); err != nil {
 			return err
 		}
+		s.publishAfter(tx, change{Kind: "config", Op: "delete", Project: pj, Env: envName, Name: name, Rev: int64(c.HeadVersion)})
 		e := s.ev(r, "config.delete", res, envName)
 		e.Reason, e.Detail = reason, map[string]any{"versions": c.HeadVersion}
 		return s.audit.LogTx(r.Context(), tx, e)
@@ -515,6 +519,7 @@ func (s *Server) handleConfigRollback(w http.ResponseWriter, r *http.Request) {
 			ver, now, c.ID); err != nil {
 			return err
 		}
+		s.publishAfter(tx, change{Kind: "config", Op: "rollback", Project: pj, Env: envName, Name: name, Rev: int64(ver)})
 		e := s.ev(r, "config.rollback", res, envName)
 		e.Reason, e.Detail = in.Reason, map[string]any{"from": c.HeadVersion, "to": in.Version, "version": ver}
 		if err := s.audit.LogTx(r.Context(), tx, e); err != nil {

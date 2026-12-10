@@ -178,7 +178,7 @@ A **collection** lives in an environment and has a type:
 - **TTL ops**: `PATCH` with `{"ttl":"30m"}` to extend, `{"ttl":null}` to make it persistent (mixed mode only).
 - **Listing**: prefix scan (`?prefix=user:`), cursor pagination, `?labels=team=payments`.
 - **Atomic ops** (small but useful): `POST .../incr`, compare-and-swap via `If-Match`, and a batch endpoint (`POST .../_batch`) that runs inside one SQLite transaction.
-- **Watch** (later): `GET .../kv?watch=1` as Server-Sent Events, fed from an in-process change bus.
+- **Watch** ✅: `GET .../kv/{coll}?watch=1[&values=1][&prefix=]` as Server-Sent Events (`put`, `delete`, `expire`, `reload`, `reconnect`), fed from an in-process change bus after each transaction commits. Each event is checked as a read of that key by the watcher (roles, private rows, RLS with the collection re-read, network policy). A slow stream gets `reload` instead of blocking writers; streams end after 15 minutes so revocations apply. `GET /v1/projects/{p}/events` streams config (never content) and KV changes for the web app.
 
 ### 5.4 Certificates
 
@@ -418,7 +418,7 @@ GET    /healthz  /readyz  /metrics
 - **Not encrypted** (needed for queries): KV keys, labels, expiry, cert metadata.
 - **Key rotation**: `ceci rotate-kek` re-wraps DEKs only, which is fast.
 - **Hardening**: TLS 1.2+ (1.3 preferred), HSTS, CSRF tokens on UI forms, `SameSite=Strict` cookies, strict CSP (no inline scripts), per-IP and per-principal rate limits, login backoff.
-- **Backups**: `ceci backup --out ceci-2026-12-10.db` uses the SQLite online backup API, with an optional schedule and retention. Backups stay encrypted with the same KEK, so **back up the KEK separately**.
+- **Backups** ✅: `VACUUM INTO` a `.partial` file, `PRAGMA integrity_check` plus a master-key-check row, then rename; on `backup.schedule` (cron) into `backup.dir`, keeping `backup.keep`. The result is stored in `settings` (`backup.last`) and shown in Settings → Backups, `/v1/stats`, `/metrics` and `ceci doctor` (stale = no good copy for twice the schedule's gap). `ceci restore` refuses while CECI listens, verifies the file and that the current master key opens it, keeps the current database, then swaps. Backups stay encrypted with the same KEK, so **back up the KEK separately**.
 
 ### 9.1 Post-quantum baseline
 
@@ -747,7 +747,7 @@ ceci/
 | **Projects + easy mode** ✅ | Projects with their own environments, project switcher, all-projects home, getting-started checklist, New project and Connect an app dialogs. |
 | **Release wizard** ✅ | `cecipack`: wizard + `build`/`test` commands, plug-and-play `CECI.zip` for Windows/Linux with script, pm2, systemd or a Windows service, optional prefilled secrets, live self-test; `ceci doctor`; CI on Linux + Windows and tagged releases. |
 | **M3: access** ✅ | Per-environment network policies (allow/deny CIDRs, require mTLS), OIDC sign-in with PKCE, JIT users and group → role bindings, `local_login: false` with owner break-glass, RLS with CEL per action + test panel. Still to do: IP auto-map, CEL IP rules, four-eyes approval, OIDC as resource server, TOTP. |
-| **M4: polish** | Text merge view, KV watch (SSE), `ceci agent`, Prometheus metrics, scheduled backups, GoReleaser + Docker + install script. |
+| **M4: polish** ✅ | Scheduled backups (cron schedule, integrity-checked copies, keep N, status in UI/doctor/metrics) + `ceci restore`; `/metrics` (Prometheus text format, no client library); live updates over SSE (`?watch=1` per collection, `/events` per project, every event re-checked against roles, private rows, RLS and network policy); `ceci agent` (identity renewal, owned-certificate sync, reload hooks, systemd unit, Windows service). Still to do: text merge view, GoReleaser + Docker image + install script. |
 | Later | ACME client for public certs, config references `${kv:…}`, KMS/TPM KEK, Litestream guide, custom roles. |
 
 ---

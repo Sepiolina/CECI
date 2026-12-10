@@ -1,0 +1,127 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"time"
+
+	"golang.org/x/term"
+
+	"ceci/internal/app"
+	"ceci/internal/backup"
+	"ceci/internal/config"
+	"ceci/internal/crypto"
+	"ceci/internal/store"
+)
+
+// cmdRestore replaces the database with a backup. CECI must be stopped. The
+// current database is kept next to it first, so a restore can be undone.
+func cmdRestore(args []string) error {
+	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "config file")
+	yes := fs.Bool("yes", false, "do not ask for confirmation")
+	pos := parseFlags(fs, args)
+	if len(pos) != 1 {
+		return errors.New("usage: ceci restore [--config FILE] [--yes] BACKUP.db")
+	}
+	src := pos[0]
+	ctx := context.Background()
+	cfg, _, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(src); err != nil {
+		return err
+	}
+	if err := backup.Verify(ctx, src); err != nil {
+		return fmt.Errorf("%s: %w", src, err)
+	}
+	kr, err := crypto.LoadKEK(cfg.MasterKey)
+	if err != nil {
+		return err
+	}
+	if err := backup.CheckKey(ctx, src, kr); err != nil {
+		return err
+	}
+	// CECI holds the database open while it runs; replacing it underneath
+	// would corrupt it. Its listen address being taken means it is running.
+	if ln, err := net.Listen("tcp", cfg.Listen); err != nil {
+		return fmt.Errorf("CECI seems to be running (%s is in use): stop it first, then restore", cfg.Listen)
+	} else {
+		ln.Close()
+	}
+	db := cfg.DBPath()
+	fmt.Printf("This replaces %s with %s.\nThe current database is kept as a copy first.\n", db, src)
+	if !*yes {
+		if !term.IsTerminal(int(os.Stdin.Fd())) {
+			return errors.New("pass --yes to restore without a prompt")
+		}
+		fmt.Print("Restore? [y/N] ")
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
+			return errors.New("not restored")
+		}
+	}
+	saved := ""
+	if _, err := os.Stat(db); err == nil {
+		saved = db + ".before-restore-" + time.Now().Format("20060102-150405")
+		st, err := store.Open(ctx, db) // a clean copy, with anything still in the WAL
+		if err != nil {
+			return fmt.Errorf("open the current database: %w", err)
+		}
+		err = st.Backup(ctx, saved)
+		st.Close()
+		if err != nil {
+			return fmt.Errorf("keep the current database: %w", err)
+		}
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Remove(db + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := copyFile(src, db+".restoring"); err != nil {
+		return err
+	}
+	if err := os.Rename(db+".restoring", db); err != nil {
+		return err
+	}
+	// Open it the normal way (migrations, key check) and record the restore.
+	a, err := app.Open(ctx, cfg, app.NewLogger("error"))
+	if err != nil {
+		return fmt.Errorf("the restored database does not open: %w (the previous one is %s)", err, saved)
+	}
+	e := auditCLI("system.restore", "database")
+	e.Detail = map[string]any{"from": src, "previous_saved_as": saved}
+	a.Audit.Log(ctx, e)
+	a.Close()
+	fmt.Println("Restored. Start CECI again.")
+	if saved != "" {
+		fmt.Println("The previous database is kept as", saved)
+	}
+	return nil
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}

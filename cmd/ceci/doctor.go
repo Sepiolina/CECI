@@ -18,6 +18,7 @@ import (
 	"golang.org/x/term"
 
 	"ceci/internal/app"
+	"ceci/internal/backup"
 	"ceci/internal/certs"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
@@ -239,6 +240,8 @@ func (d *doctor) checkDatabase(ctx context.Context, cfg *config.Config) {
 	}
 	d.ok("Database", fmt.Sprintf("%s (schema %d%s)", cfg.DBPath(), version, size))
 
+	d.checkBackups(ctx, cfg, a)
+
 	var plain int
 	_ = a.Store.R.QueryRowContext(ctx, "SELECT COUNT(*) FROM collections WHERE encrypted = 0").Scan(&plain)
 	if plain > 0 {
@@ -387,5 +390,33 @@ func (d *doctor) checkPostQuantum(cfg *config.Config, https bool) {
 		d.ok("Post-quantum", "AES-256 at rest; HTTPS accepts only TLS 1.3 with hybrid ML-KEM key exchange")
 	default:
 		d.ok("Post-quantum", "AES-256 at rest; HTTPS offers hybrid ML-KEM key exchange first (classical clients still allowed)")
+	}
+}
+
+// checkBackups reports the backup schedule and how the last backup went.
+func (d *doctor) checkBackups(ctx context.Context, cfg *config.Config, a *app.App) {
+	bm, err := backup.New(a.Store, cfg.Backup, a.Audit, app.NewLogger("error"))
+	if err != nil {
+		d.fail("Backups", err.Error(), "fix backup.schedule in ceci.yaml, e.g. \"0 3 * * *\" for 03:00 every day")
+		return
+	}
+	st := bm.Status(ctx)
+	files, _ := bm.List()
+	copies := plural(len(files), "copy")
+	if len(files) != 1 {
+		copies = fmt.Sprintf("%d copies", len(files))
+	}
+	switch {
+	case st.Schedule == "":
+		d.warn("Backups", "not scheduled ("+copies+" in "+st.Dir+")", "set backup.schedule in ceci.yaml, or run `ceci backup` regularly")
+	case st.LastAt != 0 && !st.LastOK:
+		d.warn("Backups", "the last backup failed: "+st.LastError, "check that "+st.Dir+" exists and is writable, then run `ceci backup`")
+	case st.Stale:
+		d.warn("Backups", "no backup for longer than the schedule ("+st.Schedule+") allows", "is CECI running? run `ceci backup` now")
+	case st.LastAt == 0:
+		d.info("Backups", "scheduled ("+st.Schedule+"), first one at "+time.UnixMilli(st.NextAt).Format("2006-01-02 15:04"))
+	default:
+		d.ok("Backups", fmt.Sprintf("last %s ago, %s in %s, next %s", time.Since(time.UnixMilli(st.LastAt)).Round(time.Minute),
+			copies, st.Dir, time.UnixMilli(st.NextAt).Format("2006-01-02 15:04")))
 	}
 }

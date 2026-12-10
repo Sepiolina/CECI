@@ -168,6 +168,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	deny := func(status int, reason, who string) {
+		s.metrics.deny("login")
 		e := s.ev(r, "auth.login", "principal/"+who, "")
 		e.ActorName, e.AuthMethod, e.Outcome, e.Reason = who, "oidc", audit.OutcomeDeny, reason
 		s.audit.Log(r.Context(), e)
