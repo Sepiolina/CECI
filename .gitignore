@@ -10,3 +10,4 @@ initial-admin-password
 web/node_modules/
 internal/webui/dist/*
 !internal/webui/dist/.gitkeep
+/ceci-*-source.tar.gz
