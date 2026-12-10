@@ -155,6 +155,8 @@ ui_allow_cidrs: [192.168.1.0/24]              # who may open prod in the web UI
 - Optional **CEL rule** for advanced cases: `ip in cidr("10.0.0.0/8") && principal.kind == "service"`.
 - An IP is a weak identity. The UI shows a hint suggesting `require_mtls` together with any IP lock on prod.
 
+**As built (M3):** `network_policy` on each environment holds `allow_cidrs`, `deny_cidrs` and `require_mtls`, set with `PATCH /v1/envs/{env}` (a protected environment needs a reason). The policy guards the environment's configs and collections (all `/envs/{env}/configs…`, `/collections…` and `/kv…` routes). Cross-environment lists and compare leave the environment out for callers it refuses. Managing the environment itself (rename, protect, policy) is not guarded, so a wrong policy can always be fixed. The check runs after authentication, so `require_mtls` can see how the caller signed in. Auto-map, `ui_allow_cidrs` and CEL IP rules are not built yet.
+
 ### 5.3 KV collections
 
 A **collection** lives in an environment and has a type:
@@ -255,7 +257,7 @@ CECI's own **server** certificate is issued by the same internal CA by default (
 | Method | For | Notes |
 |---|---|---|
 | Local users | humans | argon2id, optional TOTP, lockout after N failures. Default mode. |
-| **OIDC** | humans | Any provider. Configure `issuer`, `client_id`, `client_secret`, `scopes`, a `groups_claim` → CECI groups mapping, and an optional `allowed_domains`. JIT user provisioning. Local login can be disabled once OIDC works (keep a break-glass admin). |
+| **OIDC** ✅ | humans | Authorization code flow with PKCE (S256), `state` and `nonce`. Users are linked by issuer + subject (never by name or e-mail), and created on first sign-in. `group_bindings: {group: [{role, scope}]}` are stored as role bindings with source `group` and replaced at every sign-in. `allowed_domains` needs a verified e-mail; `allowed_groups` limits who may sign in. `auth.local_login: false` leaves password sign-in to owners only (break-glass). Any provider. Configure `issuer`, `client_id`, `client_secret`, `scopes`, a `groups_claim` → CECI groups mapping, and an optional `allowed_domains`. JIT user provisioning. Local login can be disabled once OIDC works (keep a break-glass admin). |
 | API tokens | scripts, CI | `ceci_pat_<id>_<secret>`; only the argon2/sha256 hash is stored; scoped (`env/test/**:read`), expiring, IP-restrictable. |
 | mTLS client cert | services | Principal = SAN URI `ceci://svc/<name>`. |
 | Unix peer creds | local services | uid/gid → service principal mapping. |
@@ -308,9 +310,15 @@ rls:
 
 Available CEL variables: `principal{id, kind, groups, role, attrs}`, `row{key, owner, labels, created_at, expires_at}`, `request{ip, env, method, labels}`, `now`.
 
-- **List queries**: RLS is applied as a post-filter with a page-fill loop. Two common policies (`owner-only` and `label-in-groups`) are recognised and pushed down into SQL `WHERE` for speed.
-- Policies are compiled once and cached. Evaluation errors **deny**.
-- A "test policy" panel in the UI lets an admin pick a principal + row and see allow/deny before saving.
+**As built (M3):**
+
+- Stored as JSON in `collections.rls_policy`, set with `"rls": {read, create, write, delete}` on create or PATCH. An empty expression allows that action; `{}` turns RLS off. Every expression is compiled on save, and a broken one is refused with the compiler's message.
+- Variables: `principal{id, name, kind, groups, roles, admin}` (`roles` are the caller's roles that cover this collection; `admin` is admin on it), `row{key, owner, owner_name, labels, access, created_at, updated_at, expires_at}`, `request{ip, project, env, collection, action, labels}`, `now` (ms). For `create`, `row` is the key as it would be created.
+- `create` applies to new keys, `write` to existing ones (PUT, PATCH, batch put, incr). `incr` also needs `read`, because it returns the value. Admins do **not** bypass a policy; write `principal.admin || …` to let them. They can always edit or remove the policy itself.
+- Refused reads and deletes answer 404, and refused writes 403. Every refusal is audited with the reason. Private rows (§6.2b) are checked first.
+- **Lists** post-filter in batches of 200 until the page is full (at most 5000 rows per request; then `next_cursor` continues). No SQL push-down yet.
+- Programs are compiled once and cached, with a CEL cost limit. Evaluation errors **deny**.
+- The test panel (`POST …/collections/{coll}/rls/test`) evaluates a draft or saved policy for any principal, key and labels, without changing anything.
 
 ---
 
@@ -738,7 +746,7 @@ ceci/
 | **M2: PKI and mTLS** ✅ | Internal CA, issue/import/track certs, expiry notifier, bundle download, `enroll`, mTLS auth, CRL/deny-list, file sinks + reload hooks, `ceci run`. |
 | **Projects + easy mode** ✅ | Projects with their own environments, project switcher, all-projects home, getting-started checklist, New project and Connect an app dialogs. |
 | **Release wizard** ✅ | `cecipack`: wizard + `build`/`test` commands, plug-and-play `CECI.zip` for Windows/Linux with script, pm2, systemd or a Windows service, optional prefilled secrets, live self-test; `ceci doctor`; CI on Linux + Windows and tagged releases. |
-| **M3: access** | IP policies + auto-map, OIDC login + group mapping, RBAC scopes, RLS with CEL + test panel, protected envs / four-eyes. |
+| **M3: access** ✅ | Per-environment network policies (allow/deny CIDRs, require mTLS), OIDC sign-in with PKCE, JIT users and group → role bindings, `local_login: false` with owner break-glass, RLS with CEL per action + test panel. Still to do: IP auto-map, CEL IP rules, four-eyes approval, OIDC as resource server, TOTP. |
 | **M4: polish** | Text merge view, KV watch (SSE), `ceci agent`, Prometheus metrics, scheduled backups, GoReleaser + Docker + install script. |
 | Later | ACME client for public certs, config references `${kv:…}`, KMS/TPM KEK, Litestream guide, custom roles. |
 

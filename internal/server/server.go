@@ -41,6 +41,9 @@ type Server struct {
 	trusted []netip.Prefix
 	version string
 	started time.Time
+
+	oidc           oidcClient
+	oidcHTTPClient *http.Client // tests: reach a fake provider
 }
 
 type Deps struct {
@@ -55,7 +58,7 @@ type Deps struct {
 
 func New(d Deps) (*Server, error) {
 	s := &Server{cfg: d.Config, st: d.Store, kr: d.Keyring, audit: d.Audit, certs: d.Certs, log: d.Log, version: d.Version,
-		started: time.Now(), auth: auth.NewService(d.Store, d.Config.Auth.SessionTTL.D())}
+		started: time.Now(), auth: auth.NewService(d.Store, d.Config.Auth.SessionTTL.D()), oidc: oidcClient{flows: map[string]oidcFlow{}}}
 	for _, c := range d.Config.TrustedProxies {
 		p, err := netip.ParsePrefix(c)
 		if err != nil {
@@ -93,6 +96,15 @@ func (s *Server) projectRoutes(r chi.Router) {
 
 	r.Get("/configs", s.handleListAllConfigs)
 	r.Get("/compare", s.handleCompare)
+	r.Get("/collections", s.handleListAllCollections)
+	// An environment's data: guarded by its network policy.
+	r.Group(func(r chi.Router) {
+		r.Use(s.netGuard)
+		s.envDataRoutes(r)
+	})
+}
+
+func (s *Server) envDataRoutes(r chi.Router) {
 	r.Get("/envs/{env}/configs", s.handleListConfigs)
 	r.Get("/envs/{env}/configs/{name}", s.handleGetConfig)
 	r.Put("/envs/{env}/configs/{name}", s.handlePutConfig)
@@ -101,12 +113,12 @@ func (s *Server) projectRoutes(r chi.Router) {
 	r.Post("/envs/{env}/configs/{name}/rollback", s.handleConfigRollback)
 	r.Get("/envs/{env}/configs/{name}/reveal", s.handleConfigReveal)
 
-	r.Get("/collections", s.handleListAllCollections)
 	r.Get("/envs/{env}/collections", s.handleListCollections)
 	r.Post("/envs/{env}/collections", s.handleCreateCollection)
 	r.Get("/envs/{env}/collections/{coll}", s.handleGetCollection)
 	r.Patch("/envs/{env}/collections/{coll}", s.handleUpdateCollection)
 	r.Delete("/envs/{env}/collections/{coll}", s.handleDeleteCollection)
+	r.Post("/envs/{env}/collections/{coll}/rls/test", s.handleRLSTest)
 
 	r.Get("/envs/{env}/kv/{coll}", s.handleKVList)
 	r.Post("/envs/{env}/kv/{coll}/_batch", s.handleKVBatch)
@@ -129,6 +141,9 @@ func (s *Server) Handler() http.Handler {
 
 	r.Route("/v1", func(r chi.Router) {
 		r.Post("/auth/login", s.handleLogin)
+		r.Get("/auth/methods", s.handleAuthMethods)
+		r.Get("/auth/oidc/start", s.handleOIDCStart)
+		r.Get("/auth/oidc/callback", s.handleOIDCCallback)
 		r.Post("/enroll", s.handleEnroll)
 		r.Get("/download/{token}", s.handleDownload)
 		r.Group(func(r chi.Router) {
@@ -478,9 +493,10 @@ func problem(w http.ResponseWriter, status int, detail string) {
 
 // httpError maps known errors to statuses.
 type httpError struct {
-	status     int
-	msg        string
-	privateKey string // set when the refusal is about a private KV row
+	status    int
+	msg       string
+	deniedKey string // set when a KV row access was refused, for the audit log
+	deniedWhy string
 }
 
 func (e *httpError) Error() string { return e.msg }

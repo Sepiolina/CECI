@@ -15,6 +15,8 @@ import (
 	"ceci/internal/store"
 )
 
+var errLocalLoginOff = errors.New("password sign-in is turned off: use single sign-on")
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Username string `json:"username"`
@@ -26,6 +28,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	ri := info(r)
 	p, err := s.auth.Login(r.Context(), body.Username, body.Password, ri.IP)
+	if err == nil && !s.cfg.Auth.LocalLoginEnabled() && !p.IsOwner() {
+		// Password sign-in is off; owners keep it as the break-glass way in.
+		err = errLocalLoginOff
+	}
 	if err != nil {
 		e := s.ev(r, "auth.login", "principal/"+body.Username, "")
 		e.ActorName, e.AuthMethod, e.Outcome, e.Reason = body.Username, "password", audit.OutcomeDeny, err.Error()
@@ -35,6 +41,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			problem(w, 429, err.Error())
 		case errors.Is(err, auth.ErrInvalidCredentials):
 			problem(w, 401, err.Error())
+		case errors.Is(err, errLocalLoginOff):
+			problem(w, 403, err.Error())
 		default:
 			s.fail(w, r, err)
 		}

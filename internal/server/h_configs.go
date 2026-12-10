@@ -118,9 +118,14 @@ func (s *Server) loadVersion(ctx context.Context, q store.Querier, fileID int64,
 
 func (s *Server) filterReadable(r *http.Request, in []*ConfigFile) []*ConfigFile {
 	p := principal(r)
+	pols, err := s.netPolicies(r.Context())
+	if err != nil {
+		s.log.Error("network policies", "err", err)
+		return []*ConfigFile{}
+	}
 	out := []*ConfigFile{}
 	for _, c := range in {
-		if p.Can(auth.PermRead, configResource(c.Project, c.Env, c.Name)) {
+		if p.Can(auth.PermRead, configResource(c.Project, c.Env, c.Name)) && envReachable(r, pols, c.Project, c.Env) {
 			out = append(out, c)
 		}
 	}
@@ -595,6 +600,11 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := principal(r)
+	pols, err := s.netPolicies(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	envs := []compareEnv{}
 	flat := map[string]map[string]string{}
 	secret := map[string]bool{}
@@ -602,6 +612,11 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 		ce := compareEnv{Env: en}
 		if !p.Can(auth.PermRead, configResource(pj, en, name)) {
 			ce.Error = "no access"
+			envs = append(envs, ce)
+			continue
+		}
+		if why := pols[pj+"/"+en].check(r); why != "" {
+			ce.Error = "not reachable from here: " + why
 			envs = append(envs, ce)
 			continue
 		}

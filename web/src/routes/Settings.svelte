@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, enc, type AuditSettings, type Me, type PrincipalInfo, type TokenInfo, scoped } from '../lib/api';
+  import { api, enc, type AuditSettings, type Env, type Me, type PrincipalInfo, type TokenInfo, scoped } from '../lib/api';
   import { link } from '../lib/router.svelte';
   import { ask, can, currentProject, envs, loadEnvs, loadProjects, projects, session, setMe, toast, toastError, toggleTheme, ui } from '../lib/state.svelte';
   import { ago, bytes, copy } from '../lib/util';
@@ -47,6 +47,39 @@
       reason = r;
     }
     patchEnv(name, { protected: prot, reason });
+  }
+
+  // ---------- network policy ----------
+  let netEdit = $state<{ env: Env; allow: string; deny: string; mtls: boolean; reason: string } | null>(null);
+
+  function openNet(e: Env) {
+    const p = e.network_policy;
+    netEdit = { env: e, allow: (p?.allow_cidrs ?? []).join('\n'), deny: (p?.deny_cidrs ?? []).join('\n'), mtls: !!p?.require_mtls, reason: '' };
+  }
+
+  function netSummary(e: Env) {
+    const p = e.network_policy;
+    if (!p || (!p.allow_cidrs?.length && !p.deny_cidrs?.length && !p.require_mtls)) return 'anywhere';
+    const parts = [];
+    if (p.allow_cidrs?.length) parts.push(`${p.allow_cidrs.length} allowed range${p.allow_cidrs.length === 1 ? '' : 's'}`);
+    if (p.deny_cidrs?.length) parts.push(`${p.deny_cidrs.length} denied`);
+    if (p.require_mtls) parts.push('mTLS only');
+    return parts.join(' · ');
+  }
+
+  async function saveNet(ev: Event) {
+    ev.preventDefault();
+    if (!netEdit) return;
+    const lines = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
+    try {
+      await api.patch(`/v1/envs/${enc(netEdit.env.name)}`, {
+        network_policy: { allow_cidrs: lines(netEdit.allow), deny_cidrs: lines(netEdit.deny), require_mtls: netEdit.mtls },
+        reason: netEdit.reason,
+      });
+      toast(`Network policy of ${netEdit.env.name} saved`);
+      netEdit = null;
+      await loadEnvs();
+    } catch (err) { toastError(err); }
   }
 
   async function renameEnv(name: string) {
@@ -222,7 +255,7 @@
     <p class="faint small">Environments of <b>{currentProject()?.title ?? projects.current}</b>. Every project has its own; switch projects in the sidebar.</p>
     <div class="card flush">
       <table class="t">
-        <thead><tr><th></th><th>Name</th><th>Color</th><th>Protected</th><th>Contents</th><th></th></tr></thead>
+        <thead><tr><th></th><th>Name</th><th>Color</th><th>Protected</th><th>Reachable from</th><th>Contents</th><th></th></tr></thead>
         <tbody>
           {#each envs.list as e, i (e.id)}
             <tr>
@@ -235,6 +268,10 @@
               <td><span class="row"><span class="dot" style="background:{e.color || 'var(--text-3)'}"></span><b>{e.name}</b></span></td>
               <td><input type="color" value={e.color || '#888888'} disabled={!can('admin')} onchange={(ev) => patchEnv(e.name, { color: ev.currentTarget.value })} /></td>
               <td><label class="check"><input type="checkbox" checked={e.protected} disabled={!can('admin')} onchange={(ev) => toggleProtected(e.name, ev.currentTarget.checked)} /> {e.protected ? 'reason required' : 'no'}</label></td>
+              <td>
+                {#if can('admin')}<button class="btn ghost sm" onclick={() => openNet(e)}><Icon name="lock" size={12} /> {netSummary(e)}</button>
+                {:else}<span class="faint small">{netSummary(e)}</span>{/if}
+              </td>
               <td class="faint small">{e.configs} config{e.configs === 1 ? '' : 's'} · {e.collections} collection{e.collections === 1 ? '' : 's'}</td>
               <td style="text-align:right" class="nowrap">
                 {#if can('admin')}
@@ -255,7 +292,7 @@
         <label class="check"><input type="checkbox" bind:checked={newEnv.protected} /> Protected</label>
         <button class="btn primary"><Icon name="plus" /> Create</button>
       </form>
-      <p class="faint small">Protected environments require a reason for every change; it is recorded in the audit log. IP allow-lists per environment come in milestone 3.</p>
+      <p class="faint small">Protected environments require a reason for every change; it is recorded in the audit log. "Reachable from" limits which addresses (and whether only mTLS clients) can read or change an environment's configs and collections.</p>
     {/if}
 
   {:else if tab === 'access'}
@@ -273,7 +310,7 @@
               {#each services as p (p.id)}
                 <tr>
                   <td><Icon name="bot" size={14} /> <b>{p.name}</b> {#if p.disabled}<span class="badge err">disabled</span>{/if}</td>
-                  <td>{#each p.bindings as b}<span class="badge">{b.role} @ <code>{b.scope}</code></span> {/each}</td>
+                  <td>{#each p.bindings as b}<span class="badge">{b.role} @ <code>{b.scope}</code></span> {/each}{#each p.group_bindings ?? [] as b}<span class="badge info" title="From the sign-in provider's groups ({(p.groups ?? []).join(', ')}); refreshed at every sign-in">{b.role} @ <code>{b.scope}</code> · group</span> {/each}{#if p.oidc}<span class="badge" title="Signs in through single sign-on">SSO</span>{/if}</td>
                   <td class="faint">{tokens.filter((t) => t.principal_id === p.id).length}</td>
                   <td class="nowrap" style="text-align:right">
                     <button class="btn sm" onclick={() => openTok(p.id, `${p.name}-token`)}><Icon name="key" size={13} /> New token</button>
@@ -330,7 +367,7 @@
               {#each users as p (p.id)}
                 <tr>
                   <td><Icon name="user" size={14} /> <b>{p.name}</b> {#if p.id === session.me?.principal.id}<span class="badge accent">you</span>{/if} {#if p.disabled}<span class="badge err">disabled</span>{/if}</td>
-                  <td>{#each p.bindings as b}<span class="badge">{b.role} @ <code>{b.scope}</code></span> {/each}</td>
+                  <td>{#each p.bindings as b}<span class="badge">{b.role} @ <code>{b.scope}</code></span> {/each}{#each p.group_bindings ?? [] as b}<span class="badge info" title="From the sign-in provider's groups ({(p.groups ?? []).join(', ')}); refreshed at every sign-in">{b.role} @ <code>{b.scope}</code> · group</span> {/each}{#if p.oidc}<span class="badge" title="Signs in through single sign-on">SSO</span>{/if}</td>
                   <td style="text-align:right" class="nowrap">
                     {#if p.id !== session.me?.principal.id}
                       <button class="btn sm" onclick={() => togglePrincipal(p)}>{p.disabled ? 'Enable' : 'Disable'}</button>
@@ -499,5 +536,29 @@
     <h3 style="margin-top:16px">Example</h3>
     <pre class="code-block">{example}</pre>
     {#snippet footer()}<button class="btn primary" onclick={() => (issued = null)}>Done</button>{/snippet}
+  </Modal>
+{/if}
+
+{#if netEdit}
+  {@const ne = netEdit}
+  <Modal title={`Who can reach ${ne.env.name}`} onclose={() => (netEdit = null)} width={560}>
+    <form id="netform" style="display:grid;gap:12px" onsubmit={saveNet}>
+      <label class="field">Allowed addresses <span class="hint">one IP or CIDR per line, e.g. 10.0.1.0/24. Empty: any address</span>
+        <textarea class="input mono" rows="4" bind:value={ne.allow} placeholder="10.0.1.0/24&#10;203.0.113.7"></textarea>
+      </label>
+      <label class="field">Denied addresses <span class="hint">always refused, even when also allowed</span>
+        <textarea class="input mono" rows="2" bind:value={ne.deny}></textarea>
+      </label>
+      <label class="check"><input type="checkbox" bind:checked={ne.mtls} /> Only clients with a CECI client certificate (mTLS)</label>
+      {#if ne.allow.trim() && !ne.mtls}<p class="hint">An IP address is a weak identity. For production, also require mTLS.</p>{/if}
+      {#if ne.env.protected}
+        <label class="field">Reason <span class="hint">{ne.env.name} is protected</span><input class="input" bind:value={ne.reason} required /></label>
+      {/if}
+      <p class="faint small">Refused requests get 403 and are recorded in the audit log as <code>ip_denied</code>. Editing this policy is always possible, so you cannot lock yourself out.</p>
+    </form>
+    {#snippet footer()}
+      <button class="btn" onclick={() => (netEdit = null)}>Cancel</button>
+      <button class="btn primary" type="submit" form="netform">Save</button>
+    {/snippet}
   </Modal>
 {/if}

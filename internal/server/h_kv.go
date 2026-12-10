@@ -21,6 +21,7 @@ import (
 	"ceci/internal/audit"
 	"ceci/internal/auth"
 	"ceci/internal/config"
+	"ceci/internal/policy"
 	"ceci/internal/store"
 )
 
@@ -47,21 +48,30 @@ type Collection struct {
 	Description string `json:"description"`
 	CreatedAt   int64  `json:"created_at"`
 	Keys        int64  `json:"keys"`
+	// RLS is the collection's row-level security policy (null when off).
+	RLS *policy.RLS `json:"rls"`
 
 	defaultTTL, maxTTL time.Duration
 }
 
 const collSelect = `SELECT c.id, c.env_id, p.name, e.name, c.name, c.mode, c.default_ttl, c.max_ttl, c.value_type, c.encrypted,
-	c.audit_reads, c.description, c.created_at,
+	c.audit_reads, c.description, c.created_at, c.rls_policy,
 	(SELECT COUNT(*) FROM kv k WHERE k.coll_id = c.id AND (k.expires_at IS NULL OR k.expires_at > ?))
 	FROM collections c JOIN environments e ON e.id = c.env_id JOIN projects p ON p.id = e.project_id`
 
 func scanColl(sc interface{ Scan(...any) error }) (*Collection, error) {
 	c := &Collection{}
 	var dt, mt int64
+	var rls string
 	if err := sc.Scan(&c.ID, &c.EnvID, &c.Project, &c.Env, &c.Name, &c.Mode, &dt, &mt, &c.ValueType, &c.Encrypted, &c.AuditReads,
-		&c.Description, &c.CreatedAt, &c.Keys); err != nil {
+		&c.Description, &c.CreatedAt, &rls, &c.Keys); err != nil {
 		return nil, err
+	}
+	if rls != "" {
+		p := &policy.RLS{}
+		if json.Unmarshal([]byte(rls), p) == nil && !p.Empty() {
+			c.RLS = p
+		}
 	}
 	c.defaultTTL, c.maxTTL = time.Duration(dt)*time.Millisecond, time.Duration(mt)*time.Millisecond
 	c.DefaultTTL, c.MaxTTL = config.FormatDuration(c.defaultTTL), config.FormatDuration(c.maxTTL)
@@ -84,13 +94,17 @@ func (s *Server) listColls(r *http.Request, where string, args ...any) ([]*Colle
 	}
 	defer rows.Close()
 	p := principal(r)
+	pols, err := s.netPolicies(r.Context())
+	if err != nil {
+		return nil, err
+	}
 	out := []*Collection{}
 	for rows.Next() {
 		c, err := scanColl(rows)
 		if err != nil {
 			return nil, err
 		}
-		if p.Can(auth.PermRead, collResource(c.Project, c.Env, c.Name)) {
+		if p.Can(auth.PermRead, collResource(c.Project, c.Env, c.Name)) && envReachable(r, pols, c.Project, c.Env) {
 			out = append(out, c)
 		}
 	}
@@ -135,14 +149,27 @@ func (s *Server) handleGetCollection(w http.ResponseWriter, r *http.Request) {
 }
 
 type collInput struct {
-	Name        string  `json:"name"`
-	Mode        string  `json:"mode"`
-	DefaultTTL  *string `json:"default_ttl"`
-	MaxTTL      *string `json:"max_ttl"`
-	ValueType   string  `json:"value_type"`
-	Encrypted   *bool   `json:"encrypted"`
-	AuditReads  *string `json:"audit_reads"`
-	Description *string `json:"description"`
+	Name        string      `json:"name"`
+	Mode        string      `json:"mode"`
+	DefaultTTL  *string     `json:"default_ttl"`
+	MaxTTL      *string     `json:"max_ttl"`
+	ValueType   string      `json:"value_type"`
+	Encrypted   *bool       `json:"encrypted"`
+	AuditReads  *string     `json:"audit_reads"`
+	Description *string     `json:"description"`
+	RLS         *policy.RLS `json:"rls"`
+}
+
+// rlsJSON validates a policy and returns what to store ("" when off).
+func rlsJSON(p *policy.RLS) (string, error) {
+	if p.Empty() {
+		return "", nil
+	}
+	if err := p.Validate(); err != nil {
+		return "", errStatus(400, "row-level security: %v", err)
+	}
+	b, _ := json.Marshal(p)
+	return string(b), nil
 }
 
 func validateTTLs(mode string, def, max time.Duration) error {
@@ -232,6 +259,11 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 	if in.Description != nil {
 		desc = *in.Description
 	}
+	rls, err := rlsJSON(in.RLS)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	var out *Collection
 	err = s.st.Tx(r.Context(), func(tx *store.Tx) error {
 		env, err := getEnv(r.Context(), tx, pj, envName)
@@ -239,8 +271,8 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 			return err
 		}
 		_, err = tx.ExecContext(r.Context(), `INSERT INTO collections(env_id, name, mode, default_ttl, max_ttl, value_type,
-			encrypted, audit_reads, description, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-			env.ID, in.Name, in.Mode, def.Milliseconds(), max.Milliseconds(), in.ValueType, enc, ar, desc, store.Now())
+			encrypted, audit_reads, description, rls_policy, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			env.ID, in.Name, in.Mode, def.Milliseconds(), max.Milliseconds(), in.ValueType, enc, ar, desc, rls, store.Now())
 		if err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
 				return errStatus(409, "collection %s already exists in %s", in.Name, envName)
@@ -252,7 +284,7 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 		}
 		e := s.ev(r, "collection.create", res, envName)
 		e.Detail = map[string]any{"mode": in.Mode, "default_ttl": out.DefaultTTL, "max_ttl": out.MaxTTL,
-			"value_type": in.ValueType, "encrypted": enc}
+			"value_type": in.ValueType, "encrypted": enc, "rls": out.RLS}
 		return s.audit.LogTx(r.Context(), tx, e)
 	})
 	if err != nil {
@@ -312,8 +344,15 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 			desc = *in.Description
 			changes["description"] = desc
 		}
+		rls, _ := rlsJSON(c.RLS)
+		if in.RLS != nil {
+			if rls, err = rlsJSON(in.RLS); err != nil {
+				return err
+			}
+			changes["rls"] = in.RLS
+		}
 		if _, err := tx.ExecContext(r.Context(), `UPDATE collections SET default_ttl = ?, max_ttl = ?, audit_reads = ?,
-			description = ? WHERE id = ?`, def.Milliseconds(), max.Milliseconds(), ar, desc, c.ID); err != nil {
+			description = ?, rls_policy = ? WHERE id = ?`, def.Milliseconds(), max.Milliseconds(), ar, desc, rls, c.ID); err != nil {
 			return err
 		}
 		if out, err = getColl(r.Context(), tx, pj, envName, name); err != nil {
@@ -415,24 +454,86 @@ func rowAllowed(p *auth.Principal, c *Collection, it *itemRow) bool {
 	return (p != nil && it.ownerID.Valid && it.ownerID.Int64 == p.ID) || kvAdmin(p, c)
 }
 
-// denyRow records a refused access to a private row. Reads and deletes answer
-// 404, so a private key is invisible to everyone but its owner and admins.
-func (s *Server) denyRow(r *http.Request, c *Collection, action, key string) {
+// rowCheck decides one KV operation on one row: private rows first, then the
+// collection's row-level security policy. It returns "" when allowed, or why
+// not. action is read, create, write or delete; it is nil for a new key;
+// labels are the labels the request writes (nil when it writes none).
+func (s *Server) rowCheck(r *http.Request, c *Collection, action string, it *itemRow, key string, labels map[string]string) string {
+	p := principal(r)
+	if it != nil && !rowAllowed(p, c, it) {
+		return "private key: only its owner and admins"
+	}
+	if c.RLS.Empty() || c.RLS.Expr(action) == "" {
+		return ""
+	}
+	ok, err := c.RLS.Eval(action, s.rlsInput(r, c, action, p, it, key, labels))
+	if err != nil {
+		return fmt.Sprintf("row-level security: the %s policy failed (%v)", action, err)
+	}
+	if !ok {
+		return fmt.Sprintf("row-level security: the %s policy does not allow it", action)
+	}
+	return ""
+}
+
+// rlsInput is what a policy sees. See package policy for the fields.
+func (s *Server) rlsInput(r *http.Request, c *Collection, action string, p *auth.Principal, it *itemRow, key string, labels map[string]string) policy.Input {
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	pr := map[string]any{"id": int64(0), "name": "", "kind": "", "groups": []string{}, "roles": []string{}, "admin": false}
+	if p != nil {
+		groups := p.Groups
+		if groups == nil {
+			groups = []string{}
+		}
+		pr = map[string]any{"id": p.ID, "name": p.Name, "kind": p.Kind, "groups": groups,
+			"roles": p.RolesOn(collResource(c.Project, c.Env, c.Name)), "admin": kvAdmin(p, c)}
+	}
+	now := store.Now()
+	var row map[string]any
+	if it == nil { // a key that does not exist yet: the row as it would be created
+		row = map[string]any{"key": key, "owner": pr["id"], "owner_name": pr["name"], "labels": labels, "access": accessShared,
+			"created_at": now, "updated_at": now, "expires_at": int64(0)}
+	} else {
+		owner := int64(0)
+		if it.ownerID.Valid {
+			owner = it.ownerID.Int64
+		}
+		exp := int64(0)
+		if it.ExpiresAt != nil {
+			exp = *it.ExpiresAt
+		}
+		rl := it.Labels
+		if rl == nil {
+			rl = map[string]string{}
+		}
+		row = map[string]any{"key": it.Key, "owner": owner, "owner_name": it.Owner, "labels": rl, "access": it.Access,
+			"created_at": it.CreatedAt, "updated_at": it.UpdatedAt, "expires_at": exp}
+	}
+	req := map[string]any{"ip": info(r).IP, "project": c.Project, "env": c.Env, "collection": c.Name,
+		"action": action, "labels": labels}
+	return policy.Input{Principal: pr, Row: row, Request: req, Now: now}
+}
+
+// denyRow records a refused row access. Reads and deletes answer 404, so a
+// row the caller may not see does not exist from its point of view.
+func (s *Server) denyRow(r *http.Request, c *Collection, action, key, why string) {
 	e := s.ev(r, action, keyResource(c.Project, c.Env, c.Name, key), c.Env)
-	e.Outcome, e.Reason = audit.OutcomeDeny, "private key: only its owner and admins"
+	e.Outcome, e.Reason = audit.OutcomeDeny, why
 	s.audit.Log(r.Context(), e)
 }
 
-func errPrivate(key string) error {
-	return &httpError{status: 403, msg: fmt.Sprintf("key %q is private: only its owner and admins can change it", key), privateKey: key}
+func errRowDenied(key, why string) error {
+	return &httpError{status: 403, msg: fmt.Sprintf("key %q: %s", key, why), deniedKey: key, deniedWhy: why}
 }
 
-// auditPrivate logs a write refused inside a transaction (the transaction
+// auditDenied logs a write refused inside a transaction (the transaction
 // rolled back, and SQLite has one writer, so it is logged afterwards).
-func (s *Server) auditPrivate(r *http.Request, c *Collection, action string, err error) {
+func (s *Server) auditDenied(r *http.Request, c *Collection, action string, err error) {
 	var he *httpError
-	if errors.As(err, &he) && he.privateKey != "" {
-		s.denyRow(r, c, action, he.privateKey)
+	if errors.As(err, &he) && he.deniedKey != "" {
+		s.denyRow(r, c, action, he.deniedKey, he.deniedWhy)
 	}
 }
 
@@ -664,10 +765,6 @@ func (s *Server) handleKVList(w http.ResponseWriter, r *http.Request) {
 		sqlq += " AND k.key >= ? AND substr(k.key, 1, ?) = ?"
 		args = append(args, pfx, utf8.RuneCountInString(pfx), pfx)
 	}
-	if cur := q.Get("cursor"); cur != "" {
-		sqlq += " AND k.key > ?"
-		args = append(args, cur)
-	}
 	for _, l := range q["label"] {
 		k, v, ok := strings.Cut(l, "=")
 		if !ok || !labelKeyRe.MatchString(k) {
@@ -677,33 +774,67 @@ func (s *Server) handleKVList(w http.ResponseWriter, r *http.Request) {
 		sqlq += ` AND json_extract(k.labels, '$."` + k + `"') = ?`
 		args = append(args, v)
 	}
-	sqlq += " ORDER BY k.key LIMIT ?"
-	args = append(args, limit+1)
-	rows, err := s.st.R.QueryContext(r.Context(), sqlq, args...)
-	if err != nil {
-		s.fail(w, r, err)
-		return
+	// Fetch in batches after the cursor. With a read policy, rows it refuses
+	// are skipped and the next batch fills the page; at most maxScan rows are
+	// looked at per request, then next_cursor continues from there.
+	const maxScan = 5000
+	filter := c.RLS.Expr("read") != ""
+	batch := limit + 1
+	if filter {
+		batch = 200
 	}
-	defer rows.Close()
+	cursor := q.Get("cursor")
 	items := []Item{}
-	for rows.Next() {
-		it, err := scanItem(rows)
+	scanned, lastSeen, more := 0, "", true
+	for more && len(items) <= limit && scanned < maxScan {
+		bq, bargs := sqlq, append([]any{}, args...)
+		if cursor != "" {
+			bq += " AND k.key > ?"
+			bargs = append(bargs, cursor)
+		}
+		bq += " ORDER BY k.key LIMIT ?"
+		bargs = append(bargs, batch)
+		rows, err := s.st.R.QueryContext(r.Context(), bq, bargs...)
 		if err != nil {
 			s.fail(w, r, err)
 			return
 		}
-		if withValues {
-			if it.Value, err = s.decodeValue(c, it); err != nil {
+		n := 0
+		for rows.Next() {
+			it, err := scanItem(rows)
+			if err != nil {
+				rows.Close()
 				s.fail(w, r, err)
 				return
 			}
+			n++
+			scanned++
+			cursor, lastSeen = it.Key, it.Key
+			if filter && s.rowCheck(r, c, "read", it, it.Key, nil) != "" {
+				continue
+			}
+			if len(items) > limit {
+				continue // one extra is enough to know there is a next page
+			}
+			if withValues {
+				if it.Value, err = s.decodeValue(c, it); err != nil {
+					rows.Close()
+					s.fail(w, r, err)
+					return
+				}
+			}
+			items = append(items, it.Item)
 		}
-		items = append(items, it.Item)
+		rows.Close()
+		more = n == batch
 	}
 	next := ""
-	if len(items) > limit {
+	switch {
+	case len(items) > limit:
 		items = items[:limit]
 		next = items[limit-1].Key
+	case more && scanned >= maxScan:
+		next = lastSeen // stopped scanning; continue after the last row looked at
 	}
 	if withValues {
 		s.readEvent(r, c, "kv.list", collResource(c.Project, c.Env, c.Name), map[string]any{"returned": len(items)})
@@ -722,9 +853,11 @@ func (s *Server) handleKVGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res := keyResource(c.Project, c.Env, c.Name, key)
-	if it != nil && !rowAllowed(principal(r), c, it) {
-		s.denyRow(r, c, "kv.get", key)
-		it = nil
+	if it != nil {
+		if why := s.rowCheck(r, c, "read", it, key, nil); why != "" {
+			s.denyRow(r, c, "kv.get", key, why)
+			it = nil
+		}
 	}
 	if it == nil {
 		problem(w, 404, "key not found")
@@ -756,13 +889,22 @@ type kvWrite struct {
 }
 
 // applyPut writes one key inside tx. replace=true for PUT semantics.
-func (s *Server) applyPut(ctx context.Context, tx *store.Tx, c *Collection, key string, in kvWrite, p *auth.Principal, replace bool) (*itemRow, bool, error) {
+func (s *Server) applyPut(r *http.Request, tx *store.Tx, c *Collection, key string, in kvWrite, replace bool) (*itemRow, bool, error) {
+	ctx, p := r.Context(), principal(r)
 	cur, err := getItem(ctx, tx, c.ID, key)
 	if err != nil {
 		return nil, false, err
 	}
-	if cur != nil && !rowAllowed(p, c, cur) {
-		return nil, false, errPrivate(key)
+	var newLabels map[string]string
+	if in.Labels != nil {
+		newLabels = *in.Labels
+	}
+	action := "write"
+	if cur == nil {
+		action = "create"
+	}
+	if why := s.rowCheck(r, c, action, cur, key, newLabels); why != "" {
+		return nil, false, errRowDenied(key, why)
 	}
 	access := accessShared
 	if cur != nil {
@@ -886,7 +1028,7 @@ func (s *Server) writeKV(w http.ResponseWriter, r *http.Request, replace bool) {
 	var created bool
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
 		var err error
-		it, created, err = s.applyPut(r.Context(), tx, c, key, in, principal(r), replace)
+		it, created, err = s.applyPut(r, tx, c, key, in, replace)
 		if err != nil {
 			return err
 		}
@@ -902,7 +1044,7 @@ func (s *Server) writeKV(w http.ResponseWriter, r *http.Request, replace bool) {
 		return s.audit.LogTx(r.Context(), tx, e)
 	})
 	if err != nil {
-		s.auditPrivate(r, c, "kv.write", err)
+		s.auditDenied(r, c, "kv.write", err)
 		s.fail(w, r, err)
 		return
 	}
@@ -932,14 +1074,16 @@ func (s *Server) handleKVDelete(w http.ResponseWriter, r *http.Request) {
 		ifRev = &rev
 	}
 	res := keyResource(c.Project, c.Env, c.Name, key)
-	hidden := false
+	hidden := ""
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
 		cur, err := getItem(r.Context(), tx, c.ID, key)
 		if err != nil {
 			return err
 		}
-		if cur != nil && !rowAllowed(principal(r), c, cur) {
-			hidden, cur = true, nil // logged after the transaction (one writer at a time)
+		if cur != nil {
+			if why := s.rowCheck(r, c, "delete", cur, key, nil); why != "" {
+				hidden, cur = why, nil // logged after the transaction (one writer at a time)
+			}
 		}
 		if cur == nil {
 			return errStatus(404, "key not found")
@@ -957,8 +1101,8 @@ func (s *Server) handleKVDelete(w http.ResponseWriter, r *http.Request) {
 		e.Detail["rev"] = cur.Rev
 		return s.audit.LogTx(r.Context(), tx, e)
 	})
-	if hidden {
-		s.denyRow(r, c, "kv.delete", key)
+	if hidden != "" {
+		s.denyRow(r, c, "kv.delete", key, hidden)
 	}
 	if err != nil {
 		s.fail(w, r, err)
@@ -999,8 +1143,10 @@ func (s *Server) handleKVIncr(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		var n int64
-		if cur != nil && !rowAllowed(principal(r), c, cur) {
-			return errPrivate(key)
+		if cur != nil { // incr returns the value, so it needs read as well as write
+			if why := s.rowCheck(r, c, "read", cur, key, nil); why != "" {
+				return errRowDenied(key, why)
+			}
 		}
 		if cur != nil {
 			v, err := s.decodeValue(c, cur)
@@ -1025,7 +1171,7 @@ func (s *Server) handleKVIncr(w http.ResponseWriter, r *http.Request) {
 		} else {
 			raw, _ = json.Marshal(strconv.FormatInt(newVal, 10))
 		}
-		it, _, err = s.applyPut(r.Context(), tx, c, key, kvWrite{Value: raw, TTL: in.TTL}, principal(r), false)
+		it, _, err = s.applyPut(r, tx, c, key, kvWrite{Value: raw, TTL: in.TTL}, false)
 		if err != nil {
 			return err
 		}
@@ -1037,7 +1183,7 @@ func (s *Server) handleKVIncr(w http.ResponseWriter, r *http.Request) {
 		return s.audit.LogTx(r.Context(), tx, e)
 	})
 	if err != nil {
-		s.auditPrivate(r, c, "kv.incr", err)
+		s.auditDenied(r, c, "kv.incr", err)
 		s.fail(w, r, err)
 		return
 	}
@@ -1079,7 +1225,7 @@ func (s *Server) handleKVBatch(w http.ResponseWriter, r *http.Request) {
 			keys = append(keys, op.Key)
 			switch op.Op {
 			case "put", "":
-				it, _, err := s.applyPut(r.Context(), tx, c, op.Key, op, p, true)
+				it, _, err := s.applyPut(r, tx, c, op.Key, op, true)
 				if err != nil {
 					return fmt.Errorf("op %d: %w", i, err)
 				}
@@ -1089,8 +1235,10 @@ func (s *Server) handleKVBatch(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					return err
 				}
-				if cur != nil && !rowAllowed(p, c, cur) {
-					return fmt.Errorf("op %d: %w", i, errPrivate(op.Key))
+				if cur != nil {
+					if why := s.rowCheck(r, c, "delete", cur, op.Key, nil); why != "" {
+						return fmt.Errorf("op %d: %w", i, errRowDenied(op.Key, why))
+					}
 				}
 				if op.IfRev != nil && (cur == nil || cur.Rev != *op.IfRev) {
 					return errStatus(412, "op %d: precondition failed for key %q", i, op.Key)
@@ -1111,7 +1259,7 @@ func (s *Server) handleKVBatch(w http.ResponseWriter, r *http.Request) {
 		return s.audit.LogTx(r.Context(), tx, e)
 	})
 	if err != nil {
-		s.auditPrivate(r, c, "kv.batch", err)
+		s.auditDenied(r, c, "kv.batch", err)
 		var he *httpError
 		if errors.As(err, &he) {
 			problem(w, he.status, err.Error())
@@ -1153,4 +1301,75 @@ func (s *Server) runSweeper(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// handleRLSTest evaluates a policy (the one sent, or the collection's) for a
+// principal and a key, without changing anything. Admins only.
+func (s *Server) handleRLSTest(w http.ResponseWriter, r *http.Request) {
+	pj, envName, name := project(r), chi.URLParam(r, "env"), chi.URLParam(r, "coll")
+	if !s.authorize(w, r, auth.PermAdmin, collResource(pj, envName, name), envName) {
+		return
+	}
+	var in struct {
+		Policy    *policy.RLS       `json:"policy"`
+		Action    string            `json:"action"`
+		Principal string            `json:"principal"`
+		Key       string            `json:"key"`
+		Labels    map[string]string `json:"labels"`
+	}
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	switch in.Action {
+	case "read", "create", "write", "delete":
+	default:
+		problem(w, 400, "action must be read, create, write or delete")
+		return
+	}
+	if in.Key == "" {
+		problem(w, 400, "key is required")
+		return
+	}
+	c, err := getColl(r.Context(), s.st.R, pj, envName, name)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	pol := c.RLS
+	if in.Policy != nil {
+		if err := in.Policy.Validate(); err != nil {
+			writeJSON(w, 200, map[string]any{"allowed": false, "error": err.Error()})
+			return
+		}
+		pol = in.Policy
+	}
+	who := principal(r)
+	if in.Principal != "" {
+		if who, err = s.auth.PrincipalByName(r.Context(), s.st.R, in.Principal); err != nil {
+			problem(w, 404, fmt.Sprintf("principal %q not found", in.Principal))
+			return
+		}
+	}
+	it, err := getItem(r.Context(), s.st.R, c.ID, in.Key)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	out := map[string]any{"row_exists": it != nil, "principal": who.Name, "expression": pol.Expr(in.Action)}
+	if it == nil && in.Action != "create" {
+		out["note"] = "the key does not exist, so the policy sees it as it would be created"
+	}
+	if it != nil && in.Action == "create" {
+		out["note"] = "the key exists, so a write would use the write policy"
+	}
+	ok, err := pol.Eval(in.Action, s.rlsInput(r, c, in.Action, who, it, in.Key, in.Labels))
+	out["allowed"] = ok
+	if err != nil {
+		out["error"] = err.Error()
+	}
+	if it != nil && !rowAllowed(who, c, it) {
+		out["allowed"], out["note"] = false, "the key is private: only its owner and admins, whatever the policy says"
+	}
+	writeJSON(w, 200, out)
 }
