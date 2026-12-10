@@ -19,6 +19,7 @@ func TestValidate(t *testing.T) {
 	bad := []func(*Options){
 		func(o *Options) { o.OS = "plan9" },
 		func(o *Options) { o.OS, o.Runner = "windows", RunSystemd },
+		func(o *Options) { o.OS, o.Runner = "linux", RunWinService },
 		func(o *Options) { o.Host = "my-pc" },
 		func(o *Options) { o.MTLSPort = o.Port },
 		func(o *Options) { o.Projects = []string{"shop"} }, // not pre-filled
@@ -84,6 +85,37 @@ func TestRender(t *testing.T) {
 	}
 	if strings.Contains(string(f["start.sh"]), "\r") {
 		t.Error("start.sh must use LF line endings")
+	}
+	if !strings.Contains(string(f["check.sh"]), "runuser -u ceci") {
+		t.Error("systemd check.sh should check as the ceci user")
+	}
+
+	svc := Defaults()
+	svc.OS, svc.Arch, svc.Runner = "windows", "arm64", RunWinService
+	if err := svc.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	f, err = Render(&svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"install-service.bat", "remove-service.bat", "check.bat", "start.bat"} {
+		b, ok := f[name]
+		if !ok {
+			t.Fatalf("Windows service release lacks %s", name)
+		}
+		if strings.Count(string(b), "\n") != strings.Count(string(b), "\r\n") {
+			t.Errorf("%s must use CRLF line endings", name)
+		}
+	}
+	if inst := string(f["install-service.bat"]); !strings.Contains(inst, "service install --config") || !strings.Contains(inst, "initial-admin-password") {
+		t.Errorf("install-service.bat:\n%s", inst)
+	}
+	if !strings.Contains(string(f["START-HERE.txt"]), "install-service.bat") {
+		t.Error("START-HERE should explain install-service.bat")
+	}
+	if _, ok := f["check.sh"]; ok {
+		t.Error("Windows release should not have check.sh")
 	}
 }
 

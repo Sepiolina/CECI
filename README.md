@@ -170,8 +170,10 @@ or on first start), shows a summary, builds the zip and offers to test it. The z
 | `ceci` / `ceci.exe` | the program |
 | `START-HERE.txt` | five simple steps for whoever unpacks it |
 | `start.sh` or `start.bat` + `start.ps1` | double-click / run to start |
+| `check.bat` or `check.sh` | runs `ceci doctor`: checks everything and says what to fix |
 | `ecosystem.config.js` | when pm2 was chosen (`pm2 start ecosystem.config.js`) |
-| `ceci.service` + `install-service.sh` | when systemd was chosen |
+| `ceci.service` + `install-service.sh` | when systemd was chosen (Linux) |
+| `install-service.bat` + `remove-service.bat` | when the Windows service was chosen: double-click, click Yes |
 | `ceci.yaml`, `.env` | settings (address, ports, HTTPS) |
 | `certs/`, `data/` | prefilled mode only: CA, app certificates, database and master key |
 | `release.json`, `SHA256SUMS` | what was built, and file checksums |
@@ -188,9 +190,41 @@ bin/cecipack build --target windows/amd64 --runner pm2 --host 0.0.0.0 --address 
 CECIPACK_PASSWORD='long-password' bin/cecipack build --target linux/amd64 --runner systemd \
   --prefilled --project shop --app shop-api:shop:prod --test
 bin/cecipack test release/CECI.zip   # unpack, check, start it, sign in, try a config, a token and mTLS
+bin/cecipack doctor                  # can this computer make releases? (Go, Node.js, git, folders)
 ```
 
 The last answers are saved in `release/cecipack.yaml` and offered on the next run.
+
+### Something wrong? `ceci doctor`
+
+`ceci doctor` (or `check.bat` / `check.sh` in a release) checks the settings, data folder, master
+key, database, audit log, sign-in, certificates and ports, and says in plain words what to fix.
+It never creates anything, works while CECI is running, and exits with 1 when there is a problem.
+
+```
+  ✓ Settings         ceci.yaml
+  ✓ Master key       data/master.key
+  ✓ Database         data/ceci.db (schema 3, 0.2 MB)
+  ! First password   data/initial-admin-password still exists
+      → sign in, change the password, then delete this file
+  ✗ Web address      port 8080 is used by another program
+      → stop that program, or pick another port in ceci.yaml (listen / mtls_listen) or .env (CECI_LISTEN)
+```
+
+### Windows service
+
+`ceci service install|start|stop|status|remove` runs CECI as a Windows service that starts with
+the computer, restarts after a crash and logs to `ceci.log` next to `ceci.yaml`. It needs an
+administrator window; `install-service.bat` asks Windows for that by itself. The service runs as
+LocalSystem by default (`--account` picks another account, which then needs write access to the
+CECI folder). Running `install` again updates the service.
+
+### CI and published releases
+
+`.github/workflows/ci.yml` runs vet, the Go tests and a live release test on Linux and Windows, and
+on Windows also installs, checks and removes the real service. Pushing a `v*` tag runs
+`.github/workflows/release.yml`, which publishes `CECI-windows-{amd64,arm64}.zip`,
+`CECI-linux-{amd64,arm64}.zip` and `cecipack` binaries.
 
 ## Deploying
 
@@ -210,7 +244,9 @@ other hosts, set `mtls_listen: 0.0.0.0:8443`; set it to `off` to disable it.
 
 ```
 ceci init     [--data-dir DIR] [--admin NAME] [--password PW]
-ceci serve    [--config FILE]
+ceci serve    [--config FILE] [--env-file FILE]
+ceci doctor   [--config FILE] [--env-file FILE]
+ceci service  install|start|stop|status|remove      # Windows
 ceci admin    reset-password NAME
 ceci audit    verify | prune
 ceci backup   --out FILE

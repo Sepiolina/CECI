@@ -199,6 +199,17 @@ func Test(ctx context.Context, zipPath, secretsPath string, report Report) (*Tes
 		}
 	}
 
+	doc := exec.CommandContext(ctx, filepath.Join(dir, exe), "doctor", "--config", "ceci.yaml", "--env-file", ".env")
+	doc.Dir, doc.Env = dir, append(os.Environ(), "NO_COLOR=1")
+	out, err := doc.CombinedOutput()
+	if err == nil && !bytes.Contains(out, []byte("CECI is running at")) {
+		err = errors.New("doctor did not see the running CECI")
+	}
+	if err != nil {
+		err = fmt.Errorf("%v\n%s", err, out)
+	}
+	check("ceci doctor finds no problems", err, "")
+
 	var ver struct {
 		OK bool `json:"ok"`
 	}
@@ -392,15 +403,17 @@ func checkBinary(path, goos string) error {
 func checkLayout(dir string, info *releaseInfo) error {
 	need := []string{"ceci.yaml", ".env", "START-HERE.txt"}
 	if info.OS == "windows" {
-		need = append(need, "start.bat", "start.ps1")
+		need = append(need, "start.bat", "start.ps1", "check.bat")
 	} else {
-		need = append(need, "start.sh")
+		need = append(need, "start.sh", "check.sh")
 	}
 	switch info.Runner {
 	case RunPM2:
 		need = append(need, "ecosystem.config.js")
 	case RunSystemd:
 		need = append(need, "ceci.service", "install-service.sh")
+	case RunWinService:
+		need = append(need, "install-service.bat", "remove-service.bat")
 	}
 	var missing []string
 	for _, n := range need {

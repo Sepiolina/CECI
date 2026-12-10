@@ -46,7 +46,7 @@ func wizard(ctx context.Context) error {
 		answers = filepath.Join(root, "release", "cecipack.yaml")
 		o.Out = filepath.Join(root, "release", "CECI.zip")
 	}
-	if !environmentCheck(root, rootErr) {
+	if !environmentCheck(root, rootErr, false) {
 		return errors.New("fix the items marked ✗ above, then run cecipack again")
 	}
 
@@ -125,39 +125,6 @@ func wizard(ctx context.Context) error {
 	return nil
 }
 
-func environmentCheck(root string, rootErr error) bool {
-	ok := true
-	line := func(good bool, text, hint string) {
-		if good {
-			fmt.Println("  " + okMark + " " + text)
-			return
-		}
-		ok = false
-		fmt.Println("  " + errMark + " " + text + "  " + faint.Render(hint))
-	}
-	fmt.Println(bold.Render("Checking this computer"))
-	line(rootErr == nil, "CECI source folder", "run cecipack inside the CECI folder (the one with go.mod)")
-	if rootErr != nil {
-		fmt.Println()
-		return false
-	}
-	_, goErr := lookPath("go")
-	line(goErr == nil, "Go is installed", "get it from https://go.dev/dl")
-	_, distErr := os.Stat(filepath.Join(root, "internal", "webui", "dist", "index.html"))
-	if distErr == nil {
-		line(true, "Web app is built", "")
-	} else {
-		npm := "npm"
-		if runtime.GOOS == "windows" {
-			npm = "npm.cmd"
-		}
-		_, npmErr := lookPath(npm)
-		line(npmErr == nil, "Node.js is installed (to build the web app)", "get it from https://nodejs.org, or run `make web` once")
-	}
-	fmt.Println()
-	return ok
-}
-
 func askTarget(o *pack.Options) error {
 	cur := o.OS + "/" + o.Arch
 	var opts []huh.Option[string]
@@ -173,7 +140,7 @@ func askTarget(o *pack.Options) error {
 		return err
 	}
 	o.OS, o.Arch, _ = strings.Cut(cur, "/")
-	if o.Runner == pack.RunSystemd && o.OS != "linux" {
+	if (o.Runner == pack.RunSystemd && o.OS != "linux") || (o.Runner == pack.RunWinService && o.OS != "windows") {
 		o.Runner = pack.RunScript
 	}
 	return nil
@@ -185,8 +152,11 @@ func askRunner(o *pack.Options) error {
 		start = "Double-click start.bat"
 	}
 	opts := []huh.Option[string]{huh.NewOption("Start script: "+start+" (easiest)", pack.RunScript)}
-	if o.OS == "linux" {
+	switch o.OS {
+	case "linux":
 		opts = append(opts, huh.NewOption("systemd service: starts with the computer (best for servers)", pack.RunSystemd))
+	case "windows":
+		opts = append(opts, huh.NewOption("Windows service: runs in the background, starts with the computer", pack.RunWinService))
 	}
 	opts = append(opts, huh.NewOption("pm2: if you already run Node.js apps with pm2", pack.RunPM2))
 	return run(form(huh.NewGroup(huh.NewSelect[string]().Title("How should CECI keep running?").Options(opts...).Value(&o.Runner))))
@@ -494,6 +464,8 @@ func printNextSteps(o *pack.Options, res *pack.Result) {
 		start = "Start it:  pm2 start ecosystem.config.js  then  pm2 save"
 	case o.Runner == pack.RunSystemd:
 		start = "Install it:  sudo ./install-service.sh"
+	case o.Runner == pack.RunWinService:
+		start = "Double-click install-service.bat and click Yes"
 	case o.OS == "windows":
 		start = "Double-click start.bat"
 	default:
@@ -533,7 +505,7 @@ func targetName(o *pack.Options) string {
 }
 
 func runnerName(r string) string {
-	return map[string]string{pack.RunScript: "start script", pack.RunPM2: "pm2", pack.RunSystemd: "systemd service"}[r]
+	return map[string]string{pack.RunScript: "start script", pack.RunPM2: "pm2", pack.RunSystemd: "systemd service", pack.RunWinService: "Windows service"}[r]
 }
 
 func validPort(s string) error {

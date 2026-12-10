@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -221,7 +222,7 @@ func TestCertificates(t *testing.T) {
 			t.Errorf("missing %s: %v", f, err)
 		}
 	}
-	if st, _ := os.Stat(filepath.Join(outDir, "key.pem")); st.Mode().Perm() != 0o600 {
+	if st, _ := os.Stat(filepath.Join(outDir, "key.pem")); runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 { // Windows has no mode bits
 		t.Errorf("key mode %v", st.Mode().Perm())
 	}
 	before, _ := os.ReadFile(filepath.Join(outDir, "cert.pem"))

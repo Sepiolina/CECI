@@ -16,6 +16,11 @@ Apps (mTLS): {{.MTLSURL}}
 2. Install it as a service that starts with the computer:
      sudo ./install-service.sh
    (To just try it first:  ./start.sh  and press Ctrl+C to stop.)
+{{- else if eq .Runner "service"}}
+2. Double-click install-service.bat and click "Yes" when Windows asks.
+   CECI then runs in the background and starts with the computer.
+   (To just try it first: double-click start.bat; closing that window stops it.)
+   To remove the service later: double-click remove-service.bat.
 {{- else if eq .OS "windows"}}
 2. Double-click start.bat. Keep the window open while you use CECI.
    If Windows says "Windows protected your PC", click "More info" > "Run anyway",
@@ -37,7 +42,7 @@ Apps (mTLS): {{.MTLSURL}}
 {{- if .Seed}}
    The password is in CECI-secrets.txt, which was saved NEXT TO the zip (not inside it).
 {{- else}}
-   The password is created on the first start and written to:
+   The password is created on the first start{{if eq .Runner "service"}} (install-service.bat shows it){{end}} and written to:
      data{{.Sep}}initial-admin-password
    Delete that file after you have signed in (and changed the password if you like).
 {{- end}}
@@ -46,6 +51,7 @@ Apps (mTLS): {{.MTLSURL}}
 
 Good to know
 ------------
+- Something not working? {{if eq .OS "windows"}}Double-click check.bat{{else}}Run {{if eq .Runner "systemd"}}sudo {{end}}./check.sh{{end}}: it checks everything and says what to fix.
 - Back up the data folder. Without data{{.Sep}}master.key nothing in it can be read.
 {{- if eq .Host "0.0.0.0"}}
 - Other computers reach CECI on port {{.Port}}{{if .MTLSURL}} (and {{.MTLSPort}} for apps){{end}}: allow these ports in the firewall.

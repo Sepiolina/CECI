@@ -34,9 +34,10 @@ func files(o *Options) []outFile {
 		{"START-HERE.txt.tmpl", "START-HERE.txt", 0o644, win},
 	}
 	if win {
-		out = append(out, outFile{"start.bat.tmpl", "start.bat", 0o644, true}, outFile{"start.ps1.tmpl", "start.ps1", 0o644, true})
+		out = append(out, outFile{"start.bat.tmpl", "start.bat", 0o644, true}, outFile{"start.ps1.tmpl", "start.ps1", 0o644, true},
+			outFile{"check.bat.tmpl", "check.bat", 0o644, true})
 	} else {
-		out = append(out, outFile{"start.sh.tmpl", "start.sh", 0o755, false})
+		out = append(out, outFile{"start.sh.tmpl", "start.sh", 0o755, false}, outFile{"check.sh.tmpl", "check.sh", 0o755, false})
 	}
 	switch o.Runner {
 	case RunPM2:
@@ -44,6 +45,9 @@ func files(o *Options) []outFile {
 	case RunSystemd:
 		out = append(out, outFile{"ceci.service.tmpl", "ceci.service", 0o644, false},
 			outFile{"install-service.sh.tmpl", "install-service.sh", 0o755, false})
+	case RunWinService:
+		out = append(out, outFile{"install-service.bat.tmpl", "install-service.bat", 0o644, true},
+			outFile{"remove-service.bat.tmpl", "remove-service.bat", 0o644, true})
 	}
 	return out
 }

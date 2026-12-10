@@ -1,0 +1,12 @@
+#!/bin/sh
+# Checks this CECI and says what to fix.
+cd "$(dirname "$0")" || exit 1
+{{- if eq .Runner "systemd"}}
+# After install-service.sh the data belongs to the 'ceci' user, so check as that user.
+if id ceci >/dev/null 2>&1 && [ "$(stat -c %U data 2>/dev/null)" = ceci ] && [ "$(id -un)" != ceci ]; then
+  if [ "$(id -u)" = 0 ]; then exec runuser -u ceci -- ./ceci doctor --config ceci.yaml --env-file .env; fi
+  echo "The data folder belongs to the 'ceci' user. Run:  sudo $0"
+  exit 1
+fi
+{{- end}}
+exec ./ceci doctor --config ceci.yaml --env-file .env

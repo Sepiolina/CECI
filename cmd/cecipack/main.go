@@ -28,6 +28,7 @@ func usage() {
 		{"cecipack", "answer a few questions, get release/CECI.zip (start here)"},
 		{"cecipack build [flags]", "the same without questions (for scripts and CI)"},
 		{"cecipack test CECI.zip", "check a release; starts it if it was made for this computer"},
+		{"cecipack doctor", "check that this computer can make releases"},
 		{"cecipack version", "show the version"},
 	}))
 	fmt.Println()
@@ -55,6 +56,8 @@ func main() {
 		err = cmdBuild(ctx, args)
 	case "test":
 		err = cmdTest(ctx, args)
+	case "doctor", "check":
+		err = cmdDoctor()
 	case "version", "--version":
 		fmt.Println("cecipack", version)
 	case "help", "-h", "--help":
@@ -86,7 +89,7 @@ func cmdBuild(ctx context.Context, args []string) error {
 	from := fs.String("from", "", "start from saved answers (release/cecipack.yaml)")
 	o := pack.Defaults()
 	target := fs.String("target", "", "os/arch, e.g. windows/amd64, linux/arm64 (default: this computer)")
-	runner := fs.String("runner", "", "script | pm2 | systemd")
+	runner := fs.String("runner", "", "script | pm2 | systemd (Linux) | service (Windows)")
 	host := fs.String("host", "", "127.0.0.1 (this computer only) or 0.0.0.0 (others too)")
 	addr := fs.String("address", "", "name or IP others use to reach CECI")
 	port := fs.Int("port", 0, "web app port (default 8080)")

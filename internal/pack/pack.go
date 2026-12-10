@@ -28,6 +28,8 @@ const (
 	RunScript  = "script"  // start.sh / start.bat
 	RunPM2     = "pm2"     // ecosystem.config.js
 	RunSystemd = "systemd" // ceci.service + install-service.sh (Linux)
+	// RunWinService installs a Windows service with install-service.bat.
+	RunWinService = "service"
 )
 
 // App is a service connected in advance (pre-filled releases only).
@@ -42,7 +44,7 @@ type App struct {
 type Options struct {
 	OS         string   `yaml:"os"`          // linux | windows | darwin
 	Arch       string   `yaml:"arch"`        // amd64 | arm64
-	Runner     string   `yaml:"runner"`      // script | pm2 | systemd
+	Runner     string   `yaml:"runner"`      // script | pm2 | systemd | service
 	Host       string   `yaml:"host"`        // bind address: 127.0.0.1 or 0.0.0.0
 	Port       int      `yaml:"port"`        // web UI + API
 	MTLSPort   int      `yaml:"mtls_port"`   // 0 = no mTLS listener
@@ -96,8 +98,12 @@ func (o *Options) Validate() error {
 		if o.OS != "linux" {
 			return fmt.Errorf("systemd only exists on Linux; use the start script or pm2 for %s", o.OS)
 		}
+	case RunWinService:
+		if o.OS != "windows" {
+			return fmt.Errorf("the Windows service only exists on Windows; use systemd, pm2 or the start script for %s", o.OS)
+		}
 	default:
-		return fmt.Errorf("unknown runner %q (script, pm2 or systemd)", o.Runner)
+		return fmt.Errorf("unknown runner %q (script, pm2, systemd or service)", o.Runner)
 	}
 	if net.ParseIP(o.Host) == nil {
 		return fmt.Errorf("host must be an IP address such as 127.0.0.1 or 0.0.0.0")

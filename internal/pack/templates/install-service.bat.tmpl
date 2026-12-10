@@ -1,0 +1,42 @@
+@echo off
+rem Installs CECI as a Windows service: it runs in the background and starts with the computer.
+rem Windows asks "Do you want to allow this app to make changes?": click Yes.
+cd /d "%~dp0"
+net session >nul 2>&1
+if errorlevel 1 (
+  echo Asking Windows for administrator rights...
+  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+  exit /b
+)
+powershell -NoProfile -Command "Get-ChildItem -LiteralPath '%~dp0' -Recurse | Unblock-File" >nul 2>&1
+ceci.exe service install --config "%~dp0ceci.yaml"
+if errorlevel 1 goto failed
+ceci.exe service start
+if errorlevel 1 goto failed
+echo.
+echo CECI runs in the background now and starts with the computer.
+echo Open {{.URL}} in your browser.
+{{- if not .Seed}}
+set /a tries=0
+:wait
+if exist "data\initial-admin-password" goto showpw
+set /a tries+=1
+if %tries% geq 30 goto done
+timeout /t 1 /nobreak >nul
+goto wait
+:showpw
+echo.
+echo First start! Sign in as "{{.Admin}}" with this password:
+type "data\initial-admin-password"
+echo (It is also saved in data\initial-admin-password. Delete that file after signing in.)
+{{- end}}
+:done
+echo.
+echo To stop and remove the service later, double-click remove-service.bat.
+pause
+exit /b 0
+:failed
+echo.
+echo Something went wrong. Double-click check.bat to find out what, or look in ceci.log.
+pause
+exit /b 1
