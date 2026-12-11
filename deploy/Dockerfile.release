@@ -1,0 +1,18 @@
+# Used by GoReleaser (dockers_v2): packs the already-built binary for each
+# platform. To build from source instead, use deploy/Dockerfile.
+FROM busybox:1.37 AS dirs
+RUN mkdir -p /data
+
+FROM gcr.io/distroless/static-debian12:nonroot
+ARG TARGETPLATFORM
+COPY $TARGETPLATFORM/ceci /ceci
+COPY --from=dirs --chown=nonroot:nonroot /data /data
+ENV CECI_DATA_DIR=/data \
+    CECI_LISTEN=0.0.0.0:8080 \
+    CECI_MTLS_LISTEN=0.0.0.0:8443
+VOLUME /data
+EXPOSE 8080 8443
+USER nonroot:nonroot
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["/ceci", "health"]
+ENTRYPOINT ["/ceci"]
+CMD ["serve"]

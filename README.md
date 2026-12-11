@@ -297,9 +297,22 @@ CECI folder). Running `install` again updates the service.
 ### CI and published releases
 
 `.github/workflows/ci.yml` runs vet, the Go tests and a live release test on Linux and Windows, and
-on Windows also installs, checks and removes the real service. Pushing a `v*` tag runs
-`.github/workflows/release.yml`, which publishes `CECI-windows-{amd64,arm64}.zip`,
-`CECI-linux-{amd64,arm64}.zip` and `cecipack` binaries.
+on Windows also installs, checks and removes the real service. It also builds the Docker image,
+starts it until its health check passes, and checks the GoReleaser configuration.
+
+Pushing a `v*` tag (`git tag v1.2.0 && git push origin v1.2.0`) runs `.github/workflows/release.yml`.
+It tests, builds the plug-and-play `CECI-{windows,linux}-{amd64,arm64}.zip` with cecipack, then runs
+**GoReleaser** (`.goreleaser.yaml`), which publishes everything on one GitHub release:
+
+- `ceci_<version>_<os>_<arch>.tar.gz` (`.zip` on Windows) for Linux, macOS and Windows, amd64 and arm64,
+  each with `ceci`, `cecipack`, the README and the deploy files;
+- `SHA256SUMS`;
+- the image **`ghcr.io/sepiolina/ceci`** for linux/amd64 and linux/arm64, tagged `<version>`,
+  `<major>.<minor>` and `latest` (pre-releases like `v1.3.0-rc1` only get their own tag).
+
+Try a release locally without publishing: `make snapshot` (needs GoReleaser; skips the image).
+The first published image is private on ghcr.io: make it public under the package's settings if you
+want to pull it without signing in.
 
 ## Backups
 
@@ -337,9 +350,14 @@ Useful alerts: `ceci_cert_expiry_seconds < 7*86400`, `ceci_backup_last_ok == 0`,
 - **pm2**: `pm2 start deploy/ecosystem.config.js` (single instance, `interpreter: none`).
 - **systemd**: `sudo deploy/install.sh systemd` installs the binary, a `ceci` user, `/etc/ceci/ceci.yaml`
   and `/var/lib/ceci`, and enables the hardened unit in `deploy/ceci.service`.
-- **Docker**: `docker build -f deploy/Dockerfile -t ceci .`, then
-  `docker run -p 8080:8080 -v ceci-data:/data -e CECI_LISTEN=0.0.0.0:8080 ceci`.
-- **Release binaries**: `make dist` cross-compiles for Linux/macOS/Windows into `dist/` with checksums.
+- **Docker**: `docker run -d --name ceci -p 8080:8080 -p 8443:8443 -v ceci-data:/data -e CECI_TLS_INTERNAL=true ghcr.io/sepiolina/ceci`
+  (or build it yourself: `docker build -f deploy/Dockerfile -t ceci .`). The first owner's password:
+  `docker cp ceci:/data/initial-admin-password . && cat initial-admin-password` (the image has no shell); delete the copy after signing in. Everything lives in the `/data` volume; keep a copy
+  of `/data/master.key` elsewhere. It runs as a non-root user on a distroless base, with a health check
+  (`ceci health`). Settings come from `CECI_*` variables (`CECI_TLS_INTERNAL`, `CECI_TLS_HOSTS`,
+  `CECI_PUBLIC_URL`, `CECI_BACKUP_DIR`, `CECI_METRICS_ALLOW_CIDRS`, …) or a mounted `ceci.yaml`
+  (`--config`). `deploy/docker-compose.yml` is a starting point.
+- **Release binaries**: download them from a GitHub release, or `make dist` / `make snapshot` locally.
 
 Plain HTTP is meant for localhost. To expose CECI, set `tls.internal: true` (a certificate from
 CECI's own CA; add names in `tls.hosts`), set `tls.cert_file`/`tls.key_file`, or put it behind a TLS

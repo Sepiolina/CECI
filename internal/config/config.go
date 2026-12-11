@@ -287,6 +287,26 @@ func applyEnv(c *Config) {
 	set("CECI_BACKUP_DIR", &c.Backup.Dir)
 	set("CECI_TLS_KEY_FILE", &c.TLS.KeyFile)
 	set("CECI_LOG_LEVEL", &c.LogLevel)
+	// For containers: HTTPS with CECI's own CA, and the names it should cover.
+	if v := strings.ToLower(os.Getenv("CECI_TLS_INTERNAL")); v != "" {
+		c.TLS.Internal = v == "true" || v == "1" || v == "yes"
+	}
+	if v := os.Getenv("CECI_TLS_HOSTS"); v != "" {
+		c.TLS.Hosts = nil
+		for _, h := range strings.Split(v, ",") {
+			if h = strings.TrimSpace(h); h != "" {
+				c.TLS.Hosts = append(c.TLS.Hosts, h)
+			}
+		}
+	}
+	if v := os.Getenv("CECI_METRICS_ALLOW_CIDRS"); v != "" {
+		c.Metrics.AllowCIDRs = nil
+		for _, h := range strings.Split(v, ",") {
+			if h = strings.TrimSpace(h); h != "" {
+				c.Metrics.AllowCIDRs = append(c.Metrics.AllowCIDRs, h)
+			}
+		}
+	}
 	if v := os.Getenv("CECI_MASTER_KEY_FILE"); v != "" {
 		c.MasterKey = "file:" + v
 	}
