@@ -90,6 +90,40 @@ jobs:
             .\ceci.exe service remove
           }
 
+  # Invariant 1: one pure-Go binary that cross-compiles with CGO_ENABLED=0
+  # for Linux and Windows on amd64 and arm64.
+  cross:
+    name: cross-build (${{ matrix.goos }}/${{ matrix.goarch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [linux, windows]
+        goarch: [amd64, arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}"
+          git config "http.${{ github.server_url }}/.extraheader" \
+            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git fetch -q --depth=1 --no-tags origin "+${{ github.ref }}:refs/remotes/origin/ci"
+          git checkout -q --detach refs/remotes/origin/ci
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build every package
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go build -trimpath ./...
+
   # The Docker image from source: build it, start it, and wait for its own
   # health check; then check the release configuration.
   docker:

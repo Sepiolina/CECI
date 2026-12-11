@@ -73,7 +73,7 @@ Status: v0.2 · 2026-12-10 · milestone 1 implemented (see README)
 
 **One port, two modes.** The HTTPS listener *asks for* a client certificate but does not *require* one. Browsers sign in with sessions/OIDC; services present a CECI-issued cert. Per-route and per-environment policy can then *require* mTLS (for example "prod configs only over mTLS").
 
-**Unix socket** (`/run/ceci/ceci.sock`, mode 0660, group `ceci`): for microservices on the same host. Identity comes from `SO_PEERCRED` (uid/gid/pid) mapped to a service principal. No certificates are needed locally.
+**Unix socket** *(planned, not built: there is no Unix socket listener yet)* (`/run/ceci/ceci.sock`, mode 0660, group `ceci`): for microservices on the same host. Identity comes from `SO_PEERCRED` (uid/gid/pid) mapped to a service principal. No certificates are needed locally.
 
 ---
 
@@ -202,7 +202,7 @@ A **collection** lives in an environment and has a type:
 | Binding type | How it works |
 |---|---|
 | **File sink** | CECI writes `cert.pem`, `key.pem`, `chain.pem`, `ca.pem` (and optionally a `.p12`) to `/var/lib/ceci/out/<svc>/` with chosen owner/mode (`0640 svc:svc`). It writes atomically (temp file + rename), then runs a **reload hook**: `pm2 reload api`, `systemctl reload nginx`, `kill -HUP <pidfile>`, or a webhook. |
-| **Unix socket API** | `GET /v1/certs/api-gateway/bundle` over `/run/ceci/ceci.sock`; the peer uid must be bound to that service. |
+| **Unix socket API** *(not built)* | `GET /v1/certs/api-gateway/bundle` over `/run/ceci/ceci.sock`; the peer uid must be bound to that service. |
 | **`ceci run`** | `ceci run --svc api --env prod -- node server.js` fetches config and certs, writes certs to a private tmpfs dir, exports `CECI_TLS_CERT=…/cert.pem` etc. and the config vars, then `exec`s the command. Works naturally inside pm2. |
 | **`ceci agent`** | A small sidecar mode of the same binary on another host: holds its mTLS identity, renews before expiry and maintains file sinks locally. |
 
@@ -261,7 +261,7 @@ CECI's own **server** certificate is issued by the same internal CA by default (
 | **OIDC** ✅ | humans | Authorization code flow with PKCE (S256), `state` and `nonce`. Users are linked by issuer + subject (never by name or e-mail), and created on first sign-in. `group_bindings: {group: [{role, scope}]}` are stored as role bindings with source `group` and replaced at every sign-in. `allowed_domains` needs a verified e-mail; `allowed_groups` limits who may sign in. `auth.local_login: false` leaves password sign-in to owners only (break-glass). Any provider. Configure `issuer`, `client_id`, `client_secret`, `scopes`, a `groups_claim` → CECI groups mapping, and an optional `allowed_domains`. JIT user provisioning. Local login can be disabled once OIDC works (keep a break-glass admin). |
 | API tokens | scripts, CI | `ceci_pat_<id>_<secret>`; only the argon2/sha256 hash is stored; scoped (`env/test/**:read`), expiring, IP-restrictable. |
 | mTLS client cert | services | Principal = SAN URI `ceci://svc/<name>`. |
-| Unix peer creds | local services | uid/gid → service principal mapping. |
+| Unix peer creds *(not built)* | local services | uid/gid → service principal mapping. |
 | OIDC **as resource server** (optional) | services that already hold tokens from your IdP | Validate the JWT `Bearer` against the IdP JWKS; map `sub`/`client_id` to a principal. |
 
 ### 6.2 RBAC
@@ -414,7 +414,7 @@ GET    /healthz  /readyz  /metrics
 
 - **Envelope encryption**: a **KEK** (master key) encrypts per-record **DEKs**; values are AES-256-GCM with the resource path as AAD, so ciphertext cannot be moved between rows.
 - **KEK source** (choose one in config):
-  `env:CECI_MASTER_KEY` · `file:/etc/ceci/master.key` (0400) · `passphrase` (prompt at start, argon2id-derived; sealed until unsealed) · later: TPM / cloud KMS.
+  `env:CECI_MASTER_KEY` · `file:/etc/ceci/master.key` (0400). Built: `env:` and `file:` only, loaded unattended at start. Later: sealing the key file with TPM 2.0 / Windows DPAPI / `systemd-creds`, still unattended. A `passphrase` prompt and a sealed start are **not planned**: RFC-005 (decision C13) keeps start-up unattended, and Shamir splitting exists only as an offline backup tool.
 - **Encrypted**: config versions marked secret (default: all config content), KV values in `encrypted` collections, private keys (CA and leaf), OIDC client secret, webhook secrets.
 - **Not encrypted** (needed for queries): KV keys, labels, expiry, cert metadata.
 - **Key rotation**: `ceci rotate-kek` re-wraps DEKs only, which is fast.
@@ -607,7 +607,7 @@ The client commands read `CECI_SERVER`, `CECI_TOKEN` or `CECI_CERT/CECI_KEY/CECI
 ```yaml
 data_dir: /var/lib/ceci
 listen: 0.0.0.0:8443
-unix_socket: /run/ceci/ceci.sock
+# unix_socket: /run/ceci/ceci.sock    # planned, not built
 public_url: https://ceci.internal:8443
 trusted_proxies: [127.0.0.1/32]
 
@@ -628,7 +628,7 @@ inject:
   allowed_dirs: [/var/lib/ceci/out]
   allow_hooks: true
 
-master_key: file:/etc/ceci/master.key   # env:CECI_MASTER_KEY | passphrase
+master_key: file:/etc/ceci/master.key   # or env:CECI_MASTER_KEY
 
 auth:
   local: { enabled: true, totp: optional }
