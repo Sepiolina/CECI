@@ -1,0 +1,13 @@
+{
+  "format": "ceci-envelope/v1",
+  "context": "ceci-license-v1",
+  "payload_type": "application/vnd.ceci.license+json; v=1",
+  "payload": "eyJ2IjoxLCJsaWNlbnNlX2lkIjoiTElDLVRFU1QtMDAwMSIsImN1c3RvbWVyIjp7Im5hbWUiOiJUZXN0In19",
+  "signatures": [
+    {
+      "alg": "Ed25519",
+      "key_id": "ed25519:9bMaC7Tf0dHMuI_bKYWhj2",
+      "sig": "tZ2TTebZyq3_Ay_yrDZQBrFZMwUaXS2_Nfwv-4t2FwGZZG084aUdT0fx3tPZy6LUDb6rp7glA5EfXbi8hahOCQ"
+    }
+  ]
+}
