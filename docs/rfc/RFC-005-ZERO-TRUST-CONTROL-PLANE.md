@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Draft**, for review. No implementation yet. |
+| Status | **Draft**, for review. Decisions C3, C5, C7, C9, C10, C13 locked by Mai on 2026-12-11 (PR #6 review). No implementation yet. |
 | Baseline | `main` at `0bf4f47` (v0.1.0-rc1, milestone M4 complete) |
 | Covers | M5A license controller · M5B capability certs and scoped JWTs · M5C code-signing sub-CA · M5D fleet enrollment · M5E platform polish |
 | Companion | [`OID-REGISTRY.md`](OID-REGISTRY.md) (normative for every OID used here) |
@@ -17,7 +17,8 @@ CECI becomes the trust, identity, licensing and code-signing backbone for an on-
 IT asset audit agent fleet of 770 to 2,000+ hosts, an evidence vault) at sites without Active Directory. It still
 runs as one process with one SQLite file. M5 adds:
 
-1. **M5A**: a signed license file (Ed25519 **and** ML-DSA-65), a license state machine that degrades gradually and
+1. **M5A**: a signed license file in an algorithm-agile, multi-signature envelope (Ed25519 at launch, ML-DSA-65
+   added when the project moves to Go 1.27), a license state machine that degrades gradually and
    never destroys or locks data, and audit, metrics and webhooks for every state change.
 2. **M5B**: downstream services verify CECI identities **offline**: a capabilities extension in X.509 leaf
    certificates, short-lived EdDSA JWTs from `POST /v1/auth/token`, a JWKS endpoint with key rotation, and
@@ -27,11 +28,11 @@ runs as one process with one SQLite file. M5 adds:
    trust-event stream.
 4. **M5D**: reusable, bounded fleet bootstrap tokens, a host inventory with heartbeats, and paginated search plus
    bulk revocation.
-5. **M5E**: `${kv:collection/key}` interpolation in configs, custom roles, and optional Shamir K-of-N unsealing of
-   the master key.
+5. **M5E**: `${kv:collection/key}` interpolation in configs, custom roles, and an **offline** Shamir utility for
+   splitting a cold backup of the master key (never in the boot path).
 
-Section 12 lists **where the M5 brief conflicts with existing invariants or code**, with a recommended resolution
-for each. Please read it before the rest. Section 13 is the PR plan.
+Section 12 lists **where the M5 brief conflicts with existing invariants or code** and the resolution of each;
+the ones marked **locked** were decided in review. Section 13 is the PR plan.
 
 ---
 
@@ -53,10 +54,10 @@ Everything below was read from the code at `0bf4f47`. Paths are relative to the 
 | Audit | Two SHA-256 hash chains (`event`, `read`), `LogTx` commits the audit row in the same transaction as the change; `Read` samples per `(actor, action, resource, outcome)` window | High-volume M5 operations (token mint, heartbeat) use the `read` class |
 | Live updates | In-process `bus` in `internal/server/events.go`, published `AfterCommit`, SSE without event IDs, streams end after 15 min, overflow sends `reload` | Trust events need IDs and `Last-Event-ID` replay |
 | Four-eyes | `change_requests`: `env_id NOT NULL`, `action CHECK IN ('put','delete','rollback')`, replays the original HTTP request | Cannot hold signing requests without a table rebuild; M5C adds its own table |
-| Crypto at rest | AES-256-GCM envelope, `Keyring` from `file:` or `env:` only; `settings.master_key_check` proves the key | Shamir adds a third source and a sealed start |
+| Crypto at rest | AES-256-GCM envelope, `Keyring` from `file:` or `env:` only; `settings.master_key_check` proves the key | Unchanged: unattended key loading stays. Shamir is an offline CLI for backup copies only (C13) |
 | Metrics | Hand-written Prometheus text, no client library (`internal/server/metrics.go`) | New gauges follow the same pattern |
 | Migrations | Embedded `internal/store/migrations/NNNN_*.sql`, applied in order with foreign keys off, then `foreign_key_check`. Latest: `0007_totp.sql` | M5 adds `0008`–`0014` |
-| Dependencies | `go 1.26.0`; `go-jose/v4` already present (OIDC); no `circl`, no BLAKE3 | JWT/JWKS need no new dependency; ML-DSA does (section 12, C7) |
+| Dependencies | `go 1.26.0`; `go-jose/v4` already present (OIDC); no `circl`, no BLAKE3 | **No new dependency in M5**: JWT/JWKS use `go-jose`, envelopes use stdlib `crypto/ed25519`; ML-DSA-65 arrives via stdlib `crypto/mldsa` with Go 1.27 (C7) |
 | Repository licence | MIT | Licence enforcement is contractual and transparent, not DRM (section 12, C8) |
 
 Not built, although `DESIGN.md` mentions them: the Unix socket listener, the `passphrase` KEK source, signed daily
@@ -97,7 +98,7 @@ CREATE TABLE licenses (
   envelope       BLOB NOT NULL,                 -- the uploaded file, unchanged
   payload        TEXT NOT NULL,                 -- verified payload JSON (copy, for queries and UI)
   sha256         TEXT NOT NULL UNIQUE,          -- of envelope; the same file cannot be stored twice
-  vendor_kids    TEXT NOT NULL,                 -- JSON ["ed25519:…","mldsa65:…"] that verified it
+  vendor_kids    TEXT NOT NULL,                 -- JSON list of the kids that verified it, e.g. ["ed25519:…"]
   issued_at      INTEGER NOT NULL,
   not_before     INTEGER NOT NULL,
   not_after      INTEGER NOT NULL,
@@ -139,12 +140,14 @@ known intermediates (stored PEM in `certificates`); rows whose leaf is gone keep
 ### 3.3 `0010_tokens.sql` (M5B)
 
 ```sql
--- Instance signing keys: JWT (EdDSA) and release attestations (Ed25519 + ML-DSA-65).
+-- Instance signing keys: JWT (EdDSA) and release attestations. One row per key and algorithm; keys that sign
+-- together (an algorithm set, e.g. Ed25519 now and Ed25519 + ML-DSA-65 later) share set_id.
 CREATE TABLE signing_keys (
   kid          TEXT PRIMARY KEY,                -- base64url(SHA-256(public key))[:22]
+  set_id       TEXT NOT NULL,                   -- keys that sign the same envelope
   purpose      TEXT NOT NULL CHECK(purpose IN ('jwt','release')),
-  alg          TEXT NOT NULL,                   -- 'EdDSA' | 'Ed25519+ML-DSA-65'
-  public_key   BLOB NOT NULL,                   -- raw; hybrid = ed25519(32) || mldsa65(1952)
+  alg          TEXT NOT NULL,                   -- 'Ed25519' (JWT alg EdDSA) | later 'ML-DSA-65'
+  public_key   BLOB NOT NULL,                   -- raw public key
   private_enc  BLOB NOT NULL,                   -- Keyring.Seal, AAD "signing_keys/<kid>"
   dek          BLOB NOT NULL,
   state        TEXT NOT NULL CHECK(state IN ('next','active','retiring','retired')),
@@ -303,7 +306,7 @@ CREATE TABLE roles (
 ALTER TABLE config_files ADD COLUMN interpolate INTEGER NOT NULL DEFAULT 0;
 ```
 
-Shamir needs no schema: shares are never stored, and `settings.master_key_check` already proves a reconstructed key.
+The offline Shamir utility (section 10.3) needs no schema: it never touches the database.
 
 ### 3.8 Migration safety
 
@@ -323,7 +326,9 @@ Shamir needs no schema: shares are never stored, and `settings.master_key_check`
 
 One format serves two purposes: **license files** (signed by the vendor) and **release attestations** (signed
 by the CECI instance, section 7.3). Signing bytes, not a re-serialized structure, removes canonicalization from the
-trust path (the DSSE approach).
+trust path (the DSSE approach). The envelope is **algorithm-agile and multi-signature from day one** (locked
+decision C7): M5 ships with Ed25519 only, on the current Go toolchain and stdlib only; ML-DSA-65 is added later as a
+second signature without changing the format.
 
 ### 4.1 Envelope
 
@@ -332,45 +337,80 @@ A UTF-8 JSON file, extension `.cecilic` for licenses and `.ceciatt` for attestat
 ```json
 {
   "format": "ceci-envelope/v1",
+  "context": "ceci-license-v1",
   "payload_type": "application/vnd.ceci.license+json; v=1",
   "payload": "<base64url, no padding, of the exact payload bytes>",
   "signatures": [
-    { "alg": "Ed25519",   "kid": "ed25519:<kid>", "sig": "<base64url>" },
-    { "alg": "ML-DSA-65", "kid": "mldsa65:<kid>", "sig": "<base64url>" }
+    { "alg": "Ed25519", "key_id": "ed25519:<kid>", "sig": "<base64url>" }
   ]
 }
 ```
 
+After the move to Go 1.27 the same license can carry a second entry
+`{ "alg": "ML-DSA-65", "key_id": "mldsa65:<kid>", "sig": "…" }`.
+
 - `kid` = `base64url(SHA-256(raw public key))`, first 22 characters (132 bits).
-- Unknown top-level members: rejected. Maximum file size: 64 KiB.
+- `context` (domain separation) is one of: `ceci-license-v1`, `ceci-artifact-v1`. A verifier states which context it
+  expects; any other value is rejected, so a release attestation can never be replayed as a license or the other
+  way round.
+- Unknown top-level members: rejected. Maximum file size: 64 KiB. At most 8 signatures.
 
 ### 4.2 What is signed (pre-authentication encoding)
 
 ```
-PAE = "CECIENV1" || SP || len(payload_type) || SP || payload_type || SP || len(payload) || SP || payload
+PAE = "CECIENV1" || SP || len(context) || SP || context
+                 || SP || len(payload_type) || SP || payload_type
+                 || SP || len(payload) || SP || payload
 ```
 
-`len` is the ASCII decimal byte length; `SP` is one 0x20 byte. Both algorithms sign the **same PAE bytes**:
+`len` is the ASCII decimal byte length; `SP` is one 0x20 byte. Every signature in the envelope signs the **same PAE
+bytes**; the context is inside the signed bytes for every algorithm (no reliance on per-algorithm context
+parameters).
 
-| alg | Operation | Parameters |
-|---|---|---|
-| `Ed25519` | RFC 8032 pure Ed25519, `crypto/ed25519.Sign` | 32-byte public key, 64-byte signature |
-| `ML-DSA-65` | FIPS 204 ML-DSA-65, **pure** (not HashML-DSA), hedged signing | context string `"ceci-envelope/v1"`; 1,952-byte public key, 3,309-byte signature |
+| alg | Status | Operation | Sizes |
+|---|---|---|---|
+| `Ed25519` | **M5** | RFC 8032 pure Ed25519, stdlib `crypto/ed25519.Sign` | 32-byte public key, 64-byte signature |
+| `ML-DSA-65` | after Go 1.27 | FIPS 204 ML-DSA-65, pure (not HashML-DSA), hedged; stdlib `crypto/mldsa`; FIPS 204 context string = the envelope `context` | 1,952-byte public key, 3,309-byte signature |
 
-No separate digest is computed for signing; both schemes hash internally (SHA-512 and SHAKE256). The envelope's
-SHA-256 (of the file) is stored and shown as its fingerprint. See section 12, C5 for BLAKE3.
+No separate digest is computed for signing; the schemes hash internally. The envelope's SHA-256 (of the file) is
+stored and shown as its fingerprint. Digests such as `blake3:<hex>` appear only as opaque fields inside payloads
+(locked decision C5).
 
-### 4.3 Verification (hybrid AND)
+Code: `internal/sigenv` with a small interface, so adding an algorithm is one new file:
 
-A verifier MUST:
-1. Parse strictly, check `format`, check `payload_type` is the one it expects.
-2. Find exactly one `Ed25519` and one `ML-DSA-65` signature whose `kid`s are in its trust set **for that purpose**
-   (vendor keys for licenses, instance release keys for attestations).
-3. Verify **both**. Either failing means the envelope is invalid. Extra signatures with unknown kids are ignored.
-4. Only then decode the payload.
+```go
+type Signer interface {
+    Alg() string            // "Ed25519", later "ML-DSA-65"
+    KeyID() string          // "ed25519:<kid>"
+    Sign(pae []byte) ([]byte, error)
+}
+type Verifier interface {
+    Alg() string
+    KeyID() string
+    Verify(pae, sig []byte) bool
+}
+```
 
-Rationale: a forger must break both Ed25519 and ML-DSA-65; a future quantum computer alone does not suffice, and
-a flaw found in the young ML-DSA implementations alone does not suffice either.
+### 4.3 Verification policy
+
+A verifier holds a **trust set**: verifier keys, each marked `required` or `optional`, for one context.
+It MUST:
+
+1. Parse strictly, check `format`, `context` and `payload_type` are the ones it expects.
+2. For every `required` key in the trust set: a signature with that `key_id` is present and verifies.
+3. For every signature whose `key_id` is in the trust set but marked `optional`: it verifies (a present but invalid
+   signature rejects the envelope; an absent one is fine).
+4. Signatures with unknown `key_id`s or unknown `alg`s are ignored (this is what keeps old binaries working when a
+   new algorithm is added).
+5. Only then decode the payload.
+
+Migration path to hybrid (no flag day):
+
+| Phase | Vendor signs with | Pinned in new builds | Old builds (Ed25519 only) |
+|---|---|---|---|
+| M5 | Ed25519 | Ed25519 `required` | — |
+| Go 1.27 release | Ed25519 + ML-DSA-65 | Ed25519 `required`, ML-DSA-65 `optional` | ignore the ML-DSA signature, still verify |
+| later major release | Ed25519 + ML-DSA-65 | both `required` (hybrid AND: a forger must break both) | still verify the Ed25519 signature |
 
 ### 4.4 License payload (`application/vnd.ceci.license+json; v=1`)
 
@@ -402,12 +442,12 @@ a flaw found in the young ML-DSA implementations alone does not suffice either.
 
 ### 4.5 Vendor trust set
 
-- **Official builds**: the vendor's two public keys are compiled in from
+- **Official builds**: the vendor's public keys (with their `required`/`optional` flag) are compiled in from
   `internal/license/vendor_keys.json` (checked in, public) and printed by `ceci license show` and `ceci doctor`.
 - **`license.trust_bundle`** (`ceci.yaml`, a JSON file of the same shape) is honoured **only when the build has no
   compiled-in keys** (community and self-built binaries). Official builds ignore it and say so in the log. This
   keeps official builds' rules unambiguous and lets anyone who builds from the MIT source see and change them.
-- Vendor key rotation: a build may pin several key pairs; a license verifies against any pinned pair.
+- Vendor key rotation: a build may pin several trust sets; a license verifies if it satisfies any one of them.
 
 ### 4.6 Vendor tool
 
@@ -483,7 +523,8 @@ write path; uploading a new license.
 | Creating fleet tokens | `feature:fleet` | 402 | yes | yes | 402 |
 | New code-signing certificates / digest signatures | `feature:codesign` | 402 | yes | yes + banner | **402** |
 | Verifying signed artifacts, CRLs, receipts | — | yes | yes | yes | yes |
-| Custom roles, KV interpolation, Shamir | — (platform) | yes | yes | yes | yes |
+| Custom roles, KV interpolation | — (platform) | yes | yes | yes | yes |
+| Enabling a licensed feature for a new project (adding a `feature/…` binding) | the feature | 402 | yes | yes | **402** (existing bindings keep working) |
 
 Seat cap: `max_agents` counts `hosts` with `revoked_at IS NULL`. Above the cap, new fleet enrollments get 402
 `seat-limit`; existing hosts are never revoked or slowed. Revoking a host frees a seat.
@@ -632,7 +673,8 @@ Header: `{"alg":"EdDSA","typ":"ceci+jwt","kid":"<kid>"}` (RFC 8037 OKP Ed25519).
 | `proj`, `env` | project slug; environment name or absent |
 | `scopes` | array of `glob:perm` (after intersection) |
 | `entitlements` | array of `feature:…` (after intersection) |
-| `lic` | `{"id": "LIC-…", "state": "active", "exp": <not_after>}`; absent when unlicensed |
+| `lic` | license status, informational: `"active"`, `"grace"` or `"expired"`; absent when unlicensed or not yet valid. Never makes CECI refuse a mint for an existing subject (C3) |
+| `lic_id`, `lic_exp` | license id and `not_after` (NumericDate); absent when `lic` is absent |
 | `host` | `ceci://host/<id>` for fleet hosts |
 | `cnf` | `{"x5t#S256": "<base64url SHA-256 of the client cert DER>"}` when minted over mTLS (RFC 8705 certificate-bound token) |
 | `sid` | caller's cert serial or API token id, for correlation with CECI's audit log |
@@ -716,8 +758,9 @@ row, audit `codesign.artifact.record`. The cert must be one of the caller's own,
 ### 7.3 Path B: CECI signs the digest (release attestation)
 
 `POST /v1/projects/{p}/signing/digests` `{name, version, digest_alg, digest, reason}`; same gate, permission and
-four-eyes policy. CECI signs a **release attestation** with the instance's hybrid `release` key (Ed25519 +
-ML-DSA-65, `signing_keys.purpose = 'release'`) as a section 4 envelope:
+four-eyes policy. CECI signs a **release attestation** with the instance's `release` key set
+(`signing_keys.purpose = 'release'`; Ed25519 in M5, Ed25519 + ML-DSA-65 after Go 1.27) as a section 4 envelope with
+context `ceci-artifact-v1`:
 
 ```json
 payload_type: "application/vnd.ceci.attestation+json; v=1"
@@ -728,9 +771,11 @@ payload_type: "application/vnd.ceci.attestation+json; v=1"
 ```
 
 `receipt` is the `signed_artifacts.id`; `audit_hash` is the hash of the audit row written in the same
-transaction, so the attestation links into the tamper-evident chain. Path B is the **post-quantum** path: X.509
-code-signing certificates are classical ECDSA because Go's `crypto/x509` cannot issue ML-DSA certificates
-(section 12, C6). Release public keys are published at `/pki/release-keys.json` and are what GIGI pins.
+transaction, so the attestation links into the tamper-evident chain. Path B is where **post-quantum** signatures
+will arrive (an ML-DSA-65 signature added to the same envelope once the project is on Go 1.27): X.509 code-signing
+certificates stay classical ECDSA because Go's `crypto/x509` cannot issue ML-DSA certificates (section 12, C6).
+Release public keys are published at `/pki/release-keys.json` (with their `required`/`optional` flags) and are what
+GIGI pins.
 
 CECI never parses `.gigipkg` files; it signs and records digests that `gigic` computed. `digest_alg` is a label
 CECI stores and signs; `blake3-256` is accepted as an opaque 32-byte hex value.
@@ -888,24 +933,23 @@ states the count. Certificates page gains server-side paging/filtering for the s
 - Suggested presets shipped as docs, not rows: `gigi-runtime` (read, reveal, use), `workflow-publisher` (read,
   sign), `audit-agent` (read, write on its collection), `vault-writer` (read, write, use).
 
-### 10.3 Shamir master-key unseal
+### 10.3 Shamir: offline backup splitting only (locked decision C13)
 
-- `master_key: shamir:3/5` in `ceci.yaml`. The 32-byte KEK is split over GF(256) (pure Go, ~150 lines, vectors
-  from the literature in tests; no dependency).
-- Share format: `ceci-share-v1-<kekid>-<k>of<n>-<x>-<base64url(32 bytes)>-<crc32>`. The KEK id lets an operator
-  see which instance a share belongs to; the CRC catches typos before combining.
-- `ceci kek split --threshold 3 --shares 5` (from the current `file:` key, writes `share-1.txt…share-5.txt`, then
-  tells the operator to switch the config and delete the key file); `ceci init --shamir 3/5` for new installs.
-- **Sealed start**: `serve` loads config, opens **only** `127.0.0.1:<listen port>` (or the configured
-  `unseal_listen`), plain HTTP on loopback, and serves `GET /v1/sys/seal-status` and `POST /v1/sys/unseal`
-  `{share}`; everything else answers 503 `sealed`. Shares are held in memory only, never logged. With K valid
-  shares the KEK is combined, checked against `settings.master_key_check`, the sealed listener closes and the
-  normal start (`app.Open` … listeners) continues. A wrong combination clears the collected shares and logs
-  `unseal.failed`.
-- `ceci unseal` (prompting without echo) posts to the loopback endpoint; works on Linux and under the Windows
-  service (run from an elevated prompt on the host).
-- Audit: `unseal.success` is written after the store opens (with how many shares and their x values, not the shares).
-- Operational trade-off: see section 12, C13.
+There is **no sealed start and no Shamir in the boot path**. `ceci serve` keeps loading the master key unattended
+(`file:` or `env:`), because an on-prem factory without 24/7 operators cannot wait for K people after every
+reboot, and short-lived certificates would expire in the meantime.
+
+What remains is an offline CLI for cold backup copies of the key:
+
+- `ceci kek split --threshold 3 --shares 5 [--key file:/etc/ceci/master.key] --out DIR` writes
+  `share-1.txt … share-5.txt` to be stored apart (safes, sealed envelopes). The running key file is not changed.
+- `ceci kek combine share-a.txt share-b.txt share-c.txt --out master.key` rebuilds the key for disaster recovery
+  and checks it against a database or backup with `--check ceci.db` (the existing `master_key_check` row).
+- Both commands work without a server and never open a network connection. GF(256) splitting in pure Go
+  (`internal/shamir`, ~150 lines, no dependency), share format
+  `ceci-share-v1-<kekid>-<k>of<n>-<x>-<base64url(32 bytes)>-<crc32>`.
+- Future option (not in M5): sealing the key file to the machine with TPM 2.0, Windows DPAPI or `systemd-creds`,
+  still unattended.
 
 ---
 
@@ -913,7 +957,7 @@ states the count. Certificates page gains server-side paging/filtering for the s
 
 | Concern | Existing hook | M5 change |
 |---|---|---|
-| Routes | `Server.Handler()` `/v1` groups | `/.well-known/jwks.json`, `/pki/codesign-ca.pem`, `/pki/codesign-crl.pem`, `/pki/crl/{kid}.pem`, `/pki/release-keys.json` beside `/pki/*`; `/v1/license*`, `/v1/auth/token`, `/v1/auth/jwt-keys/rotate`, `/v1/trust/events`, `/v1/roles*`, `/v1/agent/heartbeat`, `/v1/audiences*` inside `requireAuth`; `/v1/projects/{p}/signing/*`, `/fleet-tokens*`, `/hosts*` inside `projectRoutes` (so `/v1/…` legacy prefix covers `default`); `/v1/sys/*` on the sealed listener only |
+| Routes | `Server.Handler()` `/v1` groups | `/.well-known/jwks.json`, `/pki/codesign-ca.pem`, `/pki/codesign-crl.pem`, `/pki/crl/{kid}.pem`, `/pki/release-keys.json` beside `/pki/*`; `/v1/license*`, `/v1/auth/token`, `/v1/auth/jwt-keys/rotate`, `/v1/trust/events`, `/v1/roles*`, `/v1/agent/heartbeat`, `/v1/audiences*` inside `requireAuth`; `/v1/projects/{p}/signing/*`, `/fleet-tokens*`, `/hosts*` inside `projectRoutes` (so `/v1/…` legacy prefix covers `default`) |
 | AuthN | `authenticate` | unchanged; token endpoint reads `ri.Principal.Method`/`CertSerial` and `r.TLS.PeerCertificates[0]` for `cnf` |
 | AuthZ | `Principal.Can`, globs | `RolePerms` resolver; perms `use`, `sign`; `contains(A,B)` helper next to `Match` for intersection |
 | Project isolation | `withProject`, `Sees` | unchanged; all new project routes sit under it |
@@ -924,31 +968,31 @@ states the count. Certificates page gains server-side paging/filtering for the s
 | Certificates | `certs.Manager` | `CodesignCA`, `IssueProfile`, per-issuer CRL, `TrustSink`, `license` gate |
 | Agent | `agent.Agent` | heartbeat, jitter, trust-stream-triggered renewal, fleet enroll fields |
 | Metrics | `metrics.go` text | license gauges, `ceci_tokens_minted_total{aud}`, `ceci_hosts{status}`, `ceci_trust_stream_clients` |
-| Doctor | `cmd/ceci/doctor.go` | license line, vendor kids, `public_url` check, sealed/shamir line, PQ line updated for release attestations |
+| Doctor | `cmd/ceci/doctor.go` | license line, vendor kids and their required/optional flags, `public_url` check, PQ line updated for release attestations |
 | UI | `web/src/routes`, `App.svelte` | License settings + banner, Fleet, Signing (requests, artifacts), Roles in Settings, interpolation toggle in ConfigEdit |
 
 ---
 
 ## 12. Conflicts between the brief and existing invariants or code
 
-Each item: what conflicts, then the recommendation this RFC adopts. Items marked **decision** need your call.
+Each item: what conflicts, then the resolution this RFC adopts. Items marked **locked** were decided by Mai in the PR #6 review (2026-12-11).
 
 | # | Conflict | Recommendation |
 |---|---|---|
 | C1 | Brief says `POST /api/v1/auth/token`; every route is `/v1/…` | Use **`/v1/auth/token`**. No `/api` alias (it would be the only one). |
 | C2 | Brief says `/ca/crl.pem`, `/ca/codesign-crl.pem`; CECI serves `/pki/crl.pem` | Keep `/pki/`: `/pki/codesign-crl.pem`. Existing agents and docs keep working. |
-| C3 **decision** | "EXPIRED pauses minting new JWTs/certs and enrolling agents" vs invariant 5 (no kill switch) and invariant 3 (M1–M4 compatibility). With 4–24 h certs and 10-min JWTs, pausing renewals or token refresh **stops every running workload within hours**: a kill switch with a delay. Gating classic `ceci enroll` would also take away an M4 feature | EXPIRED pauses only **new** M5-entitled things: new fleet enrollments, new fleet tokens, new code-signing certs/digests. Renewals and token minting for **existing** subjects continue, with entitlements frozen at expiry and `lic.state = expired` in tokens and extensions so downstream apps can show their own banners. Single-use `ceci_enr_` enrollment is never gated |
+| C3 **locked** | "EXPIRED pauses minting new JWTs/certs and enrolling agents" vs invariant 5 (no kill switch) and invariant 3 (M1–M4 compatibility). With 4–24 h certs and 10-min JWTs, pausing renewals or token refresh would stop every running workload within hours: a kill switch with a delay | After grace (`EXPIRED`), renewals and short-lived JWT minting **keep working for existing enrolled subjects**. Paused only: new fleet enrollments (and new fleet tokens), new code-signing certificates and signing operations, and enabling licensed features for new projects or principals. Visibility without outages: `lic` claim (`active`/`grace`/`expired`) in every JWT, the same state in the capabilities extension, a UI banner and `ceci_license_state`. Single-use `ceci_enr_` enrollment (M2) is never gated |
 | C4 | `feature:fleet:1000` mixes a quantity into a flag list | Flags are flags (`feature:fleet`); quantities go in `limits.max_agents` |
-| C5 **decision** | "Canonical JSON + BLAKE3 digest" vs invariant 4 (stdlib + circl only): BLAKE3 is in neither | Sign the exact payload bytes (DSSE-style PAE, section 4.2); no canonicalization, no separate digest; fingerprints use SHA-256 (matches the audit chain). Accept `blake3-256` digests from `gigic` as **opaque labelled values**. If CECI itself must hash `.gigipkg` files with BLAKE3, add `lukechampine.com/blake3` (pure Go) as an explicit invariant exception |
-| C6 | "Code-signing certs … ML-DSA" implied by the PQ goal: Go's `crypto/x509` cannot create ML-DSA certificates, and Windows/OpenSSL verifiers would not accept them | X.509 signer certs stay ECDSA P-256; post-quantum protection for releases comes from the hybrid release attestation (path B). Revisit when `crypto/x509` supports ML-DSA |
-| C7 **decision** | ML-DSA source: `go.mod` is `go 1.26.0`; stdlib `crypto/mldsa` exists from Go 1.27 ([pkg.go.dev](https://pkg.go.dev/crypto/mldsa@go1.27.0)); the brief names `circl` | Put ML-DSA behind `internal/sigenv` with one implementation. Recommended: **bump to Go 1.27 and use `crypto/mldsa`** (no new dependency, FIPS module path). Alternative: `github.com/cloudflare/circl/sign/mldsa/mldsa65` now, swap later. Either way test vectors pin byte-exact compatibility |
+| C5 **locked** | "Canonical JSON + BLAKE3 digest" vs invariant 4: BLAKE3 is not in the standard library | Sign the exact envelope/manifest bytes directly, with explicit domain separation (`context`: `ceci-license-v1`, `ceci-artifact-v1`, inside the signed PAE, section 4.2). `blake3:<hex>` digests are **opaque structured fields** inside signed payloads, `signed_artifacts` and audit details; CECI never computes BLAKE3. Fingerprints of CECI's own files use SHA-256 (matches the audit chain) |
+| C6 | "Code-signing certs … ML-DSA" implied by the PQ goal: Go's `crypto/x509` cannot create ML-DSA certificates, and Windows/OpenSSL verifiers would not accept them | X.509 signer certs stay ECDSA P-256; post-quantum protection for releases will come from an ML-DSA-65 signature in the release attestation envelope (path B), added with Go 1.27 (C7). Revisit when `crypto/x509` supports ML-DSA |
+| C7 **locked** | ML-DSA source: `go.mod` is `go 1.26.0`; stdlib `crypto/mldsa` exists from Go 1.27 ([pkg.go.dev](https://pkg.go.dev/crypto/mldsa@go1.27.0)); the brief names `circl` | **No circl; stdlib only; do not wait for Go 1.27.** The envelope is algorithm-agile and multi-signature from day one (`signatures: [{alg, key_id, sig}]` behind `Signer`/`Verifier`, section 4). M5 ships on the current Go with `crypto/ed25519` only. ML-DSA-65 via `crypto/mldsa` is a backward-compatible addition later: first `optional`, then `required` (section 4.3 migration table) |
 | C8 | The repository is MIT-licensed: anyone can rebuild without the check | State it openly: licensing is a transparent, contractual control for official builds, not DRM. Community builds run `UNLICENSED` with every M1–M4 and platform M5 feature (section 5.5) |
-| C9 **decision** | "1.3.6.1.4.1.[YOUR_PEN_OR_TEMP_OID]": there is no temporary PEN, and borrowing someone else's arc is squatting. The registration-free UUID arc `2.25.<uuid>` was tried and **does not work**: Go's `x509.ParseCertificate` rejects certificates whose extension OID has a 128-bit component (`malformed extension OID field`) | **Register an IANA PEN now** (free; only the project owner can apply). Code uses the documentation arc `2.999.1` behind one constant until then, and the release workflow refuses to ship while it is set. PR 6 (first PR that emits the extension in real certificates) is blocked on the PEN |
-| C10 | Existing bug: `/pki/crl.pem` is signed by the **current** intermediate but lists serials issued by **previous** intermediates; RFC 5280 verifiers ignore those entries | Per-issuer CRLs (section 7.4), `issuer_fp` on `cert_serials`. CECI's own deny-list is unaffected |
+| C9 **locked** | "1.3.6.1.4.1.[YOUR_PEN_OR_TEMP_OID]": there is no temporary PEN, and borrowing someone else's arc is squatting. The registration-free UUID arc `2.25.<uuid>` was tried and **does not work**: Go's `x509.ParseCertificate` rejects certificates whose extension OID has a 128-bit component (`malformed extension OID field`) | Mai registers an IANA PEN. Until it is assigned, every OID lives in **one file, `internal/pki/oids.go`**, under the RFC 5612 documentation PEN `1.3.6.1.4.1.32473` as a compile-time placeholder for PRs 1–5. A release guard refuses to build or tag a release while the placeholder is set, and the assigned PEN is swapped in before PR 6. A unit test checks that every sub-identifier fits in `int32` and that a test certificate using every OID round-trips through `x509.ParseCertificate` |
+| C10 **locked** | Existing bug: `/pki/crl.pem` is signed by the **current** intermediate but lists serials issued by **previous** intermediates; RFC 5280 verifiers ignore those entries | Per-issuer CRLs (section 7.4), `issuer_fp` on `cert_serials`, scoped to PR 4. CECI's own deny-list is unaffected |
 | C11 | `buildRequest` refuses TTLs under 1 h; code-signing needs 15 min | Separate code-signing issue path with its own 15 min–24 h bounds; the M1–M4 minimum is unchanged |
 | C12 | Four-eyes `change_requests` has `env_id NOT NULL` and an action CHECK; signing requests don't fit | New `signing_requests` table, same decision rules |
-| C13 **decision** | Shamir sealed start + single node + short-lived certs: after a restart (Windows update, power cut) nothing renews until K people unseal. A 4 h fleet is down after about 2 h | Document it; `ceci doctor` warns when `shamir` and any profile under 24 h are both in use; recommend 24 h profiles with Shamir. Optional later: a TPM/DPAPI-sealed auto-unseal share |
-| C14 | `DESIGN.md` describes a Unix socket listener and a `passphrase` KEK that were never built | Out of scope; sealed mode uses a loopback HTTP listener instead. `DESIGN.md` is corrected in PR 1 |
+| C13 **locked** | Shamir sealed start + single node + short-lived certs: after a restart (Windows update, power cut) nothing renews until K people unseal; a 4 h fleet would be down after about 2 h | **Live Shamir unseal is dropped.** Master-key loading stays unattended (TPM 2.0 / DPAPI / `systemd-creds` sealing is a future option). Shamir remains only as an offline CLI for splitting cold backup copies of the key, never in the boot path (section 10.3) |
+| C14 | `DESIGN.md` describes a Unix socket listener and a `passphrase` KEK that were never built | Out of scope for M5. `DESIGN.md` is corrected in PR 1 |
 | C15 | `ceci agent` has no heartbeat; "last-seen" cannot be shown today | New heartbeat endpoint (section 9.2); older agents show "unknown" |
 | C16 | `authenticate` treats every Bearer value as a CECI API token | CECI does not accept its own JWTs in M5; they are for downstream services. Accepting them would need a new auth method and is not required by the brief |
 | C17 | `gigic` authenticating "via OIDC/TOTP": CECI's OIDC is a browser flow; no CLI login exists | M5: CI uses a service API token or mTLS; humans approve in the web UI (where OIDC/TOTP apply). Device-code login is a later item |
@@ -967,8 +1011,8 @@ section's status. No PR changes the behaviour of an M1–M4 route.
 
 | PR | Scope | Migration | Tests (highlights) |
 |---|---|---|---|
-| **1 · M5A-0** docs + CI | this RFC, `OID-REGISTRY.md`, `docs/rfc/README.md`, `DESIGN.md` corrections (C14), cross-build CI job | — | CI only |
-| **2 · M5A-1** signed envelope | `internal/sigenv` (PAE, Ed25519 + ML-DSA-65, strict parse), `cmd/ceci-license` (keygen, sign, inspect, verify), golden test vectors in `testdata/` | — | vectors, tamper each byte of payload/sig/type, one-of-two signature fails, unknown kid, size cap |
+| **1 · M5A-0** docs, OIDs + CI | this RFC, `OID-REGISTRY.md`, `docs/rfc/README.md`, `DESIGN.md` corrections (C14); `internal/pki/oids.go` (placeholder PEN 32473, nothing emits it yet) with its test and the release guard; cross-build CI job | — | OID test: every sub-identifier fits `int32`, a test certificate carrying every OID parses with `x509.ParseCertificate`; release guard fails while the placeholder is set |
+| **2 · M5A-1** signed envelope | `internal/sigenv` (PAE with context, `Signer`/`Verifier`, Ed25519, required/optional trust sets, strict parse), `cmd/ceci-license` (keygen, sign, inspect, verify), golden test vectors in `testdata/` | — | vectors, tamper each byte of payload/sig/type/context, wrong context rejected, unknown alg/kid ignored, invalid optional signature rejects, missing required signature rejects, size cap |
 | **3 · M5A-2** license controller | `internal/license`, state machine, clock high-water, `/v1/license*`, `ceci license`, audit, webhooks, metrics, UI page + banner. `Require()` exists but nothing calls it yet | 0008 | table-driven `Eval` over every boundary (±1 ms), clock rollback, replace/force rules, restart does not re-announce, metrics text |
 | **4 · M5B-1** trust stream + CRLs | `trust_events`, `/v1/trust/events` with `Last-Event-ID`, `TrustSink`, revocation/rotation/license events, per-issuer CRLs + CDP, `issuer_fp` backfill | 0009 | replay after reconnect, overflow → reload, permission re-check, CRL per issuer verifies with `x509.RevocationList.CheckSignatureFrom`, legacy CRL unchanged |
 | **5 · M5B-2** JWT + JWKS | `signing_keys` (jwt), rotation job, `/.well-known/jwks.json`, `/v1/auth/token`, `token_audiences` API, `contains()` intersection, perms `use`/`sign` | 0010 (part) | intersection property tests (never wider than any input), mTLS vs token callers, `cnf` binding, exp capped by cert, rotation overlap, JWKS shape vs RFC 8037 |
@@ -979,7 +1023,7 @@ section's status. No PR changes the behaviour of an M1–M4 route.
 | **10 · M5D-2** fleet tokens + bulk revoke + UI | `fleet_tokens`, `ceci_flt_` enrollment, seat cap, bulk revoke, Fleet page | 0012 (tokens) | `max_uses` under concurrent enrollments, CIDR, reinstall dedupe, seat cap 402, bulk revoke emits events and rebuilds CRL once |
 | **11 · M5E-1** custom roles | `roles` table, `RolePerms`, API + Settings UI | 0013 | built-in behaviour identical (existing rbac tests unchanged), delete-in-use 409, owner-only for admin/sign roles |
 | **12 · M5E-2** KV interpolation | renderer, per-file flag, editor toggle | 0014 | cycles, depth/size limits, permission refusal is all-or-nothing, existing `${kv:` content untouched when off |
-| **13 · M5E-3** Shamir unseal | `internal/shamir`, sealed listener, `ceci kek split`, `ceci unseal`, doctor warning | — | split/combine all K-subsets, wrong share detection, sealed routes 503, Windows service start |
+| **13 · M5E-3** offline Shamir backup utility | `internal/shamir`, `ceci kek split`, `ceci kek combine --check` (no server, no network) | — | split/combine every K-subset, fewer than K fails, CRC typo detection, combined key opens a fixture database |
 
 `migrations` numbers are fixed in this RFC; if PR order changes, numbers follow merge order.
 
@@ -1001,7 +1045,7 @@ first takes effect in PR 7 and PR 10, where the gated features themselves arrive
 
 ## 15. Open questions
 
-1. C3, C5, C7, C9, C13 above.
+1. The IANA PEN number (C9), needed before PR 6.
 2. Should `max_agents` also count single-use-enrolled services, or only fleet hosts (this RFC: fleet hosts only)?
 3. Default JWT rotation period (7 d proposed) and default audience TTL (15 min proposed).
 4. Is `instance` binding (license bound to the root CA fingerprint) wanted, given that a CA rebuild then needs a new

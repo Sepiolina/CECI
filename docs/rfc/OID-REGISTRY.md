@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Draft**, allocated by [RFC-005](RFC-005-ZERO-TRUST-CONTROL-PLANE.md). Becomes frozen when the first release that emits any of these OIDs is tagged. |
+| Status | **Draft**, allocated by [RFC-005](RFC-005-ZERO-TRUST-CONTROL-PLANE.md). Root arc: placeholder RFC 5612 PEN 32473 until the IANA PEN is assigned. Becomes frozen when the first release that emits any of these OIDs is tagged. |
 | Rule | An OID listed here is never reused for another meaning, even after it is deprecated. Changes to a structure get a new version number inside the structure, not a new OID, unless the change is incompatible. |
 
 ## 1. Root arc
@@ -23,9 +23,15 @@ Alternatives that were checked and rejected:
 | Someone else's PEN, or a made-up "temporary" `1.3.6.1.4.1.x` | Squatting: the arc belongs to another organization and a later change of OID breaks every deployed verifier |
 | UUID arc `2.25.<uuid>` (ITU-T X.667, needs no registration) | **Go cannot parse it in extensions or EKUs.** Its 128-bit component does not fit `asn1.ObjectIdentifier` (`[]int`); a certificate whose extension OID is `2.25.<uuid>.1.1` fails `x509.ParseCertificate` with `x509: malformed extension OID field`, which would break CECI's own mTLS and every Go verifier such as GIGI. (Verified with Go 1.24 and an OpenSSL-made certificate; `certificatePolicies` alone does parse, because Go 1.22 added `x509.OID` for policies only.) |
 
-Until the PEN exists, code and tests use the **documentation arc** `2.999.1` (`joint-iso-itu-t example`) through a
-single constant in `internal/pki/oid.go`. A release build MUST fail (`go test` in the release workflow) while that
-constant still points into `2.999`.
+Until the PEN is assigned (locked decision C9), code and tests use the **RFC 5612 documentation PEN 32473**
+(`1.3.6.1.4.1.32473`, reserved by IANA for examples and documentation) as a compile-time placeholder. Rules:
+
+- Every OID is defined once, in `internal/pki/oids.go`; nothing else spells an OID.
+- A unit test checks that every sub-identifier fits in `int32` and that a test certificate carrying every extension,
+  EKU and policy OID round-trips through `x509.ParseCertificate`.
+- A release guard (a test that runs in the release workflow) fails while the root arc is still `1.3.6.1.4.1.32473`,
+  so no release can ship with the placeholder. The assigned PEN replaces it before PR 6, the first PR that puts these
+  OIDs into real certificates.
 
 Throughout this document `id-ceci` stands for the root arc above.
 
@@ -46,8 +52,8 @@ Throughout this document `id-ceci` stands for the root arc above.
 | `id-ceci.5` | `id-ceci-alg` | arc: algorithm identifiers | reserved (CECI uses NIST/IETF OIDs; none defined) | — |
 | `id-ceci.99` | `id-ceci-test` | arc: tests and experiments | allocated | MUST NOT appear in certificates issued by a production CECI |
 
-Dotted examples, with PEN 12345 as a stand-in: `id-ceci-ce-capabilities` = `1.3.6.1.4.1.12345.1.1`;
-`id-ceci-kp-artifactSigner` = `1.3.6.1.4.1.12345.2.1`.
+Dotted examples with the placeholder PEN: `id-ceci-ce-capabilities` = `1.3.6.1.4.1.32473.1.1`;
+`id-ceci-kp-artifactSigner` = `1.3.6.1.4.1.32473.2.1`.
 
 ## 3. `id-ceci-ce-capabilities`
 
