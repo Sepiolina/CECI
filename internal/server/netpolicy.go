@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"ceci/internal/audit"
+	"ceci/internal/store"
 )
 
 // NetPolicy limits where an environment's data can be reached from.
@@ -22,10 +23,14 @@ type NetPolicy struct {
 	DenyCIDRs []string `json:"deny_cidrs"`
 	// RequireMTLS accepts only callers that authenticated with a client certificate.
 	RequireMTLS bool `json:"require_mtls"`
+	// AutoMapCIDRs: callers from here who leave the environment out of the
+	// path (GET /v1/config/api.env) get this environment. The most specific
+	// range wins; the same range cannot map two environments of a project.
+	AutoMapCIDRs []string `json:"auto_map_cidrs"`
 }
 
 func (p *NetPolicy) empty() bool {
-	return len(p.AllowCIDRs) == 0 && len(p.DenyCIDRs) == 0 && !p.RequireMTLS
+	return len(p.AllowCIDRs) == 0 && len(p.DenyCIDRs) == 0 && !p.RequireMTLS && len(p.AutoMapCIDRs) == 0
 }
 
 // normalize validates the entries and rewrites single addresses as /32 or /128.
@@ -56,7 +61,10 @@ func (p *NetPolicy) normalize() error {
 	if p.AllowCIDRs, err = clean(p.AllowCIDRs, "allow_cidrs"); err != nil {
 		return err
 	}
-	p.DenyCIDRs, err = clean(p.DenyCIDRs, "deny_cidrs")
+	if p.DenyCIDRs, err = clean(p.DenyCIDRs, "deny_cidrs"); err != nil {
+		return err
+	}
+	p.AutoMapCIDRs, err = clean(p.AutoMapCIDRs, "auto_map_cidrs")
 	return err
 }
 
@@ -115,6 +123,9 @@ func parseNetPolicy(raw string) *NetPolicy {
 	if p.DenyCIDRs == nil {
 		p.DenyCIDRs = []string{}
 	}
+	if p.AutoMapCIDRs == nil {
+		p.AutoMapCIDRs = []string{}
+	}
 	return p
 }
 
@@ -163,4 +174,78 @@ func (s *Server) netGuard(next http.Handler) http.Handler {
 		} // a missing environment is reported by the handler
 		next.ServeHTTP(w, r)
 	})
+}
+
+// autoEnv picks the environment for routes that leave it out of the path,
+// from the caller's address and the project's auto_map_cidrs. The most
+// specific matching range wins. The answer carries X-CECI-Env.
+func (s *Server) autoEnv(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pj := project(r)
+		ip, err := netip.ParseAddr(info(r).IP)
+		if err != nil {
+			problem(w, 400, "client address unknown")
+			return
+		}
+		ip = ip.Unmap()
+		rows, err := s.st.R.QueryContext(r.Context(), `SELECT e.name, e.network_policy FROM environments e
+			JOIN projects p ON p.id = e.project_id WHERE p.name = ?`, pj)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		best, bestBits := "", -1
+		for rows.Next() {
+			var name, raw string
+			if rows.Scan(&name, &raw) != nil {
+				continue
+			}
+			for _, c := range parseNetPolicy(raw).AutoMapCIDRs {
+				if p, err := netip.ParsePrefix(c); err == nil && p.Contains(ip) && p.Bits() > bestBits {
+					best, bestBits = name, p.Bits()
+				}
+			}
+		}
+		rows.Close()
+		if best == "" {
+			problem(w, 404, fmt.Sprintf("no environment of project %s is mapped to address %s: name the environment in the path, or add the address to an environment's auto_map_cidrs", pj, ip))
+			return
+		}
+		if rc := chi.RouteContext(r.Context()); rc != nil {
+			rc.URLParams.Add("env", best)
+		}
+		w.Header().Set("X-CECI-Env", best)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// handleAutoEnv says which environment this caller's address maps to.
+func (s *Server) handleAutoEnv(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]string{"project": project(r), "env": chi.URLParam(r, "env"), "ip": info(r).IP})
+}
+
+// checkAutoMapUnique refuses a range another environment of the project maps already.
+func checkAutoMapUnique(ctx context.Context, q store.Querier, projectID, envID int64, p *NetPolicy) error {
+	if p == nil || len(p.AutoMapCIDRs) == 0 {
+		return nil
+	}
+	rows, err := q.QueryContext(ctx, "SELECT name, network_policy FROM environments WHERE project_id = ? AND id != ?", projectID, envID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, raw string
+		if rows.Scan(&name, &raw) != nil {
+			continue
+		}
+		for _, other := range parseNetPolicy(raw).AutoMapCIDRs {
+			for _, mine := range p.AutoMapCIDRs {
+				if other == mine {
+					return errStatus(409, "%s is already mapped to environment %s; use a more specific range, or remove it there first", mine, name)
+				}
+			}
+		}
+	}
+	return rows.Err()
 }

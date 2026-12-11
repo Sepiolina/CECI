@@ -233,6 +233,9 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	if !s.authorize(w, r, auth.PermWrite, res, envName) {
 		return
 	}
+	if s.fourEyes(w, r, "put") {
+		return
+	}
 	var in putConfigInput
 	if err := decode(r, &in); err != nil {
 		s.fail(w, r, err)
@@ -354,7 +357,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			if in.Message != "" {
 				detail["message"] = in.Message
 			}
-			e.Detail = detail
+			e.Detail = mergeDetail(e.Detail, detail)
 			if err := s.audit.LogTx(r.Context(), tx, e); err != nil {
 				return err
 			}
@@ -412,6 +415,9 @@ func (s *Server) handleDeleteConfig(w http.ResponseWriter, r *http.Request) {
 	if !s.authorize(w, r, auth.PermWrite, res, envName) {
 		return
 	}
+	if s.fourEyes(w, r, "delete") {
+		return
+	}
 	reason := r.URL.Query().Get("reason")
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
 		env, err := getEnv(r.Context(), tx, pj, envName)
@@ -430,7 +436,7 @@ func (s *Server) handleDeleteConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		s.publishAfter(tx, change{Kind: "config", Op: "delete", Project: pj, Env: envName, Name: name, Rev: int64(c.HeadVersion)})
 		e := s.ev(r, "config.delete", res, envName)
-		e.Reason, e.Detail = reason, map[string]any{"versions": c.HeadVersion}
+		e.Reason, e.Detail = reason, mergeDetail(e.Detail, map[string]any{"versions": c.HeadVersion})
 		return s.audit.LogTx(r.Context(), tx, e)
 	})
 	if err != nil {
@@ -473,6 +479,9 @@ func (s *Server) handleConfigRollback(w http.ResponseWriter, r *http.Request) {
 	pj, envName, name := project(r), chi.URLParam(r, "env"), chi.URLParam(r, "name")
 	res := configResource(pj, envName, name)
 	if !s.authorize(w, r, auth.PermWrite, res, envName) {
+		return
+	}
+	if s.fourEyes(w, r, "rollback") {
 		return
 	}
 	var in struct {
@@ -521,7 +530,7 @@ func (s *Server) handleConfigRollback(w http.ResponseWriter, r *http.Request) {
 		}
 		s.publishAfter(tx, change{Kind: "config", Op: "rollback", Project: pj, Env: envName, Name: name, Rev: int64(ver)})
 		e := s.ev(r, "config.rollback", res, envName)
-		e.Reason, e.Detail = in.Reason, map[string]any{"from": c.HeadVersion, "to": in.Version, "version": ver}
+		e.Reason, e.Detail = in.Reason, mergeDetail(e.Detail, map[string]any{"from": c.HeadVersion, "to": in.Version, "version": ver})
 		if err := s.audit.LogTx(r.Context(), tx, e); err != nil {
 			return err
 		}

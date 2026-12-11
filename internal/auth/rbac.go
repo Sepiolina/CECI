@@ -123,6 +123,9 @@ type Principal struct {
 	CertSerial  string    `json:"-"`
 	SessionHash string    `json:"-"`
 	CSRF        string    `json:"-"`
+	// SetupOnly: signed in, but must set up two-factor sign-in before
+	// anything else (auth.totp: required).
+	SetupOnly bool `json:"setup_only,omitempty"`
 }
 
 // Can reports whether the principal has perm on resource.

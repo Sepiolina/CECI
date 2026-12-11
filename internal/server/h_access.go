@@ -33,6 +33,8 @@ type principalInput struct {
 	Password    string          `json:"password"`
 	Disabled    *bool           `json:"disabled"`
 	Bindings    *[]auth.Binding `json:"bindings"`
+	// ResetTOTP turns off a user's two-factor sign-in (lost phone). Owners only.
+	ResetTOTP bool `json:"reset_totp"`
 }
 
 // canGrant prevents privilege escalation: only owners may grant the owner role.
@@ -170,6 +172,21 @@ func (s *Server) handleUpdatePrincipal(w http.ResponseWriter, r *http.Request) {
 				return errStatus(400, "%s", err.Error())
 			}
 			changes["password"] = "reset"
+		}
+		if in.ResetTOTP {
+			if !me.IsOwner() {
+				return errStatus(403, "only an owner can reset someone's two-factor sign-in")
+			}
+			if id == me.ID {
+				return errStatus(400, "turn off your own two-factor sign-in under Account (it needs a code)")
+			}
+			if _, err := tx.ExecContext(r.Context(), "DELETE FROM totp WHERE principal_id = ?", id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(r.Context(), "DELETE FROM sessions WHERE principal_id = ?", id); err != nil {
+				return err
+			}
+			changes["totp"] = "reset"
 		}
 		if n, err := auth.CountOwners(r.Context(), tx); err != nil {
 			return err

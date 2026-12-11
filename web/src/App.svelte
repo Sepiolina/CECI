@@ -14,6 +14,8 @@
   import ProjectSwitcher from './lib/components/ProjectSwitcher.svelte';
   import NewProject from './routes/NewProject.svelte';
   import Configs from './routes/Configs.svelte';
+  import Approvals from './routes/Approvals.svelte';
+  import TwoFactor from './lib/components/TwoFactor.svelte';
   import ConfigEdit from './routes/ConfigEdit.svelte';
   import Compare from './routes/Compare.svelte';
   import Collections from './routes/Collections.svelte';
@@ -29,7 +31,7 @@
 
   onMount(async () => {
     await loadMe();
-    if (session.me) await loadProjects().catch(toastError);
+    if (session.me && !session.me.principal.setup_only) await loadProjects().catch(toastError);
   });
 
   // The URL names the project (/p/<name>/...); short links to project pages get the current one.
@@ -63,6 +65,7 @@
   }
 
   async function onLogin() {
+    if (session.me?.principal.setup_only) return; // first: set up two-factor sign-in
     await loadProjects().catch(toastError);
   }
 
@@ -78,6 +81,7 @@
     { href: '/configs', label: 'Config files', icon: 'file' },
     { href: '/compare', label: 'Compare', icon: 'columns' },
     { href: '/collections', label: 'Key-value data', icon: 'db' },
+    { href: '/approvals', label: 'Approvals', icon: 'check' },
   ];
   const globalNav = $derived([
     { href: '/certificates', label: 'Certificates', icon: 'cert', show: true },
@@ -100,6 +104,14 @@
   <div class="boot faint">Loading…</div>
 {:else if !session.me}
   <Login onlogin={onLogin} />
+{:else if session.me.principal.setup_only}
+  <div class="setup-2fa">
+    <div class="card" style="width:min(460px,100%)">
+      <p class="faint small">Signed in as <b>{session.me.principal.name}</b>. This CECI requires two-factor sign-in: set it up to continue.</p>
+      <TwoFactor ondone={async () => { await loadMe(); await onLogin(); }} />
+      <button class="btn ghost sm" style="margin-top:10px" onclick={logout}>Sign out</button>
+    </div>
+  </div>
 {:else}
   <div class="shell">
     <aside class="side">
@@ -160,6 +172,8 @@
           <ConfigEdit env={m.env} name={m.name} />
         {:else if match('/configs', p)}
           <Configs />
+        {:else if match('/approvals', p)}
+          <Approvals />
         {:else if match('/compare', p)}
           <Compare />
         {:else if match('/collections/:env/:name', p)}
@@ -189,6 +203,7 @@
 <Toasts />
 
 <style>
+  .setup-2fa { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
   .boot { height: 100vh; display: grid; place-items: center; }
   .shell { display: grid; grid-template-columns: 228px 1fr; min-height: 100vh; }
   .side {

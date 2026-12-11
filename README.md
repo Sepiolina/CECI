@@ -32,7 +32,7 @@ See [DESIGN.md](DESIGN.md) for the full design and roadmap.
 |---|---|
 | M1 core: configs, compare, KV, encryption, local auth, tokens, audit, web app, pm2/systemd | **done** |
 | M2 certificates: internal CA, tracking + expiry alerts, bundle download, mTLS, file injection | **done** |
-| M3 access: IP allow-lists per env, OIDC sign-in, row-level security | **done** (auto-map by IP and four-eyes approval come later) |
+| M3 access: IP allow-lists per env, OIDC sign-in, row-level security, IP auto-map, four-eyes approval, TOTP | **done** (CEL IP rules and OIDC tokens from services come later) |
 | M4 polish: scheduled backups + restore, Prometheus metrics, live updates (SSE), `ceci agent` | **done** (merge view and Docker/GoReleaser come later) |
 
 ## Quick start
@@ -155,7 +155,10 @@ Access rules follow the same shape: `proj/<project>/env/<env>/config/<name>`; an
 |---|---|
 | `GET/POST /v1/projects`, `GET/PATCH/DELETE /v1/projects/{project}` | projects (delete needs `?confirm=<name>`) |
 | `GET/POST /v1/envs`, `PATCH/DELETE /v1/envs/{env}` | environments |
-| `PATCH /v1/envs/{env}` with `network_policy` | who can reach an environment (IP ranges, mTLS) |
+| `PATCH /v1/envs/{env}` with `network_policy` | who can reach an environment (IP ranges, mTLS, auto-map) |
+| `GET /v1/config/{name}`, `/v1/kv/{coll}[/{key}]`, `GET /v1/env` | the same, environment picked from the caller's address |
+| `GET /v1/changes`, `GET .../{id}`, `POST .../{id}/approve\|reject` | four-eyes change requests |
+| `GET /v1/auth/totp`, `POST /v1/auth/totp/setup\|enable\|disable\|recovery-codes` | two-factor sign-in |
 | `GET /v1/auth/methods`, `GET /v1/auth/oidc/start`, `.../callback` | sign-in options, single sign-on |
 | `POST .../collections/{coll}/rls/test` | try a row-level security policy |
 | `GET/PUT/DELETE /v1/envs/{env}/configs/{name}` | config content (`?format=raw\|json\|yaml\|dotenv\|export`, `?version=N`) |
@@ -201,6 +204,26 @@ curl -X PATCH -H "Authorization: Bearer $CECI_TOKEN" -d '{"reason": "lock prod",
 
 Other callers get 403, audited as `ip_denied`, and lists leave the environment out. The policy itself
 stays editable from anywhere, so a mistake cannot lock you out.
+
+**Auto-map by address.** Add `auto_map_cidrs` to an environment's policy, and apps calling from there can
+leave the environment out of the path: `GET /v1/config/app.env`, `/v1/kv/{coll}/{key}` (or
+`/v1/projects/{p}/config/…`) resolve it from the caller's address, so where an app runs decides
+whether it gets prod or staging. The most specific range wins; the answer says which in `X-CECI-Env`;
+`GET /v1/env` tells a host which environment it maps to. The allow list and permissions still apply.
+`ceci run` without `--env` uses it.
+
+**Four-eyes approval.** Turn on *Four-eyes* for an environment (Settings → Environments; it needs at
+least two people who can change its configs). Config changes there (save, restore, delete) then wait
+on the **Approvals** page instead of applying: another person, not a service, sees the diff and
+approves or rejects it; the author can withdraw it. On approval the change is applied as the author's,
+with the approver in the audit log, and only if the config is still at the version it was made on.
+Requests expire after 7 days. Key-value data is not held up.
+
+**Two-factor sign-in (TOTP).** Under Settings → Account, users who sign in with a CECI password can add
+an authenticator app (QR code) and get 10 one-time recovery codes. `auth.totp: required` makes everyone
+set it up right after signing in. An owner can reset it for someone who lost their phone (Settings →
+Services & tokens → Reset 2FA), or from the server: `ceci admin reset-totp NAME`. Single sign-on users
+use their provider's two-factor sign-in.
 
 **Single sign-on (OIDC).** Any OpenID Connect provider works (Keycloak, Authentik, Zitadel, Dex,
 Google, Entra ID). Register CECI with the redirect URL `<public_url>/v1/auth/oidc/callback`, then set
@@ -353,7 +376,7 @@ ceci init     [--data-dir DIR] [--admin NAME] [--password PW]
 ceci serve    [--config FILE] [--env-file FILE]
 ceci doctor   [--config FILE] [--env-file FILE]
 ceci service  install|start|stop|status|remove      # Windows
-ceci admin    reset-password NAME
+ceci admin    reset-password NAME | reset-totp NAME
 ceci audit    verify | prune
 ceci backup   --out FILE
 ceci restore  [--yes] BACKUP.db                     # with CECI stopped

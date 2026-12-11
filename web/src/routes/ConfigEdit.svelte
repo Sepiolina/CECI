@@ -122,9 +122,13 @@
     if (reason === null) return;
     saving = true;
     try {
-      const r = await api.put<{ config: ConfigFile; unchanged: boolean }>(base, {
+      const r = await api.put<{ config: ConfigFile; unchanged: boolean; pending_approval?: boolean; message?: string }>(base, {
         content: draft, format, message, reason, base_version: cfg?.head_version ?? 0,
       });
+      if (r.pending_approval) {
+        toast(r.message ?? 'Sent for approval', 'info', { label: 'Approvals', fn: () => navigate('/approvals') });
+        return;
+      }
       const created = isNew;
       cfg = r.config;
       saved = draft;
@@ -150,7 +154,8 @@
       : await ask({ title: `Restore version ${v}?`, message: 'This creates a new version with the old content. Nothing is lost.', confirm: 'Restore' });
     if (reason === null) return;
     try {
-      await api.post(`${base}/rollback`, { version: v, reason });
+      const r = await api.post<{ pending_approval?: boolean; message?: string }>(`${base}/rollback`, { version: v, reason });
+      if (r?.pending_approval) return toast(r.message ?? 'Sent for approval', 'info');
       diffVersion = null;
       await load();
       toast(`Restored v${v} as a new version`);
@@ -169,7 +174,8 @@
     });
     if (ok === null) return;
     try {
-      await api.del(`${base}?reason=${enc(env_?.protected ? ok : '')}`);
+      const r = await api.del<{ pending_approval?: boolean; message?: string }>(`${base}?reason=${enc(env_?.protected ? ok : '')}`);
+      if (r?.pending_approval) return toast(r.message ?? 'Sent for approval', 'info');
       toast(`Deleted ${name} from ${env}`);
       loadEnvs();
       navigate('/configs');

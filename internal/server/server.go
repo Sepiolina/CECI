@@ -106,10 +106,27 @@ func (s *Server) projectRoutes(r chi.Router) {
 	r.Get("/compare", s.handleCompare)
 	r.Get("/collections", s.handleListAllCollections)
 	r.Get("/events", s.handleEvents)
+	r.Get("/changes", s.handleListChanges)
+	r.Get("/changes/{id}", s.handleGetChange)
+	r.Post("/changes/{id}/approve", s.handleApproveChange)
+	r.Post("/changes/{id}/reject", s.handleRejectChange)
 	// An environment's data: guarded by its network policy.
 	r.Group(func(r chi.Router) {
 		r.Use(s.netGuard)
 		s.envDataRoutes(r)
+	})
+	// The same without an environment in the path: it comes from the
+	// caller's address (auto_map_cidrs), then the same guard applies.
+	r.Group(func(r chi.Router) {
+		r.Use(s.autoEnv, s.netGuard)
+		r.Get("/env", s.handleAutoEnv)
+		r.Get("/config/{name}", s.handleGetConfig)
+		r.Get("/kv/{coll}", s.handleKVList)
+		r.Get("/kv/{coll}/{key}", s.handleKVGet)
+		r.Put("/kv/{coll}/{key}", s.handleKVPut)
+		r.Patch("/kv/{coll}/{key}", s.handleKVPatch)
+		r.Delete("/kv/{coll}/{key}", s.handleKVDelete)
+		r.Post("/kv/{coll}/{key}/incr", s.handleKVIncr)
 	})
 }
 
@@ -160,6 +177,11 @@ func (s *Server) Handler() http.Handler {
 			r.Use(s.requireAuth)
 			r.Post("/auth/logout", s.handleLogout)
 			r.Get("/auth/me", s.handleMe)
+			r.Get("/auth/totp", s.handleTOTPStatus)
+			r.Post("/auth/totp/setup", s.handleTOTPSetup)
+			r.Post("/auth/totp/enable", s.handleTOTPEnable)
+			r.Post("/auth/totp/disable", s.handleTOTPDisable)
+			r.Post("/auth/totp/recovery-codes", s.handleTOTPRecovery)
 			r.Post("/auth/password", s.handleChangePassword)
 			r.Get("/info", s.handleInfo)
 			r.Get("/stats", s.handleStats)
@@ -458,6 +480,13 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			problem(w, 401, "authentication required")
 			return
 		}
+		if p := principal(r); p.SetupOnly && !setupOnlyAllowed(r.URL.Path) {
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(403)
+			_ = json.NewEncoder(w).Encode(map[string]any{"type": "about:blank", "title": "Forbidden", "status": 403,
+				"detail": "set up two-factor sign-in first (it is required on this CECI)", "totp_setup_required": true})
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -473,6 +502,9 @@ func (s *Server) ev(r *http.Request, action, resource, env string) audit.Event {
 		}
 	}
 	e := audit.Event{RequestID: ri.ID, IP: ri.IP, UserAgent: ri.UA, Action: action, Resource: resource, Env: env}
+	if a := approvalFrom(r); a != nil { // an approved change being applied
+		e.Detail = map[string]any{"approved_by": a.ByName, "change_request": a.ID}
+	}
 	if p := ri.Principal; p != nil {
 		e.ActorID, e.ActorName, e.ActorKind, e.AuthMethod = p.ID, p.Name, p.Kind, p.Method
 		if p.TokenID != "" {
