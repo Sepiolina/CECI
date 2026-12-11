@@ -393,6 +393,17 @@ type Verifier interface {
 
 ### 4.3 Verification policy
 
+The package's only verification entry point takes the expected context as a **required** argument; there is no
+variant without it, so a caller cannot forget it:
+
+```go
+// Open verifies env and returns its payload. expectedContext ("ceci-license-v1" or
+// "ceci-artifact-v1") and expectedType are required; a mismatch is an error.
+func Open(env []byte, expectedContext, expectedType string, trust TrustSet) (payload []byte, err error)
+```
+
+PR 2 tests that a valid license envelope fails `Open` with `ceci-artifact-v1` and the other way round.
+
 A verifier holds a **trust set**: verifier keys, each marked `required` or `optional`, for one context.
 It MUST:
 
