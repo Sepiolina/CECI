@@ -33,6 +33,12 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # RFC-005 C9: a release must not ship the RFC 5612 placeholder PEN.
+      # Fails here, before anything is built or published, until
+      # internal/pki/oids.go has CECI's assigned IANA number.
+      - name: Release guard (OID PEN)
+        run: go vet -tags release ./internal/pki
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
