@@ -21,6 +21,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
+		TOTP     string `json:"totp"` // code from the authenticator app, or a recovery code
 	}
 	if err := decode(r, &body); err != nil {
 		s.fail(w, r, err)
@@ -49,15 +50,28 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	ok, limited := s.loginSecondStep(w, r, p, body.TOTP)
+	if !ok {
+		return
+	}
 	var raw string
 	err = s.st.Tx(r.Context(), func(tx *store.Tx) error {
 		var err error
 		if raw, err = s.auth.CreateSession(r.Context(), tx, p, ri.IP, ri.UA); err != nil {
 			return err
 		}
+		if limited {
+			if err := s.auth.LimitSession(r.Context(), tx, p.SessionHash, true); err != nil {
+				return err
+			}
+			p.SetupOnly = true
+		}
 		ri.Principal = p
 		e := s.ev(r, "auth.login", "principal/"+p.Name, "")
 		e.AuthMethod = "password"
+		if s.totpInfo(r.Context(), p)["enabled"] == true {
+			e.AuthMethod = "password+totp"
+		}
 		return s.audit.LogTx(r.Context(), tx, e)
 	})
 	if err != nil {
@@ -90,6 +104,7 @@ type meResp struct {
 	Principal *auth.Principal `json:"principal"`
 	CSRF      string          `json:"csrf,omitempty"`
 	Can       map[string]bool `json:"can"`
+	TOTP      map[string]any  `json:"totp,omitempty"`
 }
 
 func (s *Server) meResponse(p *auth.Principal) meResp {
@@ -100,7 +115,11 @@ func (s *Server) meResponse(p *auth.Principal) meResp {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.meResponse(principal(r)))
+	m := s.meResponse(principal(r))
+	if p := principal(r); p.Kind == "user" {
+		m.TOTP = s.totpInfo(r.Context(), p)
+	}
+	writeJSON(w, 200, m)
 }
 
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {

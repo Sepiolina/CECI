@@ -30,6 +30,8 @@ type Env struct {
 	Collections int    `json:"collections"`
 
 	NetworkPolicy *NetPolicy `json:"network_policy"`
+	// FourEyes: config changes wait for a second person's approval.
+	FourEyes bool `json:"four_eyes"`
 }
 
 func envResource(pj, name string) string { return projectResource(pj) + "/env/" + name }
@@ -37,9 +39,9 @@ func envResource(pj, name string) string { return projectResource(pj) + "/env/" 
 func getEnv(ctx context.Context, q store.Querier, pj, name string) (*Env, error) {
 	e := &Env{Project: pj}
 	var pol string
-	err := q.QueryRowContext(ctx, `SELECT e.id, e.name, e.color, e.protected, e.position, e.created_at, e.network_policy
+	err := q.QueryRowContext(ctx, `SELECT e.id, e.name, e.color, e.protected, e.position, e.created_at, e.network_policy, e.four_eyes
 		FROM environments e JOIN projects p ON p.id = e.project_id WHERE p.name = ? AND e.name = ?`, pj, name).
-		Scan(&e.ID, &e.Name, &e.Color, &e.Protected, &e.Position, &e.CreatedAt, &pol)
+		Scan(&e.ID, &e.Name, &e.Color, &e.Protected, &e.Position, &e.CreatedAt, &pol, &e.FourEyes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errStatus(404, "environment %q not found in project %q", name, pj)
 	}
@@ -49,7 +51,7 @@ func getEnv(ctx context.Context, q store.Querier, pj, name string) (*Env, error)
 
 func (s *Server) handleListEnvs(w http.ResponseWriter, r *http.Request) {
 	pj := project(r)
-	rows, err := s.st.R.QueryContext(r.Context(), `SELECT e.id, e.name, e.color, e.protected, e.position, e.created_at, e.network_policy,
+	rows, err := s.st.R.QueryContext(r.Context(), `SELECT e.id, e.name, e.color, e.protected, e.position, e.created_at, e.network_policy, e.four_eyes,
 		(SELECT COUNT(*) FROM config_files c WHERE c.env_id = e.id),
 		(SELECT COUNT(*) FROM collections c WHERE c.env_id = e.id)
 		FROM environments e JOIN projects p ON p.id = e.project_id WHERE p.name = ? ORDER BY e.position, e.id`, pj)
@@ -63,7 +65,7 @@ func (s *Server) handleListEnvs(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		e := Env{Project: pj}
 		var pol string
-		if err := rows.Scan(&e.ID, &e.Name, &e.Color, &e.Protected, &e.Position, &e.CreatedAt, &pol, &e.Configs, &e.Collections); err != nil {
+		if err := rows.Scan(&e.ID, &e.Name, &e.Color, &e.Protected, &e.Position, &e.CreatedAt, &pol, &e.FourEyes, &e.Configs, &e.Collections); err != nil {
 			s.fail(w, r, err)
 			return
 		}
@@ -83,6 +85,7 @@ type envInput struct {
 	Reason    string  `json:"reason"`
 
 	NetworkPolicy *NetPolicy `json:"network_policy"`
+	FourEyes      *bool      `json:"four_eyes"`
 }
 
 func (in *envInput) validate() error {
@@ -202,6 +205,11 @@ func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
 			before, _ := json.Marshal(cur.NetworkPolicy)
 			after, _ := json.Marshal(in.NetworkPolicy)
 			if string(before) != string(after) {
+				var projectID int64
+				_ = tx.QueryRowContext(r.Context(), "SELECT project_id FROM environments WHERE id = ?", cur.ID).Scan(&projectID)
+				if err := checkAutoMapUnique(r.Context(), tx, projectID, cur.ID, in.NetworkPolicy); err != nil {
+					return err
+				}
 				// Loosening a protected environment's policy needs a reason, like unprotecting it.
 				if cur.Protected && in.Reason == "" {
 					return errStatus(400, "%s is protected: a reason is required to change its network policy", cur.Name)
@@ -210,12 +218,24 @@ func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
 				cur.NetworkPolicy = in.NetworkPolicy
 			}
 		}
+		if in.FourEyes != nil && *in.FourEyes != cur.FourEyes {
+			if *in.FourEyes {
+				if n := s.writersOf(r.Context(), tx, pj, cur.Name); n < 2 {
+					return errStatus(400, "four-eyes needs at least two people who can change configs in %s (there %s %d): add another user first",
+						cur.Name, map[bool]string{true: "is", false: "are"}[n == 1], n)
+				}
+			} else if in.Reason == "" {
+				return errStatus(400, "a reason is required to turn off four-eyes approval")
+			}
+			changes["four_eyes"] = *in.FourEyes
+			cur.FourEyes = *in.FourEyes
+		}
 		pol, _ := json.Marshal(cur.NetworkPolicy)
 		if cur.NetworkPolicy == nil || cur.NetworkPolicy.empty() {
 			pol = []byte("{}")
 		}
-		_, err = tx.ExecContext(r.Context(), "UPDATE environments SET name = ?, color = ?, protected = ?, position = ?, network_policy = ? WHERE id = ?",
-			cur.Name, cur.Color, cur.Protected, cur.Position, string(pol), cur.ID)
+		_, err = tx.ExecContext(r.Context(), "UPDATE environments SET name = ?, color = ?, protected = ?, position = ?, network_policy = ?, four_eyes = ? WHERE id = ?",
+			cur.Name, cur.Color, cur.Protected, cur.Position, string(pol), cur.FourEyes, cur.ID)
 		if err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
 				return errStatus(409, "environment %q already exists", cur.Name)

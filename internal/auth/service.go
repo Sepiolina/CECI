@@ -289,8 +289,9 @@ func (s *Service) SessionPrincipal(ctx context.Context, raw string) (*Principal,
 	h := crypto.SHA256Hex([]byte(raw))
 	var id, exp int64
 	var csrf string
-	err := s.st.R.QueryRowContext(ctx, "SELECT principal_id, csrf, expires_at FROM sessions WHERE id_hash = ?", h).
-		Scan(&id, &csrf, &exp)
+	var limited bool
+	err := s.st.R.QueryRowContext(ctx, "SELECT principal_id, csrf, expires_at, limited FROM sessions WHERE id_hash = ?", h).
+		Scan(&id, &csrf, &exp, &limited)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && exp < store.Now()) {
 		return nil, ErrNotFound
 	}
@@ -301,8 +302,26 @@ func (s *Service) SessionPrincipal(ctx context.Context, raw string) (*Principal,
 	if err != nil {
 		return nil, err
 	}
-	p.Method, p.CSRF, p.SessionHash = "session", csrf, h
+	p.Method, p.CSRF, p.SessionHash, p.SetupOnly = "session", csrf, h, limited
 	return p, nil
+}
+
+// LimitSession marks a session as only allowed to set up two-factor sign-in
+// (limited=true), or lifts that (false).
+func (s *Service) LimitSession(ctx context.Context, q store.Querier, hash string, limited bool) error {
+	_, err := q.ExecContext(ctx, "UPDATE sessions SET limited = ? WHERE id_hash = ?", limited, hash)
+	return err
+}
+
+// LoginFailed counts a failed second step like a wrong password.
+func (s *Service) LoginFailed(name, ip string) {
+	s.fail("ip:" + ip)
+	s.fail("user:" + name)
+}
+
+// LoginAllowed reports whether name/ip are under the failure limit.
+func (s *Service) LoginAllowed(name, ip string) bool {
+	return s.checkRate("ip:"+ip) && s.checkRate("user:"+name)
 }
 
 func (s *Service) DeleteSession(ctx context.Context, tx *store.Tx, hash string) error {

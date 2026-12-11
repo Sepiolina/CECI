@@ -395,7 +395,7 @@ func cmdRun(args []string) error {
 	}
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	cf := addClientFlags(fs)
-	env := fs.String("env", os.Getenv("CECI_ENV"), "environment to read configs from (env CECI_ENV)")
+	env := fs.String("env", os.Getenv("CECI_ENV"), "environment to read configs from (env CECI_ENV); empty: CECI picks it from this host's address (auto_map_cidrs)")
 	proj := fs.String("project", envOr("CECI_PROJECT", "default"), "project the environment belongs to (env CECI_PROJECT)")
 	var cfgNames, certNames multiFlag
 	fs.Var(&cfgNames, "config", "config file to export as environment variables (repeatable)")
@@ -405,16 +405,17 @@ func cmdRun(args []string) error {
 	if len(cmdArgs) == 0 {
 		return errors.New("usage: ceci run [--env E] [--config NAME]... [--cert NAME]... -- COMMAND [ARGS]")
 	}
-	if len(cfgNames) > 0 && *env == "" {
-		return errors.New("--env is required with --config")
-	}
 	c, err := cf.client()
 	if err != nil {
 		return err
 	}
 	vars := map[string]string{}
 	for _, name := range cfgNames {
-		body, err := c.do("GET", "/v1/projects/"+url.PathEscape(*proj)+"/envs/"+url.PathEscape(*env)+"/configs/"+url.PathEscape(name)+"?format=dotenv", nil)
+		path := "/v1/projects/" + url.PathEscape(*proj) + "/envs/" + url.PathEscape(*env) + "/configs/" + url.PathEscape(name)
+		if *env == "" { // CECI chooses the environment mapped to this host's address
+			path = "/v1/projects/" + url.PathEscape(*proj) + "/config/" + url.PathEscape(name)
+		}
+		body, err := c.do("GET", path+"?format=dotenv", nil)
 		if err != nil {
 			return err
 		}

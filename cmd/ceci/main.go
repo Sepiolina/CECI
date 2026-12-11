@@ -32,7 +32,7 @@ Usage:
   ceci serve    [--config FILE] [--env-file FILE]                 run the server
   ceci doctor   [--config FILE] [--env-file FILE]                 check this installation and explain what to fix
   ceci service  install|remove|start|stop|status                  Windows: run CECI as a service
-  ceci admin    reset-password NAME [--config FILE]               set a new password for a user
+  ceci admin    reset-password NAME | reset-totp NAME [--config FILE]               new password, or remove two-factor sign-in (lost phone)
   ceci audit    verify|prune [--config FILE]                      check the audit hash chains / apply retention
   ceci backup   --out FILE [--config FILE]                        write a consistent copy of the database
   ceci restore  [--config FILE] [--yes] BACKUP.db                 replace the database with a backup (CECI stopped)
@@ -196,8 +196,8 @@ func cmdAdmin(args []string) error {
 	fs := flag.NewFlagSet("admin", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "config file")
 	pos := parseFlags(fs, args)
-	if len(pos) != 2 || pos[0] != "reset-password" {
-		return errors.New("usage: ceci admin reset-password NAME")
+	if len(pos) != 2 || (pos[0] != "reset-password" && pos[0] != "reset-totp") {
+		return errors.New("usage: ceci admin reset-password NAME | reset-totp NAME")
 	}
 	ctx := context.Background()
 	a, err := openApp(ctx, *cfgPath)
@@ -205,6 +205,26 @@ func cmdAdmin(args []string) error {
 		return err
 	}
 	defer a.Close()
+	if pos[0] == "reset-totp" { // a lost phone: the server's console is the way back in
+		return a.Store.Tx(ctx, func(tx *store.Tx) error {
+			var id int64
+			if err := tx.QueryRowContext(ctx, "SELECT id FROM principals WHERE name = ? AND kind = 'user'", pos[1]).Scan(&id); err != nil {
+				return fmt.Errorf("user %q not found", pos[1])
+			}
+			res, err := tx.ExecContext(ctx, "DELETE FROM totp WHERE principal_id = ?", id)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return fmt.Errorf("%s has no two-factor sign-in", pos[1])
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE principal_id = ?", id); err != nil {
+				return err
+			}
+			fmt.Println("two-factor sign-in removed for", pos[1], "- they can sign in with the password and set it up again")
+			return a.Audit.LogTx(ctx, tx, auditCLI("auth.totp.reset", "principal/"+pos[1]))
+		})
+	}
 	pw, err := readPassword()
 	if err != nil {
 		return err
