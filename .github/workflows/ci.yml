@@ -89,3 +89,48 @@ jobs:
             if (Test-Path ceci.log) { Get-Content ceci.log -Tail 30 }
             .\ceci.exe service remove
           }
+
+  # The Docker image from source: build it, start it, and wait for its own
+  # health check; then check the release configuration.
+  docker:
+    name: docker image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}"
+          git config "http.${{ github.server_url }}/.extraheader" \
+            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git fetch -q --depth=1 --no-tags origin "+${{ github.ref }}:refs/remotes/origin/ci"
+          git checkout -q --detach refs/remotes/origin/ci
+
+      - name: Build the image
+        run: docker build -f deploy/Dockerfile --build-arg VERSION=ci -t ceci:ci .
+
+      - name: Start it and wait until it is healthy
+        run: |
+          docker run -d --name ceci -p 18080:8080 -e CECI_TLS_INTERNAL=true -e CECI_TLS_HOSTS=localhost ceci:ci
+          for i in $(seq 1 40); do
+            s=$(docker inspect --format '{{.State.Health.Status}}' ceci)
+            echo "health: $s"
+            [ "$s" = healthy ] && break
+            [ "$s" = unhealthy ] && { docker logs ceci; exit 1; }
+            sleep 3
+          done
+          [ "$(docker inspect --format '{{.State.Health.Status}}' ceci)" = healthy ] || { docker logs ceci; exit 1; }
+          curl -fsSk https://127.0.0.1:18080/readyz
+          docker exec ceci /ceci version
+          docker cp ceci:/data/initial-admin-password - >/dev/null   # the first owner's password is there
+          docker exec ceci /ceci doctor
+          docker logs ceci | tail -5
+
+      - name: Check the release configuration
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: check

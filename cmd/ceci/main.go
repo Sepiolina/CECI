@@ -37,6 +37,7 @@ Usage:
   ceci backup   --out FILE [--config FILE]                        write a consistent copy of the database
   ceci restore  [--config FILE] [--yes] BACKUP.db                 replace the database with a backup (CECI stopped)
   ceci agent    [--config agent.yaml] [--once]                    keep this host's certificates up to date (--example for a settings file)
+  ceci health   [--config FILE]                                   exit 0 when the CECI on this machine is ready (Docker HEALTHCHECK)
   ceci ca       show|rotate-intermediate [--config FILE]          internal certificate authority
 
 Service-side commands (talk to a CECI server):
@@ -71,6 +72,8 @@ func main() {
 		err = cmdRestore(args)
 	case "agent":
 		err = cmdAgent(args)
+	case "health":
+		err = cmdHealth(args)
 	case "ca":
 		err = cmdCA(args)
 	case "doctor", "check":

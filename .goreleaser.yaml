@@ -1,0 +1,86 @@
+# GoReleaser: binaries for every platform, archives, checksums, a multi-arch
+# Docker image and the GitHub release. Runs from .github/workflows/release.yml
+# when a v* tag is pushed. Try it locally without publishing:
+#   goreleaser release --snapshot --clean --skip=docker
+version: 2
+project_name: ceci
+
+before:
+  hooks:
+    - sh -c "cd web && npm ci && npm run build"
+
+builds:
+  - id: ceci
+    main: ./cmd/ceci
+    binary: ceci
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version={{ .Version }}"]
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+  - id: cecipack
+    main: ./cmd/cecipack
+    binary: cecipack
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version={{ .Version }}"]
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+
+archives:
+  - id: ceci
+    ids: [ceci, cecipack]
+    name_template: "ceci_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - README.md
+      - LICENSE
+      - deploy/ceci.service
+      - deploy/ecosystem.config.js
+      - deploy/install.sh
+      - deploy/docker-compose.yml
+
+checksum:
+  name_template: SHA256SUMS
+  algorithm: sha256
+
+dockers_v2:
+  - id: ceci
+    ids: [ceci]
+    dockerfile: deploy/Dockerfile.release
+    images: [ghcr.io/sepiolina/ceci]
+    tags:
+      - "{{ .Version }}"
+      - "{{ if not .Prerelease }}{{ .Major }}.{{ .Minor }}{{ end }}"
+      - "{{ if not .Prerelease }}latest{{ end }}"
+    platforms: [linux/amd64, linux/arm64]
+    labels:
+      org.opencontainers.image.title: CECI
+      org.opencontainers.image.description: Configs, key-value data and certificates for your apps, in one binary
+      org.opencontainers.image.source: https://github.com/Sepiolina/CECI
+      org.opencontainers.image.licenses: MIT
+      org.opencontainers.image.version: "{{ .Version }}"
+      org.opencontainers.image.revision: "{{ .FullCommit }}"
+      org.opencontainers.image.created: "{{ .Date }}"
+
+release:
+  github:
+    owner: Sepiolina
+    name: CECI
+  name_template: "CECI {{ .Tag }}"
+  prerelease: auto
+  # The plug-and-play zips made by cecipack in the workflow, next to the archives.
+  extra_files:
+    - glob: ./out/CECI-*.zip
+  footer: |
+    **Plug and play:** download `CECI-<os>-<arch>.zip`, unzip, run `start` (or install the service). See START-HERE.txt inside.
+    **Docker:** `docker run -d -p 8080:8080 -p 8443:8443 -v ceci-data:/data ghcr.io/sepiolina/ceci:{{ .Version }}`
+
+changelog:
+  use: github-native
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"

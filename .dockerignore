@@ -1,0 +1,14 @@
+.git
+bin
+dist
+release
+build
+out
+data
+web/node_modules
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
+*.db
+*.db-*
+master.key
+ceci.yaml

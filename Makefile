@@ -2,7 +2,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 BIN := bin/ceci
 
-.PHONY: all web build test run dev clean dist cecipack release
+.PHONY: all web build test run dev clean dist cecipack release snapshot
 
 all: web build
 
@@ -35,6 +35,9 @@ cecipack:       ## build the release wizard (bin/cecipack)
 
 release: web cecipack  ## start the release wizard: makes release/CECI.zip
 	bin/cecipack
+
+snapshot:       ## a full local release with GoReleaser, nothing published (dist/)
+	goreleaser release --snapshot --clean --skip=docker
 
 clean:
 	rm -rf bin dist release

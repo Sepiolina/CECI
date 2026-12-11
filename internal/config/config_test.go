@@ -42,3 +42,23 @@ func TestFormatDuration(t *testing.T) {
 		}
 	}
 }
+
+// TestContainerEnv: a container is configured with CECI_* variables only.
+func TestContainerEnv(t *testing.T) {
+	t.Setenv("CECI_DATA_DIR", t.TempDir())
+	t.Setenv("CECI_TLS_INTERNAL", "true")
+	t.Setenv("CECI_TLS_HOSTS", "ceci.lan, 10.0.0.5")
+	t.Setenv("CECI_METRICS_ALLOW_CIDRS", "10.0.0.0/8")
+	t.Chdir(t.TempDir()) // no ceci.yaml here
+	c, used, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used != "" || !c.TLS.Internal || len(c.TLS.Hosts) != 2 || c.TLS.Hosts[1] != "10.0.0.5" || c.Metrics.AllowCIDRs[0] != "10.0.0.0/8" {
+		t.Fatalf("env not applied: used=%q tls=%+v metrics=%+v", used, c.TLS, c.Metrics)
+	}
+	t.Setenv("CECI_METRICS_ALLOW_CIDRS", "nonsense")
+	if _, _, err := Load(""); err == nil {
+		t.Fatal("a bad CIDR from the environment was accepted")
+	}
+}
