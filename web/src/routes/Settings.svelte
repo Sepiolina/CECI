@@ -7,6 +7,7 @@
   import Icon from '../lib/components/Icon.svelte';
   import Modal from '../lib/components/Modal.svelte';
   import SettingsNotify from './SettingsNotify.svelte';
+  import SettingsBackups from './SettingsBackups.svelte';
 
   let { tab }: { tab: string } = $props();
 
@@ -15,6 +16,7 @@
     { id: 'access', label: 'Services & tokens', show: true },
     { id: 'audit', label: 'Audit & retention', show: can('audit') },
     { id: 'notifications', label: 'Notifications', show: can('admin') },
+    { id: 'backups', label: 'Backups', show: can('owner') },
     { id: 'account', label: 'Account', show: true },
     { id: 'about', label: 'About', show: true },
   ]);
@@ -425,6 +427,9 @@
 
   {:else if tab === 'notifications'}
     <SettingsNotify />
+
+  {:else if tab === 'backups'}
+    <SettingsBackups />
 
   {:else if tab === 'account'}
     <div class="grid cols-3" style="align-items:start">

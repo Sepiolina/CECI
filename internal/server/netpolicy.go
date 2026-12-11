@@ -153,6 +153,7 @@ func (s *Server) netGuard(next http.Handler) http.Handler {
 			WHERE p.name = ? AND e.name = ?`, pj, env).Scan(&raw)
 		if err == nil {
 			if why := parseNetPolicy(raw).check(r); why != "" {
+				s.metrics.deny("ip")
 				e := s.ev(r, "ip_denied", envResource(pj, env), env)
 				e.Outcome, e.Reason = audit.OutcomeDeny, why
 				s.audit.Log(r.Context(), e)

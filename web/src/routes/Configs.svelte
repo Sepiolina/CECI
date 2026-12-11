@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type ConfigFile } from '../lib/api';
+  import { api, scoped, type ConfigFile } from '../lib/api';
   import { link, navigate, query, setQuery } from '../lib/router.svelte';
   import { can, envs, toastError } from '../lib/state.svelte';
   import { ago, bytes, formats, guessFormat } from '../lib/util';
@@ -13,6 +13,23 @@
   let filter = $state('');
   let creating = $state(false);
   let nf = $state({ name: '', env: '', format: 'dotenv' });
+
+  // Live: reload when a config in this project changes (never sent: content).
+  onMount(() => {
+    let es: EventSource | null = null;
+    let pending: ReturnType<typeof setTimeout> | null = null;
+    const connect = () => {
+      es?.close();
+      es = new EventSource(scoped('/v1/events'));
+      es.addEventListener('config', () => {
+        if (pending) clearTimeout(pending);
+        pending = setTimeout(async () => { list = await api.get<ConfigFile[]>('/v1/configs').catch(() => list); }, 250);
+      });
+      es.addEventListener('reconnect', () => setTimeout(connect, 500));
+    };
+    connect();
+    return () => { es?.close(); if (pending) clearTimeout(pending); };
+  });
 
   onMount(async () => {
     // ?new=1[&env=dev] comes from the project page's "Add config" buttons.

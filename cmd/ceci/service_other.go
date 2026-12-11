@@ -2,7 +2,10 @@
 
 package main
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 func runningAsService() bool { return false }
 
@@ -14,3 +17,7 @@ func cmdService([]string) error {
 }
 
 func serviceDoctor(*doctor) {}
+
+func runAgentService(string, func(ctx context.Context, ready func()) error) error {
+	return errors.New("not a Windows service")
+}

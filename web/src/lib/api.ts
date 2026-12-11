@@ -14,7 +14,7 @@ let onUnauthorized: () => void = () => {};
 // Paths that belong to a project. The UI calls them without a project
 // (`/v1/envs/prod/...`) and the client adds the current one.
 let project = 'default';
-const projectPaths = ['/v1/envs', '/v1/configs', '/v1/compare', '/v1/collections'];
+const projectPaths = ['/v1/envs', '/v1/configs', '/v1/compare', '/v1/collections', '/v1/events'];
 
 export function setApiProject(name: string) {
   project = name;

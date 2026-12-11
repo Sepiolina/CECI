@@ -331,6 +331,31 @@ func (m *Manager) bindingFiles(c *Cert) ([]outFile, error) {
 	return out, nil
 }
 
+// CertFiles is what WriteCertFiles writes; empty parts are skipped.
+type CertFiles struct {
+	Cert, Key, Chain, CA, FullChain []byte
+}
+
+// WriteCertFiles writes cert.pem, key.pem, fullchain.pem, chain.pem and
+// ca.pem into bc.Dir the way file sinks do: atomically, only when changed,
+// with bc's owner, group and key mode. It returns whether anything changed.
+func WriteCertFiles(bc BindingConfig, f CertFiles, force bool) (bool, error) {
+	if bc.KeyMode == "" {
+		bc.KeyMode = "0600"
+	}
+	out := []outFile{{"cert.pem", f.Cert, false}, {"fullchain.pem", f.FullChain, false}}
+	if len(f.Key) > 0 {
+		out = append(out, outFile{"key.pem", f.Key, true})
+	}
+	if len(f.Chain) > 0 {
+		out = append(out, outFile{"chain.pem", f.Chain, false})
+	}
+	if len(f.CA) > 0 {
+		out = append(out, outFile{"ca.pem", f.CA, false})
+	}
+	return writeFiles(bc, out, force)
+}
+
 // BindingFileNames lists the files a binding writes, for the UI.
 func BindingFileNames() []string {
 	return []string{"cert.pem", "key.pem", "fullchain.pem", "chain.pem", "ca.pem"}
@@ -434,16 +459,22 @@ func lookupOwner(owner, group string) (int, int, error) {
 
 // runHook runs the binding's reload command with a timeout.
 func runHook(ctx context.Context, b *Binding, c *Cert) (string, error) {
+	return RunReload(ctx, b.Dir, b.Reload, "CECI_CERT_NAME="+c.Name, "CECI_CERT_DIR="+b.Dir, "CECI_CERT_SERIAL="+c.Serial)
+}
+
+// RunReload runs a reload command (sh -c, or cmd /C on Windows) in dir, with
+// a 60 s timeout and extra environment variables. It returns its output.
+func RunReload(ctx context.Context, dir, command string, env ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(ctx, "cmd", "/C", b.Reload)
+		cmd = exec.CommandContext(ctx, "cmd", "/C", command)
 	} else {
-		cmd = exec.CommandContext(ctx, "/bin/sh", "-c", b.Reload)
+		cmd = exec.CommandContext(ctx, "/bin/sh", "-c", command)
 	}
-	cmd.Dir = b.Dir
-	cmd.Env = append(os.Environ(), "CECI_CERT_NAME="+c.Name, "CECI_CERT_DIR="+b.Dir, "CECI_CERT_SERIAL="+c.Serial)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
 	out, err := cmd.CombinedOutput()
 	text := truncate(strings.TrimSpace(string(out)), 4000)
 	if ctx.Err() == context.DeadlineExceeded {

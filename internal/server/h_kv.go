@@ -519,6 +519,7 @@ func (s *Server) rlsInput(r *http.Request, c *Collection, action string, p *auth
 // denyRow records a refused row access. Reads and deletes answer 404, so a
 // row the caller may not see does not exist from its point of view.
 func (s *Server) denyRow(r *http.Request, c *Collection, action, key, why string) {
+	s.metrics.deny("row")
 	e := s.ev(r, action, keyResource(c.Project, c.Env, c.Name, key), c.Env)
 	e.Outcome, e.Reason = audit.OutcomeDeny, why
 	s.audit.Log(r.Context(), e)
@@ -747,6 +748,10 @@ func (s *Server) readEvent(r *http.Request, c *Collection, action, res string, d
 func (s *Server) handleKVList(w http.ResponseWriter, r *http.Request) {
 	c, _, ok := s.kvCtx(w, r, auth.PermRead, false)
 	if !ok {
+		return
+	}
+	if r.URL.Query().Get("watch") == "1" {
+		s.watchKV(w, r, c)
 		return
 	}
 	q := r.URL.Query()
@@ -990,6 +995,10 @@ func (s *Server) applyPut(r *http.Request, tx *store.Tx, c *Collection, key stri
 	} else if p != nil {
 		it.Owner = p.Name
 	}
+	if id, ok := owner.(int64); ok {
+		it.ownerID = sql.NullInt64{Int64: id, Valid: true}
+	}
+	s.publishAfter(tx, kvChange(c, "put", it))
 	return it, cur == nil, nil
 }
 
@@ -1094,6 +1103,7 @@ func (s *Server) handleKVDelete(w http.ResponseWriter, r *http.Request) {
 		if _, err := tx.ExecContext(r.Context(), "DELETE FROM kv WHERE coll_id = ? AND key = ?", c.ID, key); err != nil {
 			return err
 		}
+		s.publishAfter(tx, kvChange(c, "delete", cur))
 		e := s.ev(r, "kv.delete", res, c.Env)
 		if e.Detail == nil {
 			e.Detail = map[string]any{}
@@ -1246,6 +1256,9 @@ func (s *Server) handleKVBatch(w http.ResponseWriter, r *http.Request) {
 				if _, err := tx.ExecContext(r.Context(), "DELETE FROM kv WHERE coll_id = ? AND key = ?", c.ID, op.Key); err != nil {
 					return err
 				}
+				if cur != nil {
+					s.publishAfter(tx, kvChange(c, "delete", cur))
+				}
 				results = append(results, Item{Key: op.Key})
 			default:
 				return errStatus(400, "op %d: op must be put or delete", i)
@@ -1280,25 +1293,60 @@ func (s *Server) runSweeper(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			total := int64(0)
-			for {
-				res, err := s.st.W.ExecContext(ctx, `DELETE FROM kv WHERE (coll_id, key) IN (SELECT coll_id, key FROM kv
-					WHERE expires_at IS NOT NULL AND expires_at <= ? LIMIT 1000)`, store.Now())
-				if err != nil {
-					if ctx.Err() == nil {
-						s.log.Error("kv sweep failed", "err", err)
-					}
-					break
-				}
-				n, _ := res.RowsAffected()
-				total += n
-				if n < 1000 {
-					break
-				}
+			if n := s.sweepOnce(ctx); n > 0 {
+				s.metrics.swept(n)
+				s.log.Debug("kv sweep", "expired_deleted", n)
 			}
-			if total > 0 {
-				s.log.Debug("kv sweep", "expired_deleted", total)
+		}
+	}
+}
+
+// sweepOnce deletes expired keys in batches and announces each one to live
+// streams as "expire". It returns how many were deleted.
+func (s *Server) sweepOnce(ctx context.Context) int64 {
+	total := int64(0)
+	colls := map[int64]*Collection{}
+	for {
+		rows, err := s.st.W.QueryContext(ctx, `DELETE FROM kv WHERE (coll_id, key) IN (SELECT coll_id, key FROM kv
+			WHERE expires_at IS NOT NULL AND expires_at <= ? LIMIT 1000)
+			RETURNING coll_id, key, rev, owner_id, access, labels, expires_at, created_at, updated_at`, store.Now())
+		if err != nil {
+			if ctx.Err() == nil {
+				s.log.Error("kv sweep failed", "err", err)
 			}
+			return total
+		}
+		var gone []change
+		n := int64(0)
+		for rows.Next() {
+			it := &itemRow{}
+			var cid int64
+			var labels string
+			var exp sql.NullInt64
+			if err := rows.Scan(&cid, &it.Key, &it.Rev, &it.ownerID, &it.Access, &labels, &exp, &it.CreatedAt, &it.UpdatedAt); err != nil {
+				continue
+			}
+			n++
+			_ = json.Unmarshal([]byte(labels), &it.Labels)
+			if exp.Valid {
+				it.ExpiresAt = &exp.Int64
+			}
+			c, ok := colls[cid]
+			if !ok {
+				c, _ = scanColl(s.st.R.QueryRowContext(ctx, collSelect+" WHERE c.id = ?", store.Now(), cid))
+				colls[cid] = c
+			}
+			if c != nil {
+				gone = append(gone, kvChange(c, "expire", it))
+			}
+		}
+		rows.Close()
+		for _, ev := range gone {
+			s.bus.publish(ev)
+		}
+		total += n
+		if n < 1000 {
+			return total
 		}
 	}
 }

@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -76,20 +77,22 @@ func FormatDuration(d time.Duration) string {
 }
 
 type Config struct {
-	DataDir        string       `yaml:"data_dir"`
-	Listen         string       `yaml:"listen"`
-	MTLSListen     string       `yaml:"mtls_listen"`
-	PublicURL      string       `yaml:"public_url"`
-	TrustedProxies []string     `yaml:"trusted_proxies"`
-	TLS            TLSConfig    `yaml:"tls"`
-	MasterKey      string       `yaml:"master_key"`
-	Auth           AuthConfig   `yaml:"auth"`
-	Audit          AuditConfig  `yaml:"audit"`
-	KV             KVConfig     `yaml:"kv"`
-	PKI            PKIConfig    `yaml:"pki"`
-	Inject         InjectConfig `yaml:"inject"`
-	Notify         NotifyConfig `yaml:"notify"`
-	LogLevel       string       `yaml:"log_level"`
+	DataDir        string        `yaml:"data_dir"`
+	Listen         string        `yaml:"listen"`
+	MTLSListen     string        `yaml:"mtls_listen"`
+	PublicURL      string        `yaml:"public_url"`
+	TrustedProxies []string      `yaml:"trusted_proxies"`
+	TLS            TLSConfig     `yaml:"tls"`
+	MasterKey      string        `yaml:"master_key"`
+	Auth           AuthConfig    `yaml:"auth"`
+	Audit          AuditConfig   `yaml:"audit"`
+	KV             KVConfig      `yaml:"kv"`
+	PKI            PKIConfig     `yaml:"pki"`
+	Inject         InjectConfig  `yaml:"inject"`
+	Notify         NotifyConfig  `yaml:"notify"`
+	Backup         BackupConfig  `yaml:"backup"`
+	Metrics        MetricsConfig `yaml:"metrics"`
+	LogLevel       string        `yaml:"log_level"`
 }
 
 type TLSConfig struct {
@@ -183,6 +186,24 @@ type RetentionConfig struct {
 	Reads  Duration `yaml:"reads"`  // sampled service reads
 }
 
+// MetricsConfig is the Prometheus endpoint /metrics.
+type MetricsConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// AllowCIDRs may scrape without a token. Others need a token with read
+	// on "metrics" (bind a service as viewer with scope metrics).
+	AllowCIDRs []string `yaml:"allow_cidrs"`
+}
+
+// BackupConfig is when and where CECI copies its database by itself.
+type BackupConfig struct {
+	// Schedule is a cron expression ("0 3 * * *" = 03:00 every day), or "off".
+	Schedule string `yaml:"schedule"`
+	// Dir holds the copies. Default <data_dir>/backups; better on another disk.
+	Dir string `yaml:"dir"`
+	// Keep is how many copies to keep; older ones are removed. 0 keeps all.
+	Keep int `yaml:"keep"`
+}
+
 type KVConfig struct {
 	SweepInterval Duration `yaml:"sweep_interval"`
 	MaxValueSize  int      `yaml:"max_value_size"`
@@ -200,6 +221,8 @@ func Default() *Config {
 		PKI:            PKIConfig{DefaultTTL: Duration(90 * 24 * time.Hour), ServerTTL: Duration(90 * 24 * time.Hour)},
 		Inject:         InjectConfig{AllowHooks: true},
 		Notify:         NotifyConfig{CertExpiryDays: []int{30, 7, 1}},
+		Backup:         BackupConfig{Schedule: "0 3 * * *", Keep: 14},
+		Metrics:        MetricsConfig{Enabled: true, AllowCIDRs: []string{"127.0.0.1/32", "::1/128"}},
 		TrustedProxies: []string{"127.0.0.1/32", "::1/128"},
 		Auth:           AuthConfig{SessionTTL: Duration(7 * 24 * time.Hour)},
 		Audit: AuditConfig{
@@ -260,6 +283,8 @@ func applyEnv(c *Config) {
 	set("CECI_AUTH_OIDC_ISSUER", &c.Auth.OIDC.Issuer)
 	set("CECI_AUTH_OIDC_CLIENT_ID", &c.Auth.OIDC.ClientID)
 	set("CECI_AUTH_OIDC_CLIENT_SECRET", &c.Auth.OIDC.ClientSecret)
+	set("CECI_BACKUP_SCHEDULE", &c.Backup.Schedule)
+	set("CECI_BACKUP_DIR", &c.Backup.Dir)
 	set("CECI_TLS_KEY_FILE", &c.TLS.KeyFile)
 	set("CECI_LOG_LEVEL", &c.LogLevel)
 	if v := os.Getenv("CECI_MASTER_KEY_FILE"); v != "" {
@@ -321,6 +346,17 @@ func (c *Config) Validate() error {
 	}
 	if c.PKI.ServerTTL.D() <= 0 {
 		c.PKI.ServerTTL = Duration(90 * 24 * time.Hour)
+	}
+	for _, cidr := range c.Metrics.AllowCIDRs {
+		if _, err := netip.ParsePrefix(cidr); err != nil {
+			return fmt.Errorf("metrics.allow_cidrs: %q is not a CIDR like 10.0.0.0/8", cidr)
+		}
+	}
+	if c.Backup.Dir == "" {
+		c.Backup.Dir = filepath.Join(c.DataDir, "backups")
+	}
+	if c.Backup.Keep < 0 {
+		return errors.New("backup.keep cannot be negative")
 	}
 	if len(c.Inject.AllowedDirs) == 0 {
 		c.Inject.AllowedDirs = []string{filepath.Join(c.DataDir, "out")}
@@ -402,6 +438,16 @@ audit:
     reads: 30d                  # sampled service reads
   max_rows: 0                   # 0 = no cap
   stream: none                  # none | stdout | file:/var/log/ceci/audit.jsonl
+
+metrics:
+  enabled: true                 # Prometheus metrics at /metrics: counts and names only, never values
+  allow_cidrs: ["127.0.0.1/32", "::1/128"]   # may scrape without a token; others need a token with read on "metrics"
+
+backup:
+  schedule: "0 3 * * *"         # cron: minute hour day month weekday (here 03:00 daily); "off" to disable
+  dir: ""                       # default <data_dir>/backups; another disk or a synced folder is safer
+  keep: 14                      # newest copies to keep (0 = all)
+  # Backups are encrypted with the master key: keep a copy of master.key somewhere else too.
 
 kv:
   sweep_interval: 30s

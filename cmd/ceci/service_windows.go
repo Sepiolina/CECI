@@ -3,6 +3,7 @@
 package main
 
 import (
+	"ceci/internal/agent"
 	"context"
 	"errors"
 	"flag"
@@ -43,12 +44,19 @@ func cmdService(args []string) error {
 	cfgPath := fs.String("config", "", "config file (default: ceci.yaml next to ceci.exe)")
 	envFile := fs.String("env-file", "", "settings file (default: .env next to the config, if present)")
 	account := fs.String("account", "", `run as this account, e.g. "NT AUTHORITY\LocalService" (default: LocalSystem); it needs write access to the CECI folder`)
+	agentMode := fs.Bool("agent", false, "install `ceci agent --config agent.yaml` instead of the server (default name ceci-agent)")
 	pos := parseFlags(fs, args)
+	if *agentMode && *name == "ceci" {
+		*name = "ceci-agent"
+	}
 	if len(pos) != 1 {
 		return errors.New(serviceUsage)
 	}
 	switch pos[0] {
 	case "install":
+		if *agentMode {
+			return agentServiceInstall(*name, *cfgPath, *account)
+		}
 		return serviceInstall(*name, *cfgPath, *envFile, *account)
 	case "remove", "uninstall":
 		return serviceRemove(*name)
@@ -322,7 +330,11 @@ func serviceDoctor(d *doctor) {
 
 // ---- running as a service ----
 
-type winService struct{ o serveOpts }
+type winService struct {
+	o serveOpts
+	// run replaces `ceci serve` (used by `ceci agent`).
+	run func(ctx context.Context, ready func()) error
+}
 
 func (w *winService) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
 	const accepts = svc.AcceptStop | svc.AcceptShutdown
@@ -333,7 +345,13 @@ func (w *winService) Execute(_ []string, req <-chan svc.ChangeRequest, status ch
 	running := make(chan struct{})
 	o.ready = func() { close(running) }
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, o) }()
+	go func() {
+		if w.run != nil {
+			done <- w.run(ctx, o.ready)
+			return
+		}
+		done <- serve(ctx, o)
+	}()
 
 	fail := func(err error) (bool, uint32) {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -427,4 +445,72 @@ func orDefault(s, d string) string {
 		return d
 	}
 	return s
+}
+
+// agentServiceInstall installs `ceci agent --config FILE` as a service.
+func agentServiceInstall(name, cfgPath, account string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if exe, err = filepath.Abs(exe); err != nil {
+		return err
+	}
+	if cfgPath == "" {
+		cfgPath = filepath.Join(filepath.Dir(exe), "agent.yaml")
+	}
+	if cfgPath, err = filepath.Abs(cfgPath); err != nil {
+		return err
+	}
+	if _, err := agent.LoadConfig(cfgPath); err != nil {
+		return err
+	}
+	m, err := connect()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+	args := []string{"agent", "--config", cfgPath}
+	c := mgr.Config{DisplayName: "CECI agent", Description: "Keeps this computer's certificates from CECI up to date. Settings: " + cfgPath,
+		StartType: mgr.StartAutomatic, DelayedAutoStart: true, ServiceStartName: account}
+	s, err := m.OpenService(name)
+	if err == nil {
+		defer s.Close()
+		old, err := s.Config()
+		if err != nil {
+			return err
+		}
+		old.BinaryPathName, old.DisplayName, old.Description = commandLine(exe, args), c.DisplayName, c.Description
+		if err := s.UpdateConfig(old); err != nil {
+			return err
+		}
+		fmt.Printf("updated the %q service: %s\n", name, old.BinaryPathName)
+	} else {
+		if s, err = m.CreateService(name, exe, c, args...); err != nil {
+			return fmt.Errorf("create service: %w", err)
+		}
+		defer s.Close()
+		fmt.Printf("installed the %q service (starts with the computer); start it with: ceci service start --name %s\n", name, name)
+	}
+	restart := mgr.RecoveryAction{Type: mgr.ServiceRestart, Delay: 5 * time.Second}
+	_ = s.SetRecoveryActions([]mgr.RecoveryAction{restart, restart, restart}, 24*60*60)
+	return nil
+}
+
+// runAgentService is `ceci agent` started by Windows: log to ceci-agent.log
+// next to the settings and report to the service manager.
+func runAgentService(cfgPath string, run func(ctx context.Context, ready func()) error) error {
+	if abs, err := filepath.Abs(cfgPath); err == nil {
+		_ = os.Chdir(filepath.Dir(abs))
+	}
+	logPath := "ceci-agent.log"
+	if st, err := os.Stat(logPath); err == nil && st.Size() > 10<<20 {
+		_ = os.Rename(logPath, logPath+".old")
+	}
+	if f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+		os.Stdout, os.Stderr = f, f
+		_ = windows.SetStdHandle(windows.STD_OUTPUT_HANDLE, windows.Handle(f.Fd()))
+		_ = windows.SetStdHandle(windows.STD_ERROR_HANDLE, windows.Handle(f.Fd()))
+	}
+	return svc.Run("ceci-agent", &winService{run: run})
 }

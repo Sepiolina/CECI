@@ -20,6 +20,7 @@ import (
 
 	"ceci/internal/audit"
 	"ceci/internal/auth"
+	"ceci/internal/backup"
 	"ceci/internal/certs"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
@@ -37,11 +38,14 @@ type Server struct {
 	auth    *auth.Service
 	audit   *audit.Logger
 	certs   *certs.Manager
+	backups *backup.Manager
 	log     *slog.Logger
 	trusted []netip.Prefix
 	version string
 	started time.Time
 
+	metrics        *metrics
+	bus            *bus
 	oidc           oidcClient
 	oidcHTTPClient *http.Client // tests: reach a fake provider
 }
@@ -52,13 +56,14 @@ type Deps struct {
 	Keyring *crypto.Keyring
 	Audit   *audit.Logger
 	Certs   *certs.Manager
+	Backups *backup.Manager // nil: no backup routes or schedule
 	Log     *slog.Logger
 	Version string
 }
 
 func New(d Deps) (*Server, error) {
-	s := &Server{cfg: d.Config, st: d.Store, kr: d.Keyring, audit: d.Audit, certs: d.Certs, log: d.Log, version: d.Version,
-		started: time.Now(), auth: auth.NewService(d.Store, d.Config.Auth.SessionTTL.D()), oidc: oidcClient{flows: map[string]oidcFlow{}}}
+	s := &Server{cfg: d.Config, st: d.Store, kr: d.Keyring, audit: d.Audit, certs: d.Certs, backups: d.Backups, log: d.Log, version: d.Version,
+		started: time.Now(), auth: auth.NewService(d.Store, d.Config.Auth.SessionTTL.D()), oidc: oidcClient{flows: map[string]oidcFlow{}}, metrics: newMetrics(), bus: newBus()}
 	for _, c := range d.Config.TrustedProxies {
 		p, err := netip.ParsePrefix(c)
 		if err != nil {
@@ -74,6 +79,9 @@ func (s *Server) Run(ctx context.Context) {
 	go s.runSweeper(ctx)
 	if s.certs != nil {
 		go s.certs.Run(ctx)
+	}
+	if s.backups != nil {
+		go s.backups.Run(ctx)
 	}
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
@@ -97,6 +105,7 @@ func (s *Server) projectRoutes(r chi.Router) {
 	r.Get("/configs", s.handleListAllConfigs)
 	r.Get("/compare", s.handleCompare)
 	r.Get("/collections", s.handleListAllCollections)
+	r.Get("/events", s.handleEvents)
 	// An environment's data: guarded by its network policy.
 	r.Group(func(r chi.Router) {
 		r.Use(s.netGuard)
@@ -135,6 +144,7 @@ func (s *Server) Handler() http.Handler {
 
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	r.Get("/readyz", s.handleReady)
+	r.Get("/metrics", s.handleMetrics)
 	r.Get("/pki/ca.pem", s.handlePKIFile("ca"))
 	r.Get("/pki/chain.pem", s.handlePKIFile("chain"))
 	r.Get("/pki/crl.pem", s.handlePKIFile("crl"))
@@ -206,6 +216,8 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/enroll-tokens", s.handleListEnrollTokens)
 			r.Post("/enroll-tokens", s.handleCreateEnrollToken)
 			r.Delete("/enroll-tokens/{id}", s.handleDeleteEnrollToken)
+			r.Get("/backups", s.handleListBackups)
+			r.Post("/backups", s.handleRunBackup)
 			r.Get("/settings/notify", s.handleGetNotify)
 			r.Put("/settings/notify", s.handlePutNotify)
 			r.Post("/settings/notify/test", s.handleTestNotify)
@@ -334,6 +346,10 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	w.n += n
 	return n, err
 }
+
+// Unwrap lets http.ResponseController reach the connection (SSE deadlines).
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *statusWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
@@ -345,6 +361,12 @@ func (s *Server) accessLog(next http.Handler) http.Handler {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w}
 		next.ServeHTTP(sw, r)
+		if sw.status == 0 {
+			sw.status = 200
+		}
+		if r.URL.Path != "/metrics" {
+			s.metrics.observe(routeOf(r), r.Method, sw.status, time.Since(start))
+		}
 		if !strings.HasPrefix(r.URL.Path, "/v1/") && sw.status < 400 {
 			return // don't log static UI assets
 		}
@@ -468,6 +490,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, perm auth.Per
 	if principal(r).Can(perm, resource) {
 		return true
 	}
+	s.metrics.deny("permission")
 	e := s.ev(r, "authz."+string(perm), resource, env)
 	e.Outcome, e.Reason = audit.OutcomeDeny, "missing permission "+string(perm)
 	s.audit.Log(r.Context(), e)

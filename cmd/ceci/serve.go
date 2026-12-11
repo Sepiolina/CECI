@@ -19,6 +19,7 @@ import (
 	"golang.org/x/term"
 
 	"ceci/internal/app"
+	"ceci/internal/backup"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
 	"ceci/internal/server"
@@ -93,7 +94,11 @@ func serve(ctx context.Context, o serveOpts) error {
 	if err := cm.EnsureServerCert(ctx); err != nil {
 		return err
 	}
-	srv, err := server.New(server.Deps{Config: cfg, Store: a.Store, Keyring: a.Keyring, Audit: a.Audit, Certs: cm, Log: log, Version: version})
+	bm, err := backup.New(a.Store, cfg.Backup, a.Audit, log)
+	if err != nil {
+		return err
+	}
+	srv, err := server.New(server.Deps{Config: cfg, Store: a.Store, Keyring: a.Keyring, Audit: a.Audit, Certs: cm, Backups: bm, Log: log, Version: version})
 	if err != nil {
 		return err
 	}

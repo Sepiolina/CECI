@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, ApiError, enc, type Collection, type Item } from '../lib/api';
+  import { api, ApiError, enc, scoped, type Collection, type Item } from '../lib/api';
   import { link, navigate } from '../lib/router.svelte';
   import { ask, can, loadEnvs, toast, toastError, ui } from '../lib/state.svelte';
   import { ago, preview, remaining, stamp, copy } from '../lib/util';
@@ -16,6 +16,7 @@
   let prefix = $state('');
   let labelFilter = $state('');
   let auto = $state(true);
+  let live = $state(false);
   let now = $state(Date.now());
   let loading = $state(false);
 
@@ -59,13 +60,25 @@
   onMount(() => {
     loadColl().then(() => load(), (e) => { toastError(e); navigate('/collections', true); });
     const tick = setInterval(() => (now = Date.now()), 1000);
-    const refresh = setInterval(() => {
-      if (auto && !editing && !document.hidden && !cursor) {
-        load();
-        loadColl().catch(() => {});
-      }
-    }, 10000);
-    return () => { clearInterval(tick); clearInterval(refresh); };
+    // Live: the server pushes each change to this collection; reload the
+    // list shortly after (several changes at once cause one reload).
+    let es: EventSource | null = null;
+    let pending: ReturnType<typeof setTimeout> | null = null;
+    const changed = () => {
+      if (!auto || editing || cursor) return;
+      if (pending) clearTimeout(pending);
+      pending = setTimeout(() => { load(); loadColl().catch(() => {}); }, 250);
+    };
+    const connect = () => {
+      es?.close();
+      es = new EventSource(scoped(`${kvBase}?watch=1`));
+      for (const ev of ['put', 'delete', 'expire', 'reload']) es.addEventListener(ev, changed);
+      es.addEventListener('reconnect', () => setTimeout(connect, 500));
+      es.onopen = () => (live = true);
+      es.onerror = () => (live = false); // the browser retries by itself
+    };
+    connect();
+    return () => { clearInterval(tick); es?.close(); if (pending) clearTimeout(pending); };
   });
 
   // Hide keys that expired since the last fetch.
@@ -236,7 +249,7 @@
     </div>
     <input class="input" style="width:220px" placeholder="Labels: team=web env=eu" bind:value={labelFilter} onchange={() => load()} />
     <button class="btn" onclick={() => load()} disabled={loading}><span class:spin={loading} style="display:inline-flex"><Icon name="refresh" size={14} /></span> Refresh</button>
-    <label class="check right"><input type="checkbox" bind:checked={auto} /> Auto-refresh</label>
+    <label class="check right" title={live ? 'Connected: changes appear as they happen' : 'Reconnecting…'}><input type="checkbox" bind:checked={auto} /> Live <span class="dot" style="background:{live && auto ? 'var(--ok, #22c55e)' : 'var(--text-3)'}"></span></label>
   </div>
 
   <div class="card flush" style="overflow:auto">
