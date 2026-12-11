@@ -2,9 +2,11 @@
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  body: Record<string, any>;
+  constructor(status: number, message: string, body: Record<string, any> = {}) {
     super(message);
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -14,7 +16,7 @@ let onUnauthorized: () => void = () => {};
 // Paths that belong to a project. The UI calls them without a project
 // (`/v1/envs/prod/...`) and the client adds the current one.
 let project = 'default';
-const projectPaths = ['/v1/envs', '/v1/configs', '/v1/compare', '/v1/collections', '/v1/events'];
+const projectPaths = ['/v1/envs', '/v1/configs', '/v1/compare', '/v1/collections', '/v1/events', '/v1/changes'];
 
 export function setApiProject(name: string) {
   project = name;
@@ -50,13 +52,14 @@ async function request<T = any>(method: string, path: string, body?: unknown, op
   }
   if (!res.ok) {
     let msg = res.statusText;
+    let p: Record<string, any> = {};
     try {
-      const p = await res.json();
+      p = await res.json();
       msg = p.detail || p.title || msg;
     } catch {
       /* not json */
     }
-    throw new ApiError(res.status, msg);
+    throw new ApiError(res.status, msg, p);
   }
   if (opts.raw) return (await res.text()) as T;
   if (res.status === 204) return undefined as T;
@@ -88,10 +91,10 @@ export const q = (params: Record<string, string | number | undefined | null>) =>
 export type ProjectEnv = { name: string; color: string; protected: boolean };
 export type Project = { id: number; name: string; title: string; description: string; color: string; position: number; created_at: number; envs: ProjectEnv[]; configs: number; collections: number; services: string[] };
 export type Binding = { role: string; scope: string };
-export type Principal = { id: number; kind: string; name: string; display_name: string; auth_method: string; bindings: Binding[] };
-export type Me = { principal: Principal; csrf?: string; can: Record<string, boolean> };
-export type NetPolicy = { allow_cidrs: string[]; deny_cidrs: string[]; require_mtls: boolean };
-export type Env = { id: number; name: string; color: string; protected: boolean; position: number; created_at: number; configs: number; collections: number; network_policy?: NetPolicy };
+export type Principal = { id: number; kind: string; name: string; display_name: string; auth_method: string; bindings: Binding[]; setup_only?: boolean };
+export type Me = { principal: Principal; csrf?: string; can: Record<string, boolean>; totp?: { enabled: boolean; required: boolean } };
+export type NetPolicy = { allow_cidrs: string[]; deny_cidrs: string[]; require_mtls: boolean; auto_map_cidrs?: string[] };
+export type Env = { id: number; name: string; color: string; protected: boolean; position: number; created_at: number; configs: number; collections: number; network_policy?: NetPolicy; four_eyes?: boolean };
 export type ConfigFile = { id: number; project: string; env: string; name: string; format: string; secret_keys: string[]; head_version: number; size: number; sha256: string; created_at: number; updated_at: number; updated_by: string };
 export type ConfigVersion = { version: number; sha256: string; size: number; author: string; message: string; created_at: number };
 export type Collection = { id: number; project: string; env: string; name: string; mode: 'persistent' | 'expiring' | 'mixed'; default_ttl: string; max_ttl: string; value_type: 'json' | 'string' | 'bytes'; encrypted: boolean; audit_reads: string; description: string; created_at: number; keys: number; rls?: RLS | null };

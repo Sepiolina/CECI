@@ -136,8 +136,12 @@ type AuthConfig struct {
 	SessionTTL Duration `yaml:"session_ttl"`
 	// LocalLogin allows signing in with a CECI password. When false (once OIDC
 	// works), only owners can still use a password: the break-glass account.
-	LocalLogin *bool      `yaml:"local_login"`
-	OIDC       OIDCConfig `yaml:"oidc"`
+	LocalLogin *bool `yaml:"local_login"`
+	// TOTP is two-factor sign-in with an authenticator app for password
+	// users: "optional" (each user decides) or "required" (users without it
+	// must set it up right after signing in). OIDC users use their provider's.
+	TOTP string     `yaml:"totp"`
+	OIDC OIDCConfig `yaml:"oidc"`
 }
 
 // LocalLoginEnabled reports whether every user may sign in with a password.
@@ -335,6 +339,13 @@ func (c *Config) Validate() error {
 			o.Name = "single sign-on"
 		}
 	}
+	switch c.Auth.TOTP {
+	case "":
+		c.Auth.TOTP = "optional"
+	case "optional", "required":
+	default:
+		return errors.New("auth.totp must be optional or required")
+	}
 	if !c.Auth.LocalLoginEnabled() && !c.Auth.OIDC.Enabled {
 		return errors.New("auth.local_login: false needs auth.oidc.enabled: true, or nobody but owners could sign in")
 	}
@@ -415,6 +426,7 @@ master_key: file:%s             # or env:CECI_MASTER_KEY
 auth:
   session_ttl: 7d
   local_login: true             # false once OIDC works: then only owners can use a password (break-glass)
+  totp: optional                # two-factor sign-in with an authenticator app: optional | required
   oidc:
     enabled: false
     name: Keycloak              # the button says "Sign in with Keycloak"

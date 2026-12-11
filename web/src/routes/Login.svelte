@@ -1,11 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type Me } from '../lib/api';
+  import { api, ApiError, type Me } from '../lib/api';
   import { setMe } from '../lib/state.svelte';
 
   let { onlogin }: { onlogin: () => void } = $props();
   let username = $state('');
   let password = $state('');
+  let totp = $state('');
+  let needCode = $state(false);
   let error = $state('');
   let busy = $state(false);
   let methods = $state<{ local: boolean; oidc: { name: string; start: string } | null }>({ local: true, oidc: null });
@@ -25,9 +27,15 @@
     busy = true;
     error = '';
     try {
-      setMe(await api.post<Me>('/v1/auth/login', { username, password }));
+      setMe(await api.post<Me>('/v1/auth/login', needCode ? { username, password, totp } : { username, password }));
       onlogin();
     } catch (err) {
+      if (err instanceof ApiError && err.body?.totp_required) {
+        error = needCode ? err.message : '';
+        needCode = true;
+        totp = '';
+        return;
+      }
       error = err instanceof Error ? err.message : String(err);
     } finally {
       busy = false;
@@ -52,6 +60,10 @@
       {#if methods.oidc}<div class="faint small" style="text-align:center">{methods.local ? 'or with a CECI password' : 'Owner break-glass sign-in'}</div>{/if}
       <label class="field">Username <input class="input" bind:value={username} autocomplete="username" required /></label>
       <label class="field">Password <input class="input" type="password" bind:value={password} autocomplete="current-password" required /></label>
+      {#if needCode}
+        <!-- svelte-ignore a11y_autofocus -->
+        <label class="field">Code from your authenticator app <input class="input mono" bind:value={totp} inputmode="numeric" autocomplete="one-time-code" placeholder="123456 or a recovery code" required autofocus /></label>
+      {/if}
       <button class={methods.oidc ? 'btn' : 'btn primary'} style="justify-content:center;height:36px" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
       {#if !methods.oidc}
         <p class="faint small" style="margin:4px 0 0">

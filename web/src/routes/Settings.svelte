@@ -8,6 +8,7 @@
   import Modal from '../lib/components/Modal.svelte';
   import SettingsNotify from './SettingsNotify.svelte';
   import SettingsBackups from './SettingsBackups.svelte';
+  import TwoFactor from '../lib/components/TwoFactor.svelte';
 
   let { tab }: { tab: string } = $props();
 
@@ -52,20 +53,21 @@
   }
 
   // ---------- network policy ----------
-  let netEdit = $state<{ env: Env; allow: string; deny: string; mtls: boolean; reason: string } | null>(null);
+  let netEdit = $state<{ env: Env; allow: string; deny: string; automap: string; mtls: boolean; reason: string } | null>(null);
 
   function openNet(e: Env) {
     const p = e.network_policy;
-    netEdit = { env: e, allow: (p?.allow_cidrs ?? []).join('\n'), deny: (p?.deny_cidrs ?? []).join('\n'), mtls: !!p?.require_mtls, reason: '' };
+    netEdit = { env: e, allow: (p?.allow_cidrs ?? []).join('\n'), deny: (p?.deny_cidrs ?? []).join('\n'), automap: (p?.auto_map_cidrs ?? []).join('\n'), mtls: !!p?.require_mtls, reason: '' };
   }
 
   function netSummary(e: Env) {
     const p = e.network_policy;
-    if (!p || (!p.allow_cidrs?.length && !p.deny_cidrs?.length && !p.require_mtls)) return 'anywhere';
+    if (!p || (!p.allow_cidrs?.length && !p.deny_cidrs?.length && !p.require_mtls && !p.auto_map_cidrs?.length)) return 'anywhere';
     const parts = [];
     if (p.allow_cidrs?.length) parts.push(`${p.allow_cidrs.length} allowed range${p.allow_cidrs.length === 1 ? '' : 's'}`);
     if (p.deny_cidrs?.length) parts.push(`${p.deny_cidrs.length} denied`);
     if (p.require_mtls) parts.push('mTLS only');
+    if (p.auto_map_cidrs?.length) parts.push('auto-map');
     return parts.join(' · ');
   }
 
@@ -75,13 +77,32 @@
     const lines = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
     try {
       await api.patch(`/v1/envs/${enc(netEdit.env.name)}`, {
-        network_policy: { allow_cidrs: lines(netEdit.allow), deny_cidrs: lines(netEdit.deny), require_mtls: netEdit.mtls },
+        network_policy: { allow_cidrs: lines(netEdit.allow), deny_cidrs: lines(netEdit.deny), auto_map_cidrs: lines(netEdit.automap), require_mtls: netEdit.mtls },
         reason: netEdit.reason,
       });
       toast(`Network policy of ${netEdit.env.name} saved`);
       netEdit = null;
       await loadEnvs();
     } catch (err) { toastError(err); }
+  }
+
+  async function toggleFourEyes(name: string, on: boolean) {
+    let reason = '';
+    if (!on) {
+      const r = await ask({ title: `Turn off four-eyes for ${name}?`, message: 'Config changes will apply without a second person.', confirm: 'Turn off', danger: true, input: { label: 'Reason', required: true } });
+      if (r === null) return loadEnvs();
+      reason = r;
+    }
+    patchEnv(name, { four_eyes: on, reason });
+  }
+
+  async function resetTotp(p: PrincipalInfo) {
+    const ok = await ask({ title: `Reset two-factor sign-in for ${p.name}?`, message: 'Use this when they lost their phone and recovery codes. They are signed out and can sign in with their password, then set it up again.', confirm: 'Reset', danger: true });
+    if (ok === null) return;
+    try {
+      await api.patch(`/v1/principals/${p.id}`, { reset_totp: true });
+      toast(`Two-factor sign-in reset for ${p.name}`);
+    } catch (e) { toastError(e); }
   }
 
   async function renameEnv(name: string) {
@@ -257,7 +278,7 @@
     <p class="faint small">Environments of <b>{currentProject()?.title ?? projects.current}</b>. Every project has its own; switch projects in the sidebar.</p>
     <div class="card flush">
       <table class="t">
-        <thead><tr><th></th><th>Name</th><th>Color</th><th>Protected</th><th>Reachable from</th><th>Contents</th><th></th></tr></thead>
+        <thead><tr><th></th><th>Name</th><th>Color</th><th>Protected</th><th>Four-eyes</th><th>Reachable from</th><th>Contents</th><th></th></tr></thead>
         <tbody>
           {#each envs.list as e, i (e.id)}
             <tr>
@@ -270,6 +291,7 @@
               <td><span class="row"><span class="dot" style="background:{e.color || 'var(--text-3)'}"></span><b>{e.name}</b></span></td>
               <td><input type="color" value={e.color || '#888888'} disabled={!can('admin')} onchange={(ev) => patchEnv(e.name, { color: ev.currentTarget.value })} /></td>
               <td><label class="check"><input type="checkbox" checked={e.protected} disabled={!can('admin')} onchange={(ev) => toggleProtected(e.name, ev.currentTarget.checked)} /> {e.protected ? 'reason required' : 'no'}</label></td>
+              <td><label class="check" title="Config changes wait until a second person approves them (Approvals)"><input type="checkbox" checked={!!e.four_eyes} disabled={!can('admin')} onchange={(ev) => toggleFourEyes(e.name, ev.currentTarget.checked)} /> {e.four_eyes ? 'on' : 'off'}</label></td>
               <td>
                 {#if can('admin')}<button class="btn ghost sm" onclick={() => openNet(e)}><Icon name="lock" size={12} /> {netSummary(e)}</button>
                 {:else}<span class="faint small">{netSummary(e)}</span>{/if}
@@ -372,6 +394,9 @@
                   <td>{#each p.bindings as b}<span class="badge">{b.role} @ <code>{b.scope}</code></span> {/each}{#each p.group_bindings ?? [] as b}<span class="badge info" title="From the sign-in provider's groups ({(p.groups ?? []).join(', ')}); refreshed at every sign-in">{b.role} @ <code>{b.scope}</code> · group</span> {/each}{#if p.oidc}<span class="badge" title="Signs in through single sign-on">SSO</span>{/if}</td>
                   <td style="text-align:right" class="nowrap">
                     {#if p.id !== session.me?.principal.id}
+                      {#if can('owner') && p.kind === 'user' && p.has_password && p.name !== session.me?.principal.name}
+                        <button class="btn sm" title="Lost phone: remove their two-factor sign-in so they can set it up again" onclick={() => resetTotp(p)}>Reset 2FA</button>
+                      {/if}
                       <button class="btn sm" onclick={() => togglePrincipal(p)}>{p.disabled ? 'Enable' : 'Disable'}</button>
                       <button class="btn sm danger" onclick={() => deletePrincipal(p)}><Icon name="trash" size={13} /></button>
                     {/if}
@@ -440,6 +465,9 @@
         <label class="field">Repeat <input class="input" type="password" bind:value={pw.repeat} autocomplete="new-password" required /></label>
         <button class="btn primary">Change password</button>
       </form>
+      {#if session.me?.totp}
+        <div class="card"><TwoFactor /></div>
+      {/if}
       <div class="card col">
         <h2>Appearance</h2>
         <button class="btn" onclick={toggleTheme}><Icon name={ui.theme === 'dark' ? 'sun' : 'moon'} /> Switch to {ui.theme === 'dark' ? 'light' : 'dark'}</button>
@@ -555,6 +583,9 @@
         <textarea class="input mono" rows="2" bind:value={ne.deny}></textarea>
       </label>
       <label class="check"><input type="checkbox" bind:checked={ne.mtls} /> Only clients with a CECI client certificate (mTLS)</label>
+      <label class="field">Auto-map addresses <span class="hint">apps calling from here without naming an environment (<code>/v1/config/app.env</code>) get {ne.env.name}; the most specific range wins</span>
+        <textarea class="input mono" rows="2" bind:value={ne.automap} placeholder="10.0.1.0/24"></textarea>
+      </label>
       {#if ne.allow.trim() && !ne.mtls}<p class="hint">An IP address is a weak identity. For production, also require mTLS.</p>{/if}
       {#if ne.env.protected}
         <label class="field">Reason <span class="hint">{ne.env.name} is protected</span><input class="input" bind:value={ne.reason} required /></label>
