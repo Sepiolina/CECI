@@ -17,6 +17,7 @@ import (
 	"ceci/internal/crypto"
 	"ceci/internal/license"
 	"ceci/internal/store"
+	"ceci/internal/trust"
 )
 
 type App struct {
@@ -96,6 +97,7 @@ func (a *App) checkKey(ctx context.Context) error {
 // Certs returns the certificate manager, creating the internal CA on first use.
 func (a *App) Certs(ctx context.Context) (*certs.Manager, error) {
 	m := certs.New(a.Store, a.Keyring, a.Audit, a.Config, a.Log)
+	m.SetTrustSink(trust.TableSink{}) // the server replaces it with one that also streams
 	if err := m.EnsureCA(ctx); err != nil {
 		return nil, err
 	}
@@ -105,23 +107,24 @@ func (a *App) Certs(ctx context.Context) (*certs.Manager, error) {
 // License returns the license controller with the active license loaded.
 // Its webhooks are the certificate notification webhooks.
 func (a *App) License(ctx context.Context, cm *certs.Manager) (*license.Controller, error) {
-	trust, err := license.LoadTrust(a.Config.License.TrustBundle)
+	vendor, err := license.LoadTrust(a.Config.License.TrustBundle)
 	if err != nil {
 		return nil, err
 	}
-	if trust.Note != "" {
-		a.Log.Warn(trust.Note)
+	if vendor.Note != "" {
+		a.Log.Warn(vendor.Note)
 	}
 	link := ""
 	if a.Config.PublicURL != "" {
 		link = strings.TrimRight(a.Config.PublicURL, "/") + "/settings/license"
 	}
-	c := license.New(license.Options{Store: a.Store, Audit: a.Audit, Log: a.Log, Trust: trust,
+	c := license.New(license.Options{Store: a.Store, Audit: a.Audit, Log: a.Log, Trust: vendor,
 		Instance: func() string { return cm.CAInfo().Fingerprint },
 		Notify: func(ctx context.Context, n license.Notice) error {
 			return cm.Notify(ctx, certs.Notice{Event: n.Event, License: n.LicenseID, Status: string(n.State), DaysLeft: n.DaysLeft,
 				NotAfter: time.UnixMilli(n.NotAfter).UTC().Format(time.RFC3339), Text: n.Text, URL: link})
 		}})
+	c.SetTrustSink(trust.TableSink{}) // the server replaces it with one that also streams
 	if err := c.Load(ctx); err != nil {
 		return nil, err
 	}

@@ -220,7 +220,7 @@ func (m *Manager) Enroll(ctx context.Context, ev audit.Event, token, csrPEM stri
 			return err
 		}
 		_, inter := m.issuer()
-		leaf, err := pki.Sign(inter, csr.PublicKey, req)
+		leaf, err := m.sign(inter, csr.PublicKey, req)
 		if err != nil {
 			return err
 		}
@@ -302,7 +302,7 @@ func (m *Manager) RenewWithCSR(ctx context.Context, ev audit.Event, presented *x
 		return nil, err
 	}
 	_, inter := m.issuer()
-	leaf, err := pki.Sign(inter, csr.PublicKey, req)
+	leaf, err := m.sign(inter, csr.PublicKey, req)
 	if err != nil {
 		return nil, err
 	}

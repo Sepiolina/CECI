@@ -23,6 +23,7 @@ type change struct {
 	Rev     int64  // kv rev / config version
 	row     *itemRow
 	At      int64
+	trust   []byte // trust events: the JSON data (Op is the type, Rev the sequence number)
 }
 
 // bus fans changes out to live streams. A stream that falls behind is told
@@ -102,6 +103,16 @@ func startSSE(w http.ResponseWriter) *sse {
 func (s *sse) send(event string, data any) error {
 	b, _ := json.Marshal(data)
 	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", event, b); err != nil {
+		return err
+	}
+	return s.flush()
+}
+
+// sendID sends an event with an SSE id, so the client's EventSource reports
+// it as Last-Event-ID when it reconnects.
+func (s *sse) sendID(id, event string, data any) error {
+	b, _ := json.Marshal(data)
+	if _, err := fmt.Fprintf(s.w, "id: %s\nevent: %s\ndata: %s\n\n", id, event, b); err != nil {
 		return err
 	}
 	return s.flush()

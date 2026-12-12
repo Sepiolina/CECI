@@ -16,6 +16,7 @@ import (
 
 	"ceci/internal/audit"
 	"ceci/internal/store"
+	"ceci/internal/trust"
 )
 
 // Settings keys (RFC-005 section 3.1).
@@ -75,7 +76,8 @@ type Options struct {
 
 // Controller holds the active license and its state.
 type Controller struct {
-	o Options
+	o      Options
+	events trust.Sink // nil: no trust events
 
 	mu         sync.Mutex
 	cur        *loaded
@@ -94,6 +96,9 @@ type loaded struct {
 	uploadedBy string
 	uploadedAt int64
 }
+
+// SetTrustSink makes state changes emit license.state trust events.
+func (c *Controller) SetTrustSink(s trust.Sink) { c.events = s }
 
 func New(o Options) *Controller {
 	if o.Now == nil {
@@ -565,6 +570,14 @@ func (c *Controller) transition(ctx context.Context, st Status) {
 			detail["reason"] = st.Reason
 		}
 		changed = true
+		ev := map[string]any{"state": string(st.State), "license_id": st.LicenseID}
+		if st.LicenseID != "" {
+			ev["not_after"] = time.UnixMilli(st.NotAfter).UTC().Format(time.RFC3339)
+			ev["grace_until"] = time.UnixMilli(st.GraceEnd).UTC().Format(time.RFC3339)
+		}
+		if err := trust.Emit(ctx, c.events, tx, trust.LicenseState, ev); err != nil {
+			return err
+		}
 		return c.o.Audit.LogTx(ctx, tx, systemEvent("license.state", detail))
 	})
 	if err != nil {

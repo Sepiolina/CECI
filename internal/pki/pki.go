@@ -261,7 +261,14 @@ type Request struct {
 	URIs       []*url.URL
 	Profile    string
 	TTL        time.Duration
+	// CRLDistributionPoints are put in the leaf's CRL Distribution Points
+	// extension (RFC 5280 4.2.1.13), e.g. public_url + /pki/crl/<kid>.pem.
+	CRLDistributionPoints []string
 }
+
+// IssuerKID names a CA in URLs and trust events: the first 16 hex digits of
+// the SHA-256 fingerprint of its certificate.
+func IssuerKID(ca *x509.Certificate) string { return Fingerprint(ca)[:16] }
 
 // ServiceURI is the identity CECI puts in a service's client certificate.
 func ServiceURI(name string) *url.URL { return &url.URL{Scheme: "ceci", Host: "svc", Path: "/" + name} }
@@ -354,7 +361,7 @@ func Sign(ca *CA, pub crypto.PublicKey, req Request) (*x509.Certificate, error) 
 		NotBefore: now.Add(-5 * time.Minute), NotAfter: notAfter,
 		KeyUsage: ku, ExtKeyUsage: eku, BasicConstraintsValid: true,
 		DNSNames: req.DNS, IPAddresses: req.IPs, URIs: req.URIs,
-		SubjectKeyId: subjectKeyID(pub),
+		SubjectKeyId: subjectKeyID(pub), CRLDistributionPoints: req.CRLDistributionPoints,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, ca.Cert, pub, ca.Key)
 	if err != nil {
