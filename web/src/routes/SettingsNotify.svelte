@@ -22,7 +22,7 @@
     { id: 'slack', label: 'Slack', hint: 'Incoming webhook URL' },
     { id: 'discord', label: 'Discord', hint: 'Channel webhook URL' },
     { id: 'ntfy', label: 'ntfy', hint: 'e.g. https://ntfy.sh/your-topic' },
-    { id: 'json', label: 'JSON', hint: 'POSTs {event, certificate, days_left, not_after, text}' },
+    { id: 'json', label: 'JSON', hint: 'POSTs {event, certificate or license_id, days_left, not_after, text}' },
   ];
 
   async function save(e?: Event) {

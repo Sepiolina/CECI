@@ -98,7 +98,11 @@ func serve(ctx context.Context, o serveOpts) error {
 	if err != nil {
 		return err
 	}
-	srv, err := server.New(server.Deps{Config: cfg, Store: a.Store, Keyring: a.Keyring, Audit: a.Audit, Certs: cm, Backups: bm, Log: log, Version: version})
+	lic, err := a.License(ctx, cm)
+	if err != nil {
+		return err
+	}
+	srv, err := server.New(server.Deps{Config: cfg, Store: a.Store, Keyring: a.Keyring, Audit: a.Audit, Certs: cm, Backups: bm, License: lic, Log: log, Version: version})
 	if err != nil {
 		return err
 	}

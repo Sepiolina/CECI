@@ -114,7 +114,11 @@ func setupFull(t *testing.T) (*client, *app.App, *testEnv) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := New(Deps{Config: cfg, Store: a.Store, Keyring: a.Keyring, Audit: a.Audit, Certs: cm, Backups: bm, Log: log, Version: "test"})
+	lic, err := a.License(context.Background(), cm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Deps{Config: cfg, Store: a.Store, Keyring: a.Keyring, Audit: a.Audit, Certs: cm, Backups: bm, License: lic, Log: log, Version: "test"})
 	if err != nil {
 		t.Fatal(err)
 	}

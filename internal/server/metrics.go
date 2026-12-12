@@ -17,6 +17,7 @@ import (
 
 	"ceci/internal/audit"
 	"ceci/internal/auth"
+	"ceci/internal/license"
 	"ceci/internal/store"
 )
 
@@ -196,8 +197,8 @@ func (s *Server) writeMetrics(r *http.Request, w *metricWriter) {
 		w.val("ceci_http_request_duration_seconds_sum", h.sum, "route", rt)
 		w.val("ceci_http_request_duration_seconds_count", h.n, "route", rt)
 	}
-	w.head("ceci_denied_total", "counter", "Refused requests by reason: login, permission, ip, row, metrics.")
-	for _, why := range []string{"login", "permission", "ip", "row", "metrics"} {
+	w.head("ceci_denied_total", "counter", "Refused requests by reason: login, permission, ip, row, metrics, license.")
+	for _, why := range []string{"login", "permission", "ip", "row", "metrics", "license"} {
 		w.val("ceci_denied_total", s.metrics.denied[why], "reason", why)
 	}
 	w.head("ceci_kv_expired_total", "counter", "Expired keys removed by the sweeper.")
@@ -251,10 +252,42 @@ func (s *Server) writeMetrics(r *http.Request, w *metricWriter) {
 			w.val("ceci_backup_last_success_timestamp_seconds", float64(files[0].CreatedAt)/1000)
 		}
 	}
+	s.writeLicenseMetrics(w)
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	w.head("go_goroutines", "gauge", "Goroutines.")
 	w.val("go_goroutines", float64(runtime.NumGoroutine()))
 	w.head("go_memstats_heap_alloc_bytes", "gauge", "Heap in use.")
 	w.val("go_memstats_heap_alloc_bytes", float64(ms.HeapAlloc))
+}
+
+// writeLicenseMetrics: RFC-005 section 5.8.
+func (s *Server) writeLicenseMetrics(w *metricWriter) {
+	st := s.licenseStatus()
+	w.head("ceci_license_state", "gauge", "License state, one-hot: unlicensed, not_yet_valid, active, grace, expired.")
+	for _, x := range license.States {
+		v := 0.0
+		if st.State == x {
+			v = 1
+		}
+		w.val("ceci_license_state", v, "state", string(x))
+	}
+	if st.LicenseID == "" {
+		return
+	}
+	w.head("ceci_license_expiry_seconds", "gauge", "Seconds until the license's not_after (negative once past).")
+	w.val("ceci_license_expiry_seconds", float64(st.NotAfter-st.Now)/1000)
+	w.head("ceci_license_grace_end_seconds", "gauge", "Seconds until the grace period ends (negative once past).")
+	w.val("ceci_license_grace_end_seconds", float64(st.GraceEnd-st.Now)/1000)
+	if st.SeatsUsed != nil || st.MaxAgents > 0 {
+		w.head("ceci_license_seats", "gauge", "Fleet seats: used, and max when the license limits them.")
+		if st.SeatsUsed != nil {
+			w.val("ceci_license_seats", float64(*st.SeatsUsed), "kind", "used")
+		}
+		if st.MaxAgents > 0 {
+			w.val("ceci_license_seats", float64(st.MaxAgents), "kind", "max")
+		}
+	}
+	w.head("ceci_license_info", "gauge", "The active license.")
+	w.val("ceci_license_info", 1, "license_id", st.LicenseID)
 }

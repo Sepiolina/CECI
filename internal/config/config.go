@@ -92,7 +92,16 @@ type Config struct {
 	Notify         NotifyConfig  `yaml:"notify"`
 	Backup         BackupConfig  `yaml:"backup"`
 	Metrics        MetricsConfig `yaml:"metrics"`
+	License        LicenseConfig `yaml:"license"`
 	LogLevel       string        `yaml:"log_level"`
+}
+
+// LicenseConfig is about signed license files (RFC-005 section 4.5).
+type LicenseConfig struct {
+	// TrustBundle is a ceci-trust/v1 JSON file with the vendor public keys
+	// that may sign licenses. It is honoured only by builds without
+	// compiled-in vendor keys (community and self-built binaries).
+	TrustBundle string `yaml:"trust_bundle"`
 }
 
 type TLSConfig struct {
@@ -291,6 +300,7 @@ func applyEnv(c *Config) {
 	set("CECI_BACKUP_DIR", &c.Backup.Dir)
 	set("CECI_TLS_KEY_FILE", &c.TLS.KeyFile)
 	set("CECI_LOG_LEVEL", &c.LogLevel)
+	set("CECI_LICENSE_TRUST_BUNDLE", &c.License.TrustBundle)
 	// For containers: HTTPS with CECI's own CA, and the names it should cover.
 	if v := strings.ToLower(os.Getenv("CECI_TLS_INTERNAL")); v != "" {
 		c.TLS.Internal = v == "true" || v == "1" || v == "yes"
@@ -480,6 +490,9 @@ backup:
   dir: ""                       # default <data_dir>/backups; another disk or a synced folder is safer
   keep: 14                      # newest copies to keep (0 = all)
   # Backups are encrypted with the master key: keep a copy of master.key somewhere else too.
+
+license:
+  # trust_bundle: /etc/ceci/vendor-keys.json   # vendor keys for license files; only used by builds without built-in keys
 
 kv:
   sweep_interval: 30s

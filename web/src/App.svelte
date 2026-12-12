@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { api, setUnauthorizedHandler } from './lib/api';
   import { href, isProjectPath, link, match, navigate, route } from './lib/router.svelte';
-  import { can, currentProject, envByName, envs, loadEnvs, loadMe, loadProjects, projects, session, setMe, setProject, toastError, toggleTheme, ui } from './lib/state.svelte';
+  import { can, currentProject, envByName, envs, license, loadEnvs, loadLicense, loadMe, loadProjects, projects, session, setLicense, setMe, setProject, toastError, toggleTheme, ui } from './lib/state.svelte';
   import { shortcut } from './lib/util';
   import Icon from './lib/components/Icon.svelte';
   import Toasts from './lib/components/Toasts.svelte';
@@ -54,6 +54,35 @@
 
   $effect(() => {
     document.documentElement.dataset.theme = ui.theme;
+  });
+
+  // License banner: checked at sign-in and every 5 minutes. Nothing is shown
+  // without a license; only problems and the last 30 days are.
+  $effect(() => {
+    if (!session.me || session.me.principal.setup_only) {
+      setLicense(null);
+      return;
+    }
+    loadLicense();
+    const t = setInterval(loadLicense, 5 * 60 * 1000);
+    return () => clearInterval(t);
+  });
+  const licBanner = $derived.by(() => {
+    const l = license.status;
+    if (!l) return null;
+    if (l.clock_skew) return { kind: 'warn', text: 'The system clock is behind the latest time CECI has seen; the license is evaluated at that time. ' + license.message };
+    switch (l.state) {
+      case 'grace':
+      case 'expired':
+        return { kind: 'err', text: license.message };
+      case 'not_yet_valid':
+        return { kind: 'info', text: license.message };
+      case 'active':
+        return l.days_left < 30 ? { kind: 'warn', text: license.message } : null;
+      case 'unlicensed':
+        return l.reason ? { kind: 'warn', text: license.message } : null;
+    }
+    return null;
   });
 
   async function logout() {
@@ -151,6 +180,13 @@
     </aside>
 
     <main class="main" style={tint ? `--tint:${tint.color || 'var(--accent)'}` : ''} class:tinted={!!tint}>
+      {#if licBanner}
+        <div class="licbar {licBanner.kind}" role="status">
+          <Icon name="alert" size={14} />
+          <span class="grow">{licBanner.text}</span>
+          {#if can('admin')}<a href="/settings/license" use:link>License settings</a>{/if}
+        </div>
+      {/if}
       {#if tint}
         <div class="envbar">
           <span class="dot" style="background:var(--tint)"></span>
@@ -230,6 +266,11 @@
     display: flex; align-items: center; gap: 8px; padding: 8px 28px; font-size: 12.5px; color: var(--text-2);
     background: color-mix(in srgb, var(--tint) 9%, transparent); border-bottom: 1px solid var(--line);
   }
+  .licbar { display: flex; align-items: center; gap: 8px; padding: 8px 28px; font-size: 12.5px; border-bottom: 1px solid var(--line); }
+  .licbar.warn { background: color-mix(in srgb, var(--warn) 12%, transparent); }
+  .licbar.err { background: color-mix(in srgb, var(--err) 12%, transparent); }
+  .licbar.info { background: color-mix(in srgb, var(--info) 12%, transparent); }
+  .licbar .grow { flex: 1; }
   @media (max-width: 820px) {
     .shell { grid-template-columns: 1fr; }
     .side { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; }

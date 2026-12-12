@@ -38,14 +38,15 @@ type Opts = { headers?: Record<string, string>; raw?: boolean; allProjects?: boo
 
 async function request<T = any>(method: string, path: string, body?: unknown, opts: Opts = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json', ...opts.headers };
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const form = typeof FormData !== 'undefined' && body instanceof FormData;
+  if (body !== undefined && !form) headers['Content-Type'] = 'application/json';
   if (method !== 'GET' && csrf) headers['X-CSRF-Token'] = csrf;
   if (!opts.allProjects) path = scoped(path);
   const res = await fetch(path, {
     method,
     headers,
     credentials: 'same-origin',
-    body: body === undefined ? undefined : JSON.stringify(body),
+    body: body === undefined ? undefined : form ? (body as FormData) : JSON.stringify(body),
   });
   if (res.status === 401 && !path.startsWith('/v1/auth/login')) {
     onUnauthorized();
@@ -101,6 +102,16 @@ export type Collection = { id: number; project: string; env: string; name: strin
 export type RLS = { read?: string; create?: string; write?: string; delete?: string };
 export type Item = { key: string; value?: any; rev: number; labels: Record<string, string>; owner: string; access: 'shared' | 'private'; expires_at: number | null; created_at: number; updated_at: number };
 export type AuditEvent = { id: number; ts: number; class: string; request_id: string; actor_id: number; actor_name: string; actor_kind: string; auth_method: string; ip: string; user_agent: string; action: string; resource: string; env: string; outcome: string; reason: string; detail?: Record<string, any>; count: number; prev_hash: string; hash: string };
+export type LicenseState = 'unlicensed' | 'not_yet_valid' | 'active' | 'grace' | 'expired';
+export type LicenseStatus = {
+  state: LicenseState; reason?: string; license_id?: string; customer?: string; customer_id?: string;
+  issued_at?: number; not_before?: number; not_after?: number; grace_period_days: number; grace_end?: number; days_left: number;
+  features: string[]; max_agents: number; seats_used: number | null; instance?: string; notes?: string; sha256?: string;
+  vendor_key_ids?: string[]; uploaded_by?: string; uploaded_at?: number; trust_source: 'built-in' | 'config' | 'none';
+  trusted_key_ids: string[]; now: number; clock_skew: boolean; clock_high_water: number;
+};
+export type LicenseResponse = { license: LicenseStatus; message: string };
+export type LicenseHistoryRow = { id: number; license_id: string; customer: string; sha256: string; vendor_key_ids: string[]; issued_at: number; not_before: number; not_after: number; grace_period_days: number; active: boolean; uploaded_by: string; uploaded_at: number; replaced_at: number | null };
 export type AuditSettings = { reads: string; read_sample_window: string; retention_events: string; retention_reads: string; max_rows: number };
 export type PrincipalInfo = { id: number; kind: string; name: string; display_name: string; disabled: boolean; created_at: number; bindings: Binding[]; has_password: boolean; group_bindings?: Binding[]; groups?: string[]; oidc?: boolean };
 export type TokenInfo = { id: string; principal_id: number; principal_name: string; name: string; scopes: string[]; expires_at: number | null; last_used_at: number | null; created_at: number };

@@ -24,6 +24,7 @@ import (
 	"ceci/internal/certs"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
+	"ceci/internal/license"
 	"ceci/internal/pki"
 	"ceci/internal/store"
 	"ceci/internal/webui"
@@ -39,6 +40,7 @@ type Server struct {
 	audit   *audit.Logger
 	certs   *certs.Manager
 	backups *backup.Manager
+	license *license.Controller
 	log     *slog.Logger
 	trusted []netip.Prefix
 	version string
@@ -56,13 +58,14 @@ type Deps struct {
 	Keyring *crypto.Keyring
 	Audit   *audit.Logger
 	Certs   *certs.Manager
-	Backups *backup.Manager // nil: no backup routes or schedule
+	Backups *backup.Manager     // nil: no backup routes or schedule
+	License *license.Controller // nil: always UNLICENSED, no license changes
 	Log     *slog.Logger
 	Version string
 }
 
 func New(d Deps) (*Server, error) {
-	s := &Server{cfg: d.Config, st: d.Store, kr: d.Keyring, audit: d.Audit, certs: d.Certs, backups: d.Backups, log: d.Log, version: d.Version,
+	s := &Server{cfg: d.Config, st: d.Store, kr: d.Keyring, audit: d.Audit, certs: d.Certs, backups: d.Backups, license: d.License, log: d.Log, version: d.Version,
 		started: time.Now(), auth: auth.NewService(d.Store, d.Config.Auth.SessionTTL.D()), oidc: oidcClient{flows: map[string]oidcFlow{}}, metrics: newMetrics(), bus: newBus()}
 	for _, c := range d.Config.TrustedProxies {
 		p, err := netip.ParsePrefix(c)
@@ -82,6 +85,9 @@ func (s *Server) Run(ctx context.Context) {
 	}
 	if s.backups != nil {
 		go s.backups.Run(ctx)
+	}
+	if s.license != nil {
+		go s.license.Run(ctx)
 	}
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
@@ -240,6 +246,10 @@ func (s *Server) Handler() http.Handler {
 			r.Delete("/enroll-tokens/{id}", s.handleDeleteEnrollToken)
 			r.Get("/backups", s.handleListBackups)
 			r.Post("/backups", s.handleRunBackup)
+			r.Get("/license", s.handleGetLicense)
+			r.Put("/license", s.handlePutLicense)
+			r.Delete("/license", s.handleDeleteLicense)
+			r.Get("/license/history", s.handleLicenseHistory)
 			r.Get("/settings/notify", s.handleGetNotify)
 			r.Put("/settings/notify", s.handlePutNotify)
 			r.Post("/settings/notify/test", s.handleTestNotify)

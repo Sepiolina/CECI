@@ -8,12 +8,14 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"time"
 
 	"ceci/internal/audit"
 	"ceci/internal/auth"
 	"ceci/internal/certs"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
+	"ceci/internal/license"
 	"ceci/internal/store"
 )
 
@@ -98,6 +100,32 @@ func (a *App) Certs(ctx context.Context) (*certs.Manager, error) {
 		return nil, err
 	}
 	return m, nil
+}
+
+// License returns the license controller with the active license loaded.
+// Its webhooks are the certificate notification webhooks.
+func (a *App) License(ctx context.Context, cm *certs.Manager) (*license.Controller, error) {
+	trust, err := license.LoadTrust(a.Config.License.TrustBundle)
+	if err != nil {
+		return nil, err
+	}
+	if trust.Note != "" {
+		a.Log.Warn(trust.Note)
+	}
+	link := ""
+	if a.Config.PublicURL != "" {
+		link = strings.TrimRight(a.Config.PublicURL, "/") + "/settings/license"
+	}
+	c := license.New(license.Options{Store: a.Store, Audit: a.Audit, Log: a.Log, Trust: trust,
+		Instance: func() string { return cm.CAInfo().Fingerprint },
+		Notify: func(ctx context.Context, n license.Notice) error {
+			return cm.Notify(ctx, certs.Notice{Event: n.Event, License: n.LicenseID, Status: string(n.State), DaysLeft: n.DaysLeft,
+				NotAfter: time.UnixMilli(n.NotAfter).UTC().Format(time.RFC3339), Text: n.Text, URL: link})
+		}})
+	if err := c.Load(ctx); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 func (a *App) Close() {

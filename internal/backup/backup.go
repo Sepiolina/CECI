@@ -175,6 +175,13 @@ func Verify(ctx context.Context, path string) error {
 	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM settings WHERE k = 'master_key_check'").Scan(&n); err != nil || n != 1 {
 		return errors.New("not a CECI database (no master key check)")
 	}
+	var v int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
+		return err
+	}
+	if latest := store.SchemaVersion(); v > latest {
+		return &store.NewerSchemaError{Database: v, Binary: latest}
+	}
 	return nil
 }
 

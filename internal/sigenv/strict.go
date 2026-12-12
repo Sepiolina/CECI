@@ -9,6 +9,10 @@ import (
 	"strings"
 )
 
+// DecodeStrict is the strict JSON decoding used for envelopes and trust
+// files, for payloads that need the same guarantees (such as licenses).
+func DecodeStrict(b []byte, v any) error { return decodeStrict(b, v) }
+
 // decodeStrict decodes exactly one JSON object from b into v. It refuses a
 // byte order mark, duplicate object keys at any depth (also when they differ
 // only in case), keys that are not spelled exactly as v's fields (encoding/json

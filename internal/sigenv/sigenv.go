@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 )
 
@@ -188,22 +189,29 @@ func ParseUnverified(env []byte) (*Envelope, []byte, error) { return parse(env) 
 // signature by an optional key must be valid if present. Signatures by keys
 // the trust set does not know are ignored.
 func Open(env []byte, expectedContext, expectedType string, trust TrustSet) ([]byte, error) {
+	payload, _, err := OpenVerified(env, expectedContext, expectedType, trust)
+	return payload, err
+}
+
+// OpenVerified is Open that also returns the sorted ids of the trusted keys
+// whose signatures verified, for display and audit.
+func OpenVerified(env []byte, expectedContext, expectedType string, trust TrustSet) ([]byte, []string, error) {
 	if err := checkHeader(expectedContext, expectedType); err != nil {
-		return nil, fmt.Errorf("sigenv.Open: %w", err)
+		return nil, nil, fmt.Errorf("sigenv.Open: %w", err)
 	}
 	keys, err := trust.index(expectedContext)
 	if err != nil {
-		return nil, fmt.Errorf("sigenv.Open: %w", err)
+		return nil, nil, fmt.Errorf("sigenv.Open: %w", err)
 	}
 	e, payload, err := parse(env)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if e.Context != expectedContext {
-		return nil, invalid("context %q, expected %q", e.Context, expectedContext)
+		return nil, nil, invalid("context %q, expected %q", e.Context, expectedContext)
 	}
 	if e.PayloadType != expectedType {
-		return nil, invalid("payload type %q, expected %q", e.PayloadType, expectedType)
+		return nil, nil, invalid("payload type %q, expected %q", e.PayloadType, expectedType)
 	}
 	pae := PAE(e.Context, e.PayloadType, payload)
 	verified := map[string]bool{}
@@ -213,18 +221,23 @@ func Open(env []byte, expectedContext, expectedType string, trust TrustSet) ([]b
 			continue // unknown key or algorithm: ignored, so new algorithms can be added
 		}
 		if s.Alg != k.Verifier.Alg() {
-			return nil, invalid("key %s is %s, the signature claims %s", s.KeyID, k.Verifier.Alg(), s.Alg)
+			return nil, nil, invalid("key %s is %s, the signature claims %s", s.KeyID, k.Verifier.Alg(), s.Alg)
 		}
 		sig, _ := b64(s.Sig) // checked in parse
 		if !k.Verifier.Verify(pae, sig) {
-			return nil, invalid("signature by %s does not verify", s.KeyID)
+			return nil, nil, invalid("signature by %s does not verify", s.KeyID)
 		}
 		verified[s.KeyID] = true
 	}
 	for id, k := range keys {
 		if k.Required && !verified[id] {
-			return nil, invalid("missing the required signature by %s", id)
+			return nil, nil, invalid("missing the required signature by %s", id)
 		}
 	}
-	return payload, nil
+	ids := make([]string, 0, len(verified))
+	for id := range verified {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return payload, ids, nil
 }
