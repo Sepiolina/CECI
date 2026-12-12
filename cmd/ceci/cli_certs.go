@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -243,6 +244,8 @@ func hostPort(u *url.URL) string {
 }
 
 type enrollResp struct {
+	HostID      int64  `json:"host_id"`   // fleet tokens
+	Reinstall   bool   `json:"reinstall"` // fleet tokens: the machine was enrolled before
 	Name        string `json:"name"`
 	Certificate string `json:"certificate"`
 	Chain       string `json:"chain"`
@@ -289,12 +292,29 @@ func cmdEnroll(args []string) error {
 	out := fs.String("out", "./tls", "directory for key.pem, cert.pem, chain.pem, fullchain.pem, ca.pem")
 	keyType := fs.String("key-type", pki.KeyECDSAP256, "ecdsa-p256 | ecdsa-p384 | rsa-2048 | rsa-4096")
 	insecure := fs.Bool("insecure-skip-fingerprint", false, "trust whatever CA the server sends (not recommended)")
+	machineID := fs.String("machine-id", "", "fleet tokens: use this id instead of the system's machine id (cloned images, containers)")
+	agentCfg := fs.String("agent-config", "", "fleet tokens: also write a starter agent.yaml here (kept if it exists)")
 	parseFlags(fs, args)
 	if *server == "" || *token == "" {
-		return errors.New("usage: ceci enroll --server URL --token ceci_enr_… --ca-fingerprint sha256:… [--out DIR]")
+		return errors.New("usage: ceci enroll --server URL --token ceci_enr_…|ceci_flt_… --ca-fingerprint sha256:… [--out DIR]")
 	}
 	if _, err := os.Stat(filepath.Join(*out, "key.pem")); err == nil {
 		return fmt.Errorf("%s already has a key.pem; use `ceci renew --dir %s` or choose another --out", *out, *out)
+	}
+	req := map[string]string{"token": *token}
+	fleetTok := strings.HasPrefix(strings.TrimSpace(*token), "ceci_flt_")
+	if fleetTok {
+		mh, err := machineHash(*machineID)
+		if err != nil {
+			return err
+		}
+		host, err := os.Hostname()
+		if err != nil || host == "" {
+			return errors.New("cannot read this machine's hostname")
+		}
+		req["machine_hash"], req["hostname"], req["os"], req["arch"], req["agent_version"] = mh, host, runtime.GOOS, runtime.GOARCH, version
+	} else if *machineID != "" || *agentCfg != "" {
+		return errors.New("--machine-id and --agent-config are for fleet tokens (ceci_flt_…)")
 	}
 	ca, _, err := fetchPinnedCA(*server, *fp, *insecure)
 	if err != nil {
@@ -312,7 +332,8 @@ func cmdEnroll(args []string) error {
 	pool.AddCert(ca)
 	c := &client{base: strings.TrimRight(*server, "/"), http: &http.Client{Timeout: 30 * time.Second,
 		Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}}
-	body, err := c.do("POST", "/v1/enroll", map[string]string{"token": *token, "csr": string(csr)})
+	req["csr"] = string(csr)
+	body, err := c.do("POST", "/v1/enroll", req)
 	if err != nil {
 		return err
 	}
@@ -330,6 +351,25 @@ func cmdEnroll(args []string) error {
 	abs, _ := filepath.Abs(*out)
 	fmt.Printf("enrolled %q (serial %s), valid until %s\nfiles written to %s (the key never left this host)\n\n",
 		r.Name, r.Serial, time.UnixMilli(r.NotAfter).UTC().Format("2006-01-02 15:04 UTC"), abs)
+	if fleetTok {
+		if r.Reinstall {
+			fmt.Printf("this machine was already host %d: its previous certificate is revoked\n", r.HostID)
+		} else {
+			fmt.Printf("this machine is host %d\n", r.HostID)
+		}
+		if *agentCfg != "" {
+			wrote, err := writeAgentConfig(*agentCfg, c.base, abs)
+			if err != nil {
+				return err
+			}
+			if wrote {
+				fmt.Printf("agent configuration written to %s\nstart it with: ceci agent --config %s\n", *agentCfg, *agentCfg)
+			} else {
+				fmt.Printf("%s already exists and was kept\n", *agentCfg)
+			}
+		}
+		return nil
+	}
 	fmt.Printf("test it:\n  curl --cert %[1]s/cert.pem --key %[1]s/key.pem --cacert %[1]s/ca.pem %[2]s/v1/auth/me\n\n", abs, c.base)
 	fmt.Printf("renew it later (e.g. from cron):\n  ceci renew --server %s --dir %s --if-expiring 30d\n", c.base, abs)
 	return nil
@@ -520,4 +560,35 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// writeAgentConfig writes a starter agent.yaml for a fleet host, unless
+// path exists. It reports whether it wrote one.
+func writeAgentConfig(path, server, identity string) (bool, error) {
+	if _, err := os.Stat(path); err == nil {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return false, err
+	}
+	body := fmt.Sprintf("# Written by `ceci enroll` for a fleet host (RFC-005 section 9).\n"+
+		"server: %s\nidentity: %s\ncheck_every: 10m\n"+
+		"# trust_stream: true   # needs read on \"trust\" for the service, e.g. a viewer binding\n",
+		yamlQuote(server), yamlQuote(identity))
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return false, err
+	}
+	if _, err := f.WriteString(body); err != nil {
+		f.Close()
+		return false, err
+	}
+	return true, f.Close()
+}
+
+// yamlQuote writes s as a double-quoted YAML scalar (Windows paths have
+// backslashes).
+func yamlQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

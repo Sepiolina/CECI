@@ -144,14 +144,24 @@ func (s *Server) requireLicense(w http.ResponseWriter, r *http.Request, feature 
 	if d == nil {
 		return true
 	}
+	s.writeLicenseDenial(w, r, d)
+	return false
+}
+
+// writeLicenseDenial answers 402 with the problem, audits license.deny and
+// counts it.
+func (s *Server) writeLicenseDenial(w http.ResponseWriter, r *http.Request, d *license.Denial) {
+	feature := d.Feature
 	s.metrics.deny("license")
 	e := s.ev(r, "license.deny", "license", "")
 	e.Outcome, e.Reason = audit.OutcomeDeny, d.Type
 	e.Detail = mergeDetail(e.Detail, map[string]any{"feature": feature, "license_state": string(d.State), "license_id": d.LicenseID})
+	if d.Type == license.ProblemSeatLimit {
+		e.Detail["limit"], e.Detail["used"] = d.Limit, d.Used
+	}
 	s.audit.Log(r.Context(), e)
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusPaymentRequired)
 	_ = json.NewEncoder(w).Encode(d.Problem())
-	return false
 }

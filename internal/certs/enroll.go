@@ -316,6 +316,10 @@ func (m *Manager) RenewWithCSR(ctx context.Context, ev audit.Event, presented *x
 			return err
 		}
 		ev.Action, ev.Resource = "cert.renew", c.Resource()
+		if c.Params.Host != "" {
+			// Fleet hosts renew every few hours: the read chain (RFC-005 section 12, C19).
+			ev.Class = audit.ClassRead
+		}
 		ev.Detail = merge(ev.Detail, map[string]any{"old_serial": serial, "serial": pki.SerialHex(leaf.SerialNumber), "via": "csr",
 			"not_after": leaf.NotAfter.UTC().Format(time.RFC3339)})
 		return m.audit.LogTx(ctx, tx, ev)

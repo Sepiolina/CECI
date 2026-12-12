@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -277,6 +278,23 @@ func IssuerKID(ca *x509.Certificate) string { return Fingerprint(ca)[:16] }
 
 // ServiceURI is the identity CECI puts in a service's client certificate.
 func ServiceURI(name string) *url.URL { return &url.URL{Scheme: "ceci", Host: "svc", Path: "/" + name} }
+
+// HostURI is the identity of a fleet host: ceci://host/<id> (RFC-005 section 9.1).
+func HostURI(id int64) *url.URL {
+	return &url.URL{Scheme: "ceci", Host: "host", Path: "/" + strconv.FormatInt(id, 10)}
+}
+
+// HostFromCert returns the host id in a ceci://host/<id> URI SAN, or 0.
+func HostFromCert(c *x509.Certificate) int64 {
+	for _, u := range c.URIs {
+		if u.Scheme == "ceci" && u.Host == "host" {
+			if id, err := strconv.ParseInt(strings.TrimPrefix(u.Path, "/"), 10, 64); err == nil && id > 0 {
+				return id
+			}
+		}
+	}
+	return 0
+}
 
 // ServiceFromCert returns the service name in a ceci://svc/<name> URI SAN, if any.
 func ServiceFromCert(c *x509.Certificate) string {

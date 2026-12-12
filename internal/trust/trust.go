@@ -20,6 +20,8 @@ const (
 	ArtifactRevoked   = "artifact.revoked"
 	// ReleaseKeysRotated: the published release key set changed (RFC-005 7.3).
 	ReleaseKeysRotated = "release_keys.rotated"
+	// HostRevoked: a fleet host was revoked (RFC-005 section 9.3).
+	HostRevoked = "host.revoked"
 )
 
 // Sink records an event in tx. It is delivered to live streams only if tx

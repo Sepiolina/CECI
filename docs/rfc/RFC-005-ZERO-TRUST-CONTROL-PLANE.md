@@ -1171,7 +1171,7 @@ project, reason required) → CRL rebuild, trust events `cert.revoked` (`purpose
 | `ca.rotated` | `{purpose, old_kid, new_kid}` | intermediate rotation |
 | `jwks.rotated` | `{kids, active, retired, reason}` | key rotation / emergency rotation (as built in PR 5: `kids` = the published set after the change, `reason` = `scheduled` or `emergency`, never the owner's free-text reason) |
 | `principal.disabled` | `{sub, kind, name, why}`; `sub` is `ceci://svc/<name>` for services, `user:<name>` for users; `why` is `disabled` or `deleted` | principal disabled or deleted |
-| `host.revoked` | `{host, serial}` | fleet revoke (also emits `cert.revoked`) |
+| `host.revoked` | `{host, serial}` (as built in PR 10, plus `host_id, project, reason, at`) | fleet revoke, or revoking or deleting the host's certificate (also emits `cert.revoked`) |
 | `artifact.revoked` | `{digest_alg, digest, receipt}` (as built in PR 7, plus `project, name, version, reason, at`) | artifact revoke |
 | `license.state` | `{state, license_id, not_after, grace_until}` | license controller |
 | `release_keys.rotated` | `{kids, active, withdrawn, reason}` (as built in PR 8: `kids` = the published key ids after the change, `reason` = `created`, `rotated` or `withdrawn`) | release key creation, rotation, withdrawal |
@@ -1274,6 +1274,70 @@ empty and every heartbeat answers 202.
   The Certificates page loads 500 at a time with **Load more**. The Fleet page (host table) comes with PR 10.
 - **Seats and metrics.** `/v1/license` now fills `seats_used` with the number of hosts not revoked (cached 30 s);
   `/metrics` adds `ceci_hosts{status}`.
+
+### 9.6 As built in PR 10 (fleet tokens, enrollment, bulk revoke)
+
+- **No migration.** Both tables came with `0014_fleet.sql` (PR 9). Code: `internal/fleet/tokens.go` (tokens,
+  enrollment), `internal/fleet/revoke.go` (bulk revoke, delete), `internal/certs/fleet.go` (`IssueHostTx`,
+  `RevokeHostsTx`), `internal/server/h_fleet.go`, `web/src/routes/Fleet.svelte`, `ceci enroll` in `cmd/ceci`.
+- **Tokens** (`/v1/projects/{p}/fleet-tokens`; list, create and revoke need `admin` on `proj/<p>/hosts`, so admin
+  on the project).
+  - `ceci_flt_<id>_<secret>`, shown once, stored as SHA-256 and compared in constant time.
+  - `allow_cidrs`: 1–64 networks or single addresses; a prefix covering every address (`/0`) is refused.
+  - `max_uses` 1–100,000 (required); `expires_in` 1 min–90 d (default 7 d); `cert_profile` must be a client
+    profile (`client`, `short-client-*`; default `short-client-24h`); `env` must exist in the project.
+  - Creating needs `feature:fleet` (402 otherwise). Listing and revoking never do. Revoking a token stops new
+    enrollments only.
+- **Which service hosts may act as.** An enabled `kind = service` whose every role binding is inside
+  `proj/<p>` (the scope itself or below it), plus `feature/*` bindings and `viewer` on `trust`, with at least one
+  binding inside the project. A service with `admin` or `owner` anywhere is refused. Otherwise a project admin
+  could mint identities with rights outside the project. Checked at token creation and again at every enrollment.
+- **Enrollment** (`POST /v1/enroll` with a `ceci_flt_` token; `ceci_enr_` tokens are unchanged).
+  - Body adds `hostname, machine_hash, os, arch, agent_version`. `machine_hash` is 64 hex characters: `ceci enroll`
+    sends SHA-256(`ceci-machine-id-v1\0` + the machine id). The server stores SHA-256(`ceci-fleet-host-v1\0` +
+    project + `\0` + that), so one machine has unrelated values in two projects. The machine id is
+    `/etc/machine-id` (or `/var/lib/dbus/machine-id`) on Linux and `MachineGuid` on Windows (stdlib `syscall`);
+    `--machine-id` overrides it for cloned images and containers.
+  - One transaction: the token checks, the source address, the service rule, then the host. A new host also needs
+    `feature:fleet` and a free seat: the exact count of hosts not revoked, across projects, against
+    `limits.max_agents` (402 `urn:ceci:problem:seat-limit` with `limit` and `used`). Then a use is taken with a
+    conditional `UPDATE … WHERE uses < max_uses`, the host row is written, and `host-<id>` is issued with
+    `ceci://svc/<service>` and `ceci://host/<id>` (the capabilities extension, for `short-client-*`, names the host,
+    the token's project and its environment). Audit `fleet.enroll` (event chain).
+  - **Reinstall:** a machine already enrolled in the project gets its host row back. Its old serials are revoked
+    (`superseded`), it takes no seat, and it needs no license (an existing subject, C3). The answer says
+    `reinstall: true`.
+  - **Revoked machines stay revoked:** re-enrolling one is 403 until an admin deletes its host record
+    (`DELETE /v1/projects/{p}/hosts/{id}`, revoked hosts only). A machine enrolled as another service is 409.
+  - Host ids are never reused, even after a delete (`settings.fleet_host_seq`), because `ceci://host/<id>` names
+    one machine and downstream services may remember that it was revoked.
+  - **Refusals:** every token problem answers the same 401. Every refusal is audited as `fleet.enroll` deny with
+    the precise reason (`wrong secret`, `unknown token`, `malformed token`
+    as `fleet/invalid`, `token revoked`, `token expired`, `token used up`, `source address not allowed`, …).
+    Wrong or unknown secrets (guessing) count towards the login limiter per address and per token id (10 in
+    15 min, then 429); a used-up or expired token does not, so a large rollout behind one NAT is not locked out.
+    License refusals are audited as `license.deny`.
+  - **Known limit:** `machine_hash` comes from the client. Someone holding a valid token and another machine's id
+    can take over that machine's host record (its certificate is revoked as `superseded`). They could enroll as
+    a new host with the same rights anyway; the takeover is visible as `reinstall: true` in the audit log.
+- **Renewals** of host certificates (`/v1/pki/renew`) keep the host identity and go to the sampled `read` chain
+  (C19). The host row follows the new serial in the same transaction (PR 9).
+- **Bulk revoke** (`POST /v1/projects/{p}/hosts/revoke`, `admin`; never needs the license).
+  - `{ids: [...]}` (≤ 5,000, other projects' ids are 404, already revoked ones are skipped) **or**
+    `{filter: {q, ip, serial, expires_before, seen_before, state}}` (the inventory filters; `state` may be
+    `active`, `stale` or `expired`; only active hosts are selected; more than 5,000 matches is a 400).
+  - `reason` is required. `dry_run: true` returns `{count, ids}` and changes nothing. `expect_count` refuses (409)
+    when the selection no longer has that size, so the count the operator confirmed is the count revoked.
+  - One transaction: each host is marked revoked (`host.revoked`), then its certificate and serials
+    (`cert.revoked` per serial), then one `crl.updated` per issuer. One `fleet.revoke` event (count, `by`, the
+    filter, `ids_sha256` = SHA-256 of the sorted ids joined by commas) and one `host.revoke` row per host in the
+    `read` chain. 2,000 hosts take about a second in the tests.
+- **Revoking a host's certificate** anywhere else (the Certificates page, deleting it) also marks the host revoked
+  and emits `host.revoked`, so a revoke never leaves an active host without a valid certificate.
+- **Fleet page** (`/p/<project>/fleet`): token list, creation (shows the token once with Linux and PowerShell
+  commands that also write a starter `agent.yaml`) and revoke for admins; for readers, host counts by status
+  (`GET …/hosts?counts=1`), search, status filter, sort, **Load more**, and for admins multi-select **Revoke**
+  and **Revoke all matching** (preview count, then `expect_count`) plus deleting revoked hosts.
 
 ---
 

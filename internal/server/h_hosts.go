@@ -73,6 +73,12 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	if v.Get("counts") == "1" {
+		if page.Counts, err = s.hosts.CountsFor(r.Context(), pj); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+	}
 	writeJSON(w, 200, page)
 }
 

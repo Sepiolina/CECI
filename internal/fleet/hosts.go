@@ -19,7 +19,9 @@ import (
 	"time"
 
 	"ceci/internal/audit"
+	"ceci/internal/certs"
 	"ceci/internal/config"
+	"ceci/internal/license"
 	"ceci/internal/store"
 )
 
@@ -61,6 +63,9 @@ type Hosts struct {
 	seatsMu sync.Mutex
 	seats   int64
 	seatsAt time.Time
+
+	certs   *certs.Manager
+	license func() license.Status
 }
 
 // New returns the host inventory.
@@ -365,8 +370,9 @@ type Query struct {
 
 // Page is one page of hosts; NextCursor is "" on the last page.
 type Page struct {
-	Hosts      []Host `json:"hosts"`
-	NextCursor string `json:"next_cursor"`
+	Hosts      []Host           `json:"hosts"`
+	NextCursor string           `json:"next_cursor"`
+	Counts     map[string]int64 `json:"counts,omitempty"` // with ?counts=1: the project's hosts by status
 }
 
 var sortCols = map[string]string{"hostname": "h.hostname_norm", "not_after": "h.not_after", "last_seen": "h.last_seen_at"}
@@ -446,57 +452,9 @@ func (h *Hosts) List(ctx context.Context, q Query) (*Page, error) {
 	if q.Limit < 1 || q.Limit > MaxLimit {
 		return nil, errf(400, "limit must be between 1 and %d", MaxLimit)
 	}
-	where := []string{"p.name = ?"}
-	args := []any{q.Project}
-	if q.Q != "" {
-		if len(q.Q) > 253 {
-			return nil, errf(400, "q is too long")
-		}
-		where = append(where, `h.hostname_norm LIKE ? ESCAPE '\'`)
-		args = append(args, "%"+likeEscape(strings.ToLower(q.Q))+"%")
-	}
-	if q.IP != "" {
-		a, err := netip.ParseAddr(q.IP)
-		if err != nil {
-			return nil, errf(400, "ip must be an IP address")
-		}
-		where = append(where, "h.last_ip = ?")
-		args = append(args, a.Unmap().String())
-	}
-	if q.Serial != "" {
-		where = append(where, "h.serial = ?")
-		args = append(args, strings.ToLower(q.Serial))
-	}
-	if q.ExpiresBefore != "" {
-		t, err := when(q.ExpiresBefore, 1, now)
-		if err != nil {
-			return nil, err
-		}
-		where = append(where, "h.not_after < ?")
-		args = append(args, t)
-	}
-	if q.SeenBefore != "" {
-		t, err := when(q.SeenBefore, -1, now)
-		if err != nil {
-			return nil, err
-		}
-		where = append(where, "COALESCE(h.last_seen_at, 0) < ?")
-		args = append(args, t)
-	}
-	switch q.State {
-	case "":
-	case "active":
-		where = append(where, "h.revoked_at IS NULL")
-	case "revoked":
-		where = append(where, "h.revoked_at IS NOT NULL")
-	case "expired":
-		where = append(where, "h.revoked_at IS NULL AND h.not_after <= ?")
-		args = append(args, now)
-	case "stale":
-		where = append(where, "h.revoked_at IS NULL AND h.not_after > ? AND COALESCE(h.last_seen_at, h.enrolled_at) < ? - "+staleAfterSQL)
-		args = append(args, now, now)
-	default:
-		return nil, errf(400, "state must be active, revoked, stale or expired")
+	where, args, err := filterSQL(q, now)
+	if err != nil {
+		return nil, err
 	}
 	if q.Cursor != "" {
 		c, err := decodeCursor(q.Cursor, q.Sort)
@@ -547,6 +505,63 @@ func (h *Hosts) List(ctx context.Context, q Query) (*Page, error) {
 	return page, nil
 }
 
+// filterSQL turns q's filters (not its cursor) into WHERE terms.
+func filterSQL(q Query, now int64) ([]string, []any, error) {
+	where := []string{"p.name = ?"}
+	args := []any{q.Project}
+	if q.Q != "" {
+		if len(q.Q) > 253 {
+			return nil, nil, errf(400, "q is too long")
+		}
+		where = append(where, `h.hostname_norm LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+likeEscape(strings.ToLower(q.Q))+"%")
+	}
+	if q.IP != "" {
+		a, err := netip.ParseAddr(q.IP)
+		if err != nil {
+			return nil, nil, errf(400, "ip must be an IP address")
+		}
+		where = append(where, "h.last_ip = ?")
+		args = append(args, a.Unmap().String())
+	}
+	if q.Serial != "" {
+		where = append(where, "h.serial = ?")
+		args = append(args, strings.ToLower(q.Serial))
+	}
+	if q.ExpiresBefore != "" {
+		t, err := when(q.ExpiresBefore, 1, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		where = append(where, "h.not_after < ?")
+		args = append(args, t)
+	}
+	if q.SeenBefore != "" {
+		t, err := when(q.SeenBefore, -1, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		where = append(where, "COALESCE(h.last_seen_at, 0) < ?")
+		args = append(args, t)
+	}
+	switch q.State {
+	case "":
+	case "active":
+		where = append(where, "h.revoked_at IS NULL")
+	case "revoked":
+		where = append(where, "h.revoked_at IS NOT NULL")
+	case "expired":
+		where = append(where, "h.revoked_at IS NULL AND h.not_after <= ?")
+		args = append(args, now)
+	case "stale":
+		where = append(where, "h.revoked_at IS NULL AND h.not_after > ? AND COALESCE(h.last_seen_at, h.enrolled_at) < ? - "+staleAfterSQL)
+		args = append(args, now, now)
+	default:
+		return nil, nil, errf(400, "state must be active, revoked, stale or expired")
+	}
+	return where, args, nil
+}
+
 // ListSQL returns the query List runs for q without a cursor (tests check
 // its plan).
 func ListSQL(sort string) string {
@@ -561,9 +576,13 @@ const statusSQL = `CASE WHEN h.revoked_at IS NOT NULL THEN 'revoked'
 	ELSE 'ok' END`
 
 // Counts returns the number of hosts in each status (ceci_hosts).
-func (h *Hosts) Counts(ctx context.Context) (map[string]int64, error) {
+func (h *Hosts) Counts(ctx context.Context) (map[string]int64, error) { return h.CountsFor(ctx, "") }
+
+// CountsFor is Counts for one project ("" = every project).
+func (h *Hosts) CountsFor(ctx context.Context, project string) (map[string]int64, error) {
 	rows, err := h.st.R.QueryContext(ctx, `SELECT `+statusSQL+` AS st, COUNT(*) FROM hosts h
-		LEFT JOIN certificates c ON c.id = h.cert_id GROUP BY st`, store.Now())
+		LEFT JOIN certificates c ON c.id = h.cert_id
+		WHERE ?2 = '' OR h.project_id = (SELECT id FROM projects WHERE name = ?2) GROUP BY st`, store.Now(), project)
 	if err != nil {
 		return nil, err
 	}
