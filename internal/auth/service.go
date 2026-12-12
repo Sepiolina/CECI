@@ -109,7 +109,11 @@ func setBindings(ctx context.Context, tx *store.Tx, id int64, source string, bin
 	}
 	for _, b := range bindings {
 		if !ValidRole(b.Role) {
-			return fmt.Errorf("unknown role %q", b.Role)
+			if _, ok, err := PermsOfRole(ctx, tx, b.Role); err != nil {
+				return err
+			} else if !ok {
+				return fmt.Errorf("unknown role %q", b.Role)
+			}
 		}
 		if b.Scope == "" {
 			b.Scope = "*"
@@ -165,8 +169,17 @@ func (s *Service) loadPrincipal(ctx context.Context, q store.Querier, id int64) 
 	if p.Groups == nil {
 		p.Groups = []string{}
 	}
-	p.Bindings, err = loadBindings(ctx, q, id, "")
-	return p, err
+	if p.Bindings, err = loadBindings(ctx, q, id, ""); err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(p.Bindings))
+	for _, b := range p.Bindings {
+		names = append(names, b.Role)
+	}
+	if p.custom, err = LoadRolePerms(ctx, q, names); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 // PrincipalByID loads an enabled principal (used for mTLS).

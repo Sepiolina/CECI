@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -173,29 +174,48 @@ func checkService(ctx context.Context, q store.Querier, pid int64, project strin
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	inside := false
-	base := "proj/" + project
+	var bindings []auth.Binding
 	for rows.Next() {
-		var role, scope string
-		if err := rows.Scan(&role, &scope); err != nil {
+		var b auth.Binding
+		if err := rows.Scan(&b.Role, &b.Scope); err != nil {
+			rows.Close()
 			return err
 		}
-		scope = auth.NormalizeScope(scope)
+		bindings = append(bindings, b)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	names := make([]string, 0, len(bindings))
+	for _, b := range bindings {
+		names = append(names, b.Role)
+	}
+	custom, err := auth.LoadRolePerms(ctx, q, names)
+	if err != nil {
+		return err
+	}
+	inside := false
+	base := "proj/" + project
+	for _, b := range bindings {
+		role, scope := b.Role, auth.NormalizeScope(b.Scope)
+		perms, builtin := auth.Roles[role]
+		if !builtin {
+			perms = custom[role]
+		}
+		// By perm, not by name: a custom role that grants admin is refused
+		// like the built-in admin and owner (RFC-005 section 10.2).
 		switch {
-		case role == "admin" || role == "owner":
-			return errf(403, "fleet hosts may not act as a service with the %s role (binding %s)", role, scope)
+		case slices.Contains(perms, auth.PermAdmin):
+			return errf(403, "fleet hosts may not act as a service with the %s role (binding %s): it grants admin", role, scope)
 		case scope == base || strings.HasPrefix(scope, base+"/"):
 			inside = true
 		case strings.HasPrefix(scope, "feature/"):
-		case scope == "trust" && role == "viewer":
+		case scope == "trust" && len(perms) > 0 && !slices.ContainsFunc(perms, func(p auth.Perm) bool { return p != auth.PermRead }):
 		default:
 			return errf(403, "the service has a binding outside project %s (%s on %s); fleet hosts may only act as a service "+
 				"that is bound inside the project", project, role, scope)
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
 	}
 	if !inside {
 		return errf(400, "the service has no role binding in project %s", project)

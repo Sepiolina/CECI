@@ -125,7 +125,7 @@ func (p *Principal) GrantScopes(perm Perm) []Scope {
 		return out
 	}
 	for _, b := range p.Bindings {
-		for _, rp := range Roles[b.Role] {
+		for _, rp := range p.RolePerms(b.Role) {
 			if rp == perm {
 				out = append(out, Scope{Glob: NormalizeScope(b.Scope), Perm: perm})
 				break

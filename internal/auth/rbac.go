@@ -33,7 +33,9 @@ var Roles = map[string][]Perm{
 	"signer": {PermSign},
 }
 
-func ValidRole(r string) bool { _, ok := Roles[r]; return ok }
+// ValidRole reports whether r is a built-in role. Custom roles live in the
+// roles table: binding validation checks them there (setBindings).
+func ValidRole(r string) bool { return IsBuiltinRole(r) }
 
 type Binding struct {
 	Role  string `json:"role"`
@@ -133,6 +135,29 @@ type Principal struct {
 	// SetupOnly: signed in, but must set up two-factor sign-in before
 	// anything else (auth.totp: required).
 	SetupOnly bool `json:"setup_only,omitempty"`
+	// custom holds the perms of the custom roles in Bindings, read with the
+	// bindings when the principal was loaded. Built-in roles are never here.
+	custom map[string][]Perm
+}
+
+// RolePerms returns the perms that role grants this principal: the built-in
+// definition when role is built in, else the custom role as loaded with the
+// principal. An unknown role grants nothing.
+func (p *Principal) RolePerms(role string) []Perm {
+	if perms, ok := Roles[role]; ok {
+		return perms
+	}
+	if p == nil {
+		return nil
+	}
+	return p.custom[role]
+}
+
+// WithCustomRoles sets the perms of custom roles (tests and callers that build
+// a Principal themselves; loadPrincipal fills it from the database).
+func (p *Principal) WithCustomRoles(m map[string][]Perm) *Principal {
+	p.custom = m
+	return p
 }
 
 // Can reports whether the principal has perm on resource.
@@ -143,7 +168,7 @@ func (p *Principal) Can(perm Perm, resource string) bool {
 	granted := false
 	for _, b := range p.Bindings {
 		if Match(b.Scope, resource) || isAncestorScope(b.Scope, resource) {
-			for _, rp := range Roles[b.Role] {
+			for _, rp := range p.RolePerms(b.Role) {
 				if rp == perm {
 					granted = true
 					break
@@ -180,7 +205,7 @@ func (p *Principal) CanAny(perm Perm) bool {
 		return false
 	}
 	for _, b := range p.Bindings {
-		for _, rp := range Roles[b.Role] {
+		for _, rp := range p.RolePerms(b.Role) {
 			if rp == perm {
 				if len(p.TokenScopes) == 0 {
 					return true
@@ -230,7 +255,7 @@ func (p *Principal) Sees(resource string) bool {
 	}
 	bound := false
 	for _, b := range p.Bindings {
-		if len(Roles[b.Role]) > 0 && reaches(b.Scope, resource) {
+		if len(p.RolePerms(b.Role)) > 0 && reaches(b.Scope, resource) {
 			bound = true
 			break
 		}
@@ -277,7 +302,8 @@ func reachSegs(g, r []string) bool {
 }
 
 // RolesOn returns the roles whose binding covers resource, for policies that
-// ask "which role does this caller have here".
+// ask "which role does this caller have here". Roles that grant nothing (an
+// unknown custom role) are left out.
 func (p *Principal) RolesOn(resource string) []string {
 	out := []string{}
 	if p == nil {
@@ -285,7 +311,7 @@ func (p *Principal) RolesOn(resource string) []string {
 	}
 	seen := map[string]bool{}
 	for _, b := range p.Bindings {
-		if (Match(b.Scope, resource) || isAncestorScope(b.Scope, resource)) && !seen[b.Role] {
+		if (Match(b.Scope, resource) || isAncestorScope(b.Scope, resource)) && !seen[b.Role] && len(p.RolePerms(b.Role)) > 0 {
 			seen[b.Role] = true
 			out = append(out, b.Role)
 		}

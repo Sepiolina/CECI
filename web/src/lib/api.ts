@@ -120,6 +120,8 @@ export type LicenseResponse = { license: LicenseStatus; message: string };
 export type LicenseHistoryRow = { id: number; license_id: string; customer: string; sha256: string; vendor_key_ids: string[]; issued_at: number; not_before: number; not_after: number; grace_period_days: number; active: boolean; uploaded_by: string; uploaded_at: number; replaced_at: number | null };
 export type AuditSettings = { reads: string; read_sample_window: string; retention_events: string; retention_reads: string; max_rows: number };
 export type PrincipalInfo = { id: number; kind: string; name: string; display_name: string; disabled: boolean; created_at: number; bindings: Binding[]; has_password: boolean; group_bindings?: Binding[]; groups?: string[]; oidc?: boolean };
+export type Perm = 'read' | 'reveal' | 'write' | 'admin' | 'audit' | 'use' | 'sign';
+export type RoleInfo = { name: string; description: string; perms: Perm[]; builtin: boolean; bindings: number; created_by: string; created_at: number; updated_by: string; updated_at: number };
 export type TokenInfo = { id: string; principal_id: number; principal_name: string; name: string; scopes: string[]; expires_at: number | null; last_used_at: number | null; created_at: number };
 export type CertCapabilities = {
   subject: string; project?: string; environment?: string; roles?: string[]; scopes?: string[]; entitlements?: string[];
