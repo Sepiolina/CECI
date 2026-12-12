@@ -14,15 +14,19 @@ const (
 	PermWrite  Perm = "write"  // create/update/delete configs, KV
 	PermAdmin  Perm = "admin"  // environments, collections, principals, tokens, settings
 	PermAudit  Perm = "audit"  // read the audit log
+	// M5 (RFC-005 section 6.3). Checked only on resources that did not exist
+	// before, so M1-M4 behaviour is unchanged.
+	PermUse  Perm = "use"  // carry a licensed feature: resource feature/<a>/<b>
+	PermSign Perm = "sign" // code signing: resource proj/<p>/signing
 )
 
 // Roles and the permissions they grant.
 var Roles = map[string][]Perm{
-	"owner":   {PermRead, PermReveal, PermWrite, PermAdmin, PermAudit},
-	"admin":   {PermRead, PermReveal, PermWrite, PermAdmin, PermAudit},
+	"owner":   {PermRead, PermReveal, PermWrite, PermAdmin, PermAudit, PermUse, PermSign},
+	"admin":   {PermRead, PermReveal, PermWrite, PermAdmin, PermAudit, PermUse, PermSign},
 	"editor":  {PermRead, PermReveal, PermWrite},
 	"viewer":  {PermRead},
-	"service": {PermRead, PermReveal, PermWrite},
+	"service": {PermRead, PermReveal, PermWrite, PermUse},
 	"auditor": {PermAudit},
 }
 
@@ -59,7 +63,7 @@ func ParseScope(s string) (Scope, bool) {
 	}
 	p := Perm(s[i+1:])
 	switch p {
-	case PermRead, PermReveal, PermWrite, PermAdmin, PermAudit:
+	case PermRead, PermReveal, PermWrite, PermAdmin, PermAudit, PermUse, PermSign:
 	default:
 		return Scope{}, false
 	}
@@ -241,6 +245,9 @@ func (p *Principal) Sees(resource string) bool {
 	}
 	return false
 }
+
+// Reaches reports whether glob matches resource or some path below it.
+func Reaches(glob, resource string) bool { return reaches(glob, resource) }
 
 // reaches reports whether glob matches resource or some path below it.
 func reaches(glob, resource string) bool {

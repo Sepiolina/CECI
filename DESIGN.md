@@ -396,7 +396,15 @@ PUT    /v1/certs/{id}/bindings              # file sinks / reload hooks
 POST   /v1/enroll                           # {token, csr} → cert + chain (no auth other than token)
 GET    /pki/ca.pem   /pki/crl.pem           # public; crl.pem: current intermediate's revocations + legacy rows
 GET    /pki/crl/{issuer-kid}.pem            # public; one CRL per intermediate, signed by it (RFC-005 7.4)
-GET    /v1/trust/events                     # SSE: revocations, CRL/CA/license changes; Last-Event-ID replay (read on trust)
+GET    /v1/trust/events                     # SSE: revocations, CRL/CA/license changes, jwks.rotated; Last-Event-ID replay (read on trust)
+
+# Service tokens for downstream services (M5, RFC-005 section 6)
+POST   /v1/auth/token                       # services only: {audience, project, env?, scopes?, entitlements?, ttl?} → EdDSA JWT
+GET    /.well-known/jwks.json               # public; next, active and retiring keys (max-age 300)
+GET    /v1/auth/jwt-keys                    # kids, states, dates; never key material (admin on jwt-keys)
+POST   /v1/auth/jwt-keys/rotate             # emergency: {reason}; retires every published key at once (owner)
+GET    /v1/audiences                        # (read on audiences)
+POST   /v1/audiences   PATCH/DELETE /v1/audiences/{name}   # scope/feature ceilings, max_ttl, require_mtls (admin on audiences)
 
 # Identity
 GET/POST/PATCH/DELETE  /v1/principals ...
@@ -650,6 +658,8 @@ auth:
     scopes: [openid, profile, email, groups]
     groups_claim: groups
     group_role_map: { ceci-admins: admin, devs: editor }
+  jwt:
+    rotate_every: 7d             # JWT signing key; the next one is in the JWKS 24h before it signs (minimum 2d)
 
 audit:
   reads: sampled                 # sampled | all | none
@@ -762,7 +772,7 @@ ceci/
 | **Release wizard** ✅ | `cecipack`: wizard + `build`/`test` commands, plug-and-play `CECI.zip` for Windows/Linux with script, pm2, systemd or a Windows service, optional prefilled secrets, live self-test; `ceci doctor`; CI on Linux + Windows and tagged releases. |
 | **M3: access** ✅ | Per-environment network policies (allow/deny CIDRs, require mTLS), OIDC sign-in with PKCE, JIT users and group → role bindings, `local_login: false` with owner break-glass, RLS with CEL per action + test panel. Then: IP auto-map, four-eyes approval for config changes, TOTP with recovery codes. Still to do: CEL IP rules, OIDC as resource server. |
 | **M4: polish** ✅ | Scheduled backups (cron schedule, integrity-checked copies, keep N, status in UI/doctor/metrics) + `ceci restore`; `/metrics` (Prometheus text format, no client library); live updates over SSE (`?watch=1` per collection, `/events` per project, every event re-checked against roles, private rows, RLS and network policy); `ceci agent` (identity renewal, owned-certificate sync, reload hooks, systemd unit, Windows service). Then: GoReleaser (archives for 6 platforms, SHA256SUMS, multi-arch image on ghcr.io, one GitHub release with the cecipack zips) and a hardened image (distroless, non-root, `ceci health` HEALTHCHECK, `CECI_TLS_INTERNAL`/`CECI_TLS_HOSTS`). Still to do: text merge view, install script. |
-| **M5: zero-trust control plane** (in progress) | Planned in [`docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md`](docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md), tracked in [`docs/rfc/M5-PROGRESS.md`](docs/rfc/M5-PROGRESS.md). Done: OID registry and release guard, signed envelope (`internal/sigenv`, `ceci-license`), license controller (`internal/license`, `/v1/license`, `ceci license`, Settings → License, banner, metrics; nothing is gated yet), trust event stream (`/v1/trust/events`) and per-issuer CRLs with CRL Distribution Points in new leaves. A database written by a newer CECI is now refused at start and by `ceci restore`. |
+| **M5: zero-trust control plane** (in progress) | Planned in [`docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md`](docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md), tracked in [`docs/rfc/M5-PROGRESS.md`](docs/rfc/M5-PROGRESS.md). Done: OID registry and release guard, signed envelope (`internal/sigenv`, `ceci-license`), license controller (`internal/license`, `/v1/license`, `ceci license`, Settings → License, banner, metrics; nothing is gated yet), trust event stream (`/v1/trust/events`) and per-issuer CRLs with CRL Distribution Points in new leaves, service JWTs for downstream services (`POST /v1/auth/token`, `/.well-known/jwks.json`, audiences, key rotation, `pkg/verify`). Pre-release tags may ship the placeholder OID PEN; final releases may not. A database written by a newer CECI is now refused at start and by `ceci restore`. |
 | Later | ACME client for public certs, config references `${kv:…}`, KMS/TPM KEK, Litestream guide, custom roles. |
 
 ---
