@@ -297,6 +297,9 @@ func TestCertificates(t *testing.T) {
 		t.Errorf("thresholds should be sorted: %v", ns)
 	}
 	c.must(200, "POST", "/v1/settings/notify/test", nil)
+	// A short-lived certificate (4h: inside every day threshold) is renewed
+	// by its holder, so it never notifies.
+	c.must(201, "POST", "/v1/certs/issue", map[string]any{"name": "billing-short", "profile": "short-client-4h", "service": "billing"})
 	env.certs.CheckExpiry(ctx)
 	env.certs.CheckExpiry(ctx) // second run must not repeat
 	mu.Lock()

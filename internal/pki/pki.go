@@ -264,6 +264,11 @@ type Request struct {
 	// CRLDistributionPoints are put in the leaf's CRL Distribution Points
 	// extension (RFC 5280 4.2.1.13), e.g. public_url + /pki/crl/<kid>.pem.
 	CRLDistributionPoints []string
+	// Capabilities, when set, adds the non-critical id-ceci-ce-capabilities
+	// extension (RFC-005 section 6.1).
+	Capabilities *Capabilities
+	// ShortLived asserts the id-ceci-cp-shortLived-v1 certificate policy.
+	ShortLived bool
 }
 
 // IssuerKID names a CA in URLs and trust events: the first 16 hex digits of
@@ -363,6 +368,16 @@ func Sign(ca *CA, pub crypto.PublicKey, req Request) (*x509.Certificate, error) 
 		DNSNames: req.DNS, IPAddresses: req.IPs, URIs: req.URIs,
 		SubjectKeyId: subjectKeyID(pub), CRLDistributionPoints: req.CRLDistributionPoints,
 	}
+	if req.Capabilities != nil {
+		ext, err := req.Capabilities.Extension()
+		if err != nil {
+			return nil, err
+		}
+		tpl.ExtraExtensions = append(tpl.ExtraExtensions, ext)
+	}
+	if req.ShortLived {
+		tpl.Policies = []x509.OID{policyOID(OIDPolicyShortLivedV1)}
+	}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, ca.Cert, pub, ca.Key)
 	if err != nil {
 		return nil, err
@@ -419,6 +434,10 @@ type Info struct {
 	Usages      []string `json:"usages"`
 	IsCA        bool     `json:"is_ca"`
 	SelfSigned  bool     `json:"self_signed"`
+	// ShortLived: the certificate asserts id-ceci-cp-shortLived-v1.
+	ShortLived bool `json:"short_lived,omitempty"`
+	// Capabilities: the id-ceci-ce-capabilities extension, when present.
+	Capabilities *Capabilities `json:"capabilities,omitempty"`
 }
 
 func Describe(c *x509.Certificate) Info {
@@ -428,6 +447,10 @@ func Describe(c *x509.Certificate) Info {
 		NotBefore: c.NotBefore.UnixMilli(), NotAfter: c.NotAfter.UnixMilli(),
 		DNS: nonNil(c.DNSNames), IPs: []string{}, URIs: []string{}, Emails: nonNil(c.EmailAddresses), Usages: []string{},
 		IsCA: c.IsCA, SelfSigned: bytes.Equal(c.RawIssuer, c.RawSubject) && c.CheckSignatureFrom(c) == nil,
+		ShortLived: IsShortLived(c),
+	}
+	if caps, ok, err := ParseCapabilities(c); ok && err == nil {
+		in.Capabilities = caps
 	}
 	for _, ip := range c.IPAddresses {
 		in.IPs = append(in.IPs, ip.String())

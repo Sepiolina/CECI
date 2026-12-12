@@ -115,7 +115,12 @@ export type LicenseHistoryRow = { id: number; license_id: string; customer: stri
 export type AuditSettings = { reads: string; read_sample_window: string; retention_events: string; retention_reads: string; max_rows: number };
 export type PrincipalInfo = { id: number; kind: string; name: string; display_name: string; disabled: boolean; created_at: number; bindings: Binding[]; has_password: boolean; group_bindings?: Binding[]; groups?: string[]; oidc?: boolean };
 export type TokenInfo = { id: string; principal_id: number; principal_name: string; name: string; scopes: string[]; expires_at: number | null; last_used_at: number | null; created_at: number };
-export type CertInfo = { subject: string; common_name: string; issuer: string; serial: string; fingerprint: string; key_type: string; not_before: number; not_after: number; dns: string[]; ips: string[]; uris: string[]; emails: string[]; usages: string[]; is_ca: boolean; self_signed: boolean };
+export type CertCapabilities = {
+  subject: string; project?: string; environment?: string; roles?: string[]; scopes?: string[]; entitlements?: string[];
+  license?: { id: string; state: 'active' | 'grace' | 'expired'; not_after: string; grace_until: string }; host?: string;
+};
+export type CertInfo = { subject: string; common_name: string; issuer: string; serial: string; fingerprint: string; key_type: string; not_before: number; not_after: number; dns: string[]; ips: string[]; uris: string[]; emails: string[]; usages: string[]; is_ca: boolean; self_signed: boolean; short_lived?: boolean; capabilities?: CertCapabilities };
+export type CertProfile = { name: string; base: 'server' | 'client' | 'server+client'; ttl?: string; renew_at?: number; capabilities?: boolean; short_lived?: boolean; builtin: boolean };
 export type CertParams = { profile?: string; service?: string; common_name?: string; sans?: string[]; ttl?: string; key_type?: string; enrolled?: boolean };
 export type CertStatus = 'ok' | 'warning' | 'critical' | 'expired' | 'revoked';
 export type Cert = {

@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/x509"
 	"io"
 	"log/slog"
 	"net/http"
@@ -9,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -163,5 +166,125 @@ func TestAgentConfig(t *testing.T) {
 	}
 	if cfg.Identity != filepath.Join(dir, "tls") || cfg.CheckEvery.D() != 10*time.Minute {
 		t.Fatalf("example: %+v", cfg)
+	}
+}
+
+// syncBuf collects log output across goroutines.
+type syncBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// enrollHost enrolls a host for service with profile and writes its
+// identity to dir/tls, the way `ceci enroll` does.
+func enrollHost(t *testing.T, c *client, service, profile, dir string, rootPEM []byte) string {
+	t.Helper()
+	enr := c.must(201, "POST", "/v1/enroll-tokens", map[string]any{"service": service, "cert_name": service + "-id", "profile": profile})
+	key, _ := pki.GenerateKey(pki.KeyECDSAP256)
+	csr, _ := pki.NewCSR(key, service)
+	anon := &client{t: t, base: c.base, hc: &http.Client{}}
+	res := anon.must(201, "POST", "/v1/enroll", map[string]any{"token": enr["token"], "csr": string(csr)})
+	keyPEM, _ := pki.EncodeKey(key)
+	idDir := filepath.Join(dir, "tls")
+	if _, err := certs.WriteCertFiles(certs.BindingConfig{Dir: idDir}, certs.CertFiles{Cert: []byte(res["certificate"].(string)),
+		Key: keyPEM, Chain: []byte(res["chain"].(string)), CA: rootPEM}, false); err != nil {
+		t.Fatal(err)
+	}
+	return idDir
+}
+
+// TestAgentTrustStream: with trust_stream, an mTLS intermediate rotation
+// renews a short-lived identity at once (no wait for check_every), under the
+// new intermediate. Without read on "trust" the agent says so once and
+// keeps polling.
+func TestAgentTrustStream(t *testing.T) {
+	c, _, env := setupFull(t)
+	base := mtlsServer(t, env, false)
+	_, _, rootPEM := c.do("GET", "/pki/ca.pem", nil, nil)
+	c.must(201, "POST", "/v1/principals", map[string]any{"kind": "service", "name": "edge", "bindings": []map[string]string{
+		{"role": "service", "scope": "proj/default/env/dev/**"}, {"role": "viewer", "scope": "trust"}}})
+	c.must(201, "POST", "/v1/principals", map[string]any{"kind": "service", "name": "blind", "bindings": []map[string]string{
+		{"role": "service", "scope": "proj/default/env/dev/**"}}})
+
+	start := func(service string) (string, *syncBuf, context.CancelFunc) {
+		host := t.TempDir()
+		idDir := enrollHost(t, c, service, "short-client-8h", host, rootPEM)
+		cfgPath := filepath.Join(host, "agent.yaml")
+		os.WriteFile(cfgPath, []byte("server: "+base+"\nidentity: ./tls\ncheck_every: 1h\ntrust_stream: true\n"), 0o600)
+		cfg, err := agent.LoadConfig(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logs := &syncBuf{}
+		a := agent.New(cfg, slog.New(slog.NewTextHandler(logs, nil)))
+		ctx, cancel := context.WithCancel(context.Background())
+		ready := make(chan struct{})
+		done := make(chan struct{})
+		go func() { a.Run(ctx, func() { close(ready) }); close(done) }()
+		<-ready
+		t.Cleanup(func() { cancel(); <-done })
+		return idDir, logs, cancel
+	}
+	leafIn := func(dir string) *x509.Certificate {
+		b, _ := os.ReadFile(filepath.Join(dir, "cert.pem"))
+		leaf, err := pki.ParseCert(string(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return leaf
+	}
+	eventually := func(what string, cond func() bool) bool {
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if cond() {
+				return true
+			}
+		}
+		return false
+	}
+
+	idDir, _, _ := start("edge")
+	first := pki.SerialHex(leafIn(idDir).SerialNumber)
+	streams := func() int {
+		env.srv.bus.mu.Lock()
+		defer env.srv.bus.mu.Unlock()
+		return len(env.srv.bus.subs)
+	}
+	if !eventually("stream connected", func() bool { return streams() == 1 }) {
+		t.Fatal("the agent did not connect to the trust stream")
+	}
+	c.must(200, "POST", "/v1/pki/rotate-intermediate", nil)
+	if !eventually("identity renewed", func() bool { return pki.SerialHex(leafIn(idDir).SerialNumber) != first }) {
+		t.Fatal("the identity was not renewed after an intermediate rotation")
+	}
+	leaf := leafIn(idDir)
+	if !eventually("issued by the current intermediate", func() bool {
+		leaf = leafIn(idDir)
+		return bytes.Equal(leaf.RawIssuer, currentIntermediate(t, c).RawSubject) && bytes.Equal(leaf.AuthorityKeyId, currentIntermediate(t, c).SubjectKeyId)
+	}) {
+		t.Fatalf("renewed identity issuer %s", leaf.Issuer)
+	}
+	if !pki.IsShortLived(leaf) {
+		t.Error("the renewed identity lost its short-lived profile")
+	}
+
+	_, logs, _ := start("blind")
+	if !eventually("refused", func() bool { return strings.Contains(logs.String(), `needs read on \"trust\"`) }) {
+		t.Fatalf("no warning about the trust stream: %s", logs.String())
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := strings.Count(logs.String(), "trust stream"); n != 1 {
+		t.Fatalf("the refusal should be logged once and the follower stop: %d\n%s", n, logs.String())
 	}
 }

@@ -74,6 +74,9 @@ type Manager struct {
 
 	trust trust.Sink // nil: no trust events
 
+	profiles     map[string]*Profile // cert_profiles, by name (guarded by mu)
+	capabilities CapabilityResolver  // nil: profiles with capabilities cannot issue
+
 	applyMu sync.Mutex // serialises binding writes
 }
 
@@ -149,6 +152,27 @@ func StatusOf(notAfter int64, revoked bool) string {
 	return "ok"
 }
 
+// ShortStatusOf buckets a short-lived certificate (hours, renewed at half
+// its life) by the share of its lifetime left: day-based buckets would call
+// every one of them critical.
+func ShortStatusOf(notBefore, notAfter int64, revoked bool) string {
+	now := time.Now().UnixMilli()
+	life := notAfter - notBefore
+	switch {
+	case revoked:
+		return "revoked"
+	case now >= notAfter:
+		return "expired"
+	case life <= 0:
+		return "critical"
+	case (notAfter-now)*100 < life*15: // well past its renewal
+		return "critical"
+	case (notAfter-now)*100 < life*40: // renewal is late
+		return "warning"
+	}
+	return "ok"
+}
+
 func (c *Cert) Resource() string { return "cert/" + c.Name }
 
 func (c *Cert) Leaf() (*x509.Certificate, error) { return pki.ParseCert(c.CertPEM) }
@@ -185,6 +209,9 @@ func scanCert(sc interface{ Scan(...any) error }) (*Cert, error) {
 	}
 	c.HasKey = len(c.keyEnc) > 0
 	c.Status = StatusOf(c.NotAfter, c.RevokedAt != nil)
+	if c.Info.ShortLived {
+		c.Status = ShortStatusOf(c.NotBefore, c.NotAfter, c.RevokedAt != nil)
+	}
 	return c, nil
 }
 
@@ -468,6 +495,9 @@ func (m *Manager) load(ctx context.Context) error {
 	m.crlMu.Lock()
 	m.crls = nil
 	m.crlMu.Unlock()
+	if err := m.loadProfiles(ctx); err != nil {
+		return fmt.Errorf("load certificate profiles: %w", err)
+	}
 	return m.backfillIssuers(ctx, cas)
 }
 
@@ -652,13 +682,22 @@ func servicePrincipal(ctx context.Context, q store.Querier, name string) (*int64
 	return &id, nil
 }
 
-// buildRequest turns issue parameters into a signing request.
-func (m *Manager) buildRequest(p Params) (pki.Request, error) {
-	if !pki.ValidProfile(p.Profile) {
-		return pki.Request{}, errf(400, "profile must be server, client or server+client")
+// buildRequest turns issue parameters into a signing request. p.Profile
+// names a certificate profile (RFC-005 section 6.5); the request carries its
+// base profile. Profiles with capabilities compute them now, so a renewal
+// refreshes the snapshot.
+func (m *Manager) buildRequest(ctx context.Context, p Params) (pki.Request, error) {
+	prof, ok := m.profile(p.Profile)
+	if !ok {
+		return pki.Request{}, errf(400, "unknown profile %q (server, client, server+client or a short-client-* profile)", p.Profile)
 	}
 	ttl := m.cfg.PKI.DefaultTTL.D()
-	if p.TTL != "" {
+	switch {
+	case prof.ttl > 0 && p.TTL != "":
+		return pki.Request{}, errf(400, "profile %s has a fixed lifetime of %s: leave ttl out", prof.Name, prof.TTL)
+	case prof.ttl > 0:
+		ttl = prof.ttl
+	case p.TTL != "":
 		d, err := config.ParseDuration(p.TTL)
 		if err != nil || d < time.Hour {
 			return pki.Request{}, errf(400, "ttl must be a duration of at least 1h, e.g. 90d")
@@ -669,18 +708,34 @@ func (m *Manager) buildRequest(p Params) (pki.Request, error) {
 	if err != nil {
 		return pki.Request{}, errf(400, "%v", err)
 	}
-	req := pki.Request{CommonName: p.CommonName, DNS: dns, IPs: ips, Profile: p.Profile, TTL: ttl}
+	req := pki.Request{CommonName: p.CommonName, DNS: dns, IPs: ips, Profile: prof.Base, TTL: ttl, ShortLived: prof.ShortLived}
 	if p.Service != "" {
 		req.URIs = append(req.URIs, pki.ServiceURI(p.Service))
-		if req.CommonName == "" && (p.Profile == pki.ProfileClient || len(dns) == 0) {
+		if req.CommonName == "" && (prof.Base == pki.ProfileClient || len(dns) == 0) {
 			req.CommonName = p.Service // server certificates default to their first DNS name (pki.Sign)
 		}
 	}
-	if p.Profile == pki.ProfileClient && p.Service == "" && req.CommonName == "" {
+	if prof.Base == pki.ProfileClient && p.Service == "" && req.CommonName == "" {
 		return pki.Request{}, errf(400, "a client certificate needs a service or a common name")
 	}
-	if p.Profile != pki.ProfileClient && len(dns) == 0 && len(ips) == 0 {
+	if prof.Base != pki.ProfileClient && len(dns) == 0 && len(ips) == 0 {
 		return pki.Request{}, errf(400, "add at least one DNS name or IP address (SAN) for a server certificate")
+	}
+	if prof.Capabilities {
+		if p.Service == "" {
+			return pki.Request{}, errf(400, "profile %s identifies a service: choose one", prof.Name)
+		}
+		if m.capabilities == nil {
+			return pki.Request{}, errf(503, "profile %s needs the running CECI server (it computes the certificate's capabilities)", prof.Name)
+		}
+		caps, err := m.capabilities(ctx, p.Service)
+		if err != nil {
+			return pki.Request{}, err
+		}
+		if _, err := caps.Extension(); err != nil {
+			return pki.Request{}, errf(400, "the capabilities of %s do not fit in a certificate: %v", p.Service, err)
+		}
+		req.Capabilities = caps
 	}
 	return req, nil
 }
@@ -722,7 +777,7 @@ func (m *Manager) Issue(ctx context.Context, ev audit.Event, in IssueInput) (*Ce
 	if err != nil {
 		return nil, err
 	}
-	req, err := m.buildRequest(p)
+	req, err := m.buildRequest(ctx, p)
 	if err != nil {
 		return nil, err
 	}
@@ -738,7 +793,7 @@ func (m *Manager) Issue(ctx context.Context, ev audit.Event, in IssueInput) (*Ce
 	chain := m.chainFor()
 	var id int64
 	err = m.st.Tx(ctx, func(tx *store.Tx) error {
-		id, err = m.insert(ctx, tx, record{Name: in.Name, Source: "issued", Profile: in.Profile, PrincipalID: pid,
+		id, err = m.insert(ctx, tx, record{Name: in.Name, Source: "issued", Profile: req.Profile, PrincipalID: pid,
 			Leaf: leaf, Chain: chain, Key: key, KeepKey: in.KeepKey, AutoRenew: in.AutoRenew, Params: p,
 			Notes: in.Notes, CreatedBy: ev.ActorName, TrackSerial: true})
 		if err != nil {
@@ -777,7 +832,7 @@ func (m *Manager) Renew(ctx context.Context, ev audit.Event, ref string) (*Cert,
 	if c.Service != "" {
 		p.Service = c.Service // follows a service rename
 	}
-	req, err := m.buildRequest(p)
+	req, err := m.buildRequest(ctx, p)
 	if err != nil {
 		return nil, err
 	}

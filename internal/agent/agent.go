@@ -7,8 +7,10 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +46,12 @@ type Config struct {
 	Reload string `yaml:"reload"`
 	// Certs are certificates this service owns in CECI, written to folders here.
 	Certs []CertSink `yaml:"certs"`
+	// TrustStream follows CECI's trust event stream (RFC-005 section 6.5):
+	// a CA rotation renews the identity at once, a revocation of a synced
+	// certificate syncs it at once. Needs read on "trust" for this
+	// service (for example a viewer binding on "trust"); without it the
+	// agent logs once and keeps polling.
+	TrustStream bool `yaml:"trust_stream"`
 }
 
 // CertSink is one certificate to keep in a local folder.
@@ -63,6 +71,9 @@ identity: ./tls                       # the folder written by: ceci enroll --out
 renew_before: 30%                     # renew when less than 30% of the lifetime is left (or e.g. 7d)
 check_every: 10m
 reload: ""                            # run after the identity certificate was renewed (optional)
+trust_stream: false                   # react at once to CA rotations and revocations (needs read on "trust")
+# Short-lived identities (short-client-* profiles) renew at 50% ± 10% of
+# their lifetime, whatever renew_before says.
 
 # Certificates this service owns in CECI (issued for it in the web app,
 # Certificates -> Issue, "for service"). Each is written to its folder:
@@ -167,32 +178,71 @@ func (c *Config) due(nb, na, now time.Time) bool {
 	return na.Sub(now) <= d
 }
 
+// shortRenewAt is when a short-lived certificate is renewed: at 50% of its
+// lifetime, ±10%, by an offset fixed per serial (RFC-005 section 6.5). A
+// fleet enrolled at once then renews spread over a fifth of the lifetime,
+// and one host does not move its renewal time between checks.
+func shortRenewAt(cert *x509.Certificate) time.Time {
+	h := sha256.Sum256(cert.SerialNumber.Bytes())
+	pct := 40 + int(binary.BigEndian.Uint16(h[:2])%21) // 40..60
+	life := cert.NotAfter.Sub(cert.NotBefore)
+	return cert.NotBefore.Add(life * time.Duration(pct) / 100)
+}
+
+// identityDue reports whether the identity certificate should be renewed.
+func (a *Agent) identityDue(cur *x509.Certificate, now time.Time) bool {
+	if pki.IsShortLived(cur) {
+		return !now.Before(shortRenewAt(cur))
+	}
+	return a.cfg.due(cur.NotBefore, cur.NotAfter, now)
+}
+
 type Agent struct {
 	cfg *Config
 	log *slog.Logger
 	now func() time.Time
+
+	wake     chan wake // from the trust stream
+	readySeq int64     // the trust stream's newest event at connect
 }
 
+// wake is what a trust event asks the agent to do.
+type wake int
+
+const (
+	wakeNone          wake = iota
+	wakeSync               // run a check now
+	wakeRenewIdentity      // renew the identity now, then check
+)
+
 func New(cfg *Config, log *slog.Logger) *Agent {
-	return &Agent{cfg: cfg, log: log, now: time.Now}
+	return &Agent{cfg: cfg, log: log, now: time.Now, wake: make(chan wake, 8)}
 }
 
 // Run checks at once, then every check_every, until ctx ends. ready is
-// called after the first check (whatever its outcome).
+// called after the first check (whatever its outcome). With trust_stream,
+// trust events trigger a check (or an identity renewal) at once.
 func (a *Agent) Run(ctx context.Context, ready func()) error {
-	a.log.Info("agent started", "server", a.cfg.Server, "identity", a.cfg.Identity, "certs", len(a.cfg.Certs))
+	a.log.Info("agent started", "server", a.cfg.Server, "identity", a.cfg.Identity, "certs", len(a.cfg.Certs),
+		"trust_stream", a.cfg.TrustStream)
+	if a.cfg.TrustStream {
+		go a.followTrust(ctx)
+	}
 	first := true
+	force := false
 	for {
-		if err := a.Once(ctx); err != nil {
+		if err := a.once(ctx, force); err != nil {
 			a.log.Error("agent check had problems", "err", err)
 		}
 		if first && ready != nil {
 			ready()
 		}
-		first = false
+		first, force = false, false
 		select {
 		case <-ctx.Done():
 			return nil
+		case w := <-a.wake:
+			force = w == wakeRenewIdentity
 		case <-time.After(a.cfg.CheckEvery.D()):
 		}
 	}
@@ -200,9 +250,11 @@ func (a *Agent) Run(ctx context.Context, ready func()) error {
 
 // Once renews the identity if it is due and brings every certificate's
 // files up to date. It returns every problem it met, joined.
-func (a *Agent) Once(ctx context.Context) error {
+func (a *Agent) Once(ctx context.Context) error { return a.once(ctx, false) }
+
+func (a *Agent) once(ctx context.Context, renewNow bool) error {
 	var errs []error
-	if err := a.renewIdentity(ctx); err != nil {
+	if err := a.renewIdentity(ctx, renewNow); err != nil {
 		errs = append(errs, fmt.Errorf("identity: %w", err))
 		if errors.Is(err, errIdentityExpired) {
 			return errors.Join(errs...)
@@ -293,7 +345,7 @@ type issued struct {
 
 // renewIdentity renews the host's own client certificate with a new key made
 // here (it never leaves the host), proving itself with the current one.
-func (a *Agent) renewIdentity(ctx context.Context) error {
+func (a *Agent) renewIdentity(ctx context.Context, renewNow bool) error {
 	cur, err := readLeaf(a.cfg.Identity)
 	if err != nil {
 		return fmt.Errorf("read %s/cert.pem: %w (run ceci enroll first)", a.cfg.Identity, err)
@@ -302,7 +354,7 @@ func (a *Agent) renewIdentity(ctx context.Context) error {
 	if now.After(cur.NotAfter) {
 		return errIdentityExpired
 	}
-	if !a.cfg.due(cur.NotBefore, cur.NotAfter, now) {
+	if !renewNow && !a.identityDue(cur, now) {
 		return nil
 	}
 	key, err := pki.GenerateKey(pki.KeyType(cur.PublicKey))
