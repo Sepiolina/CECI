@@ -21,6 +21,7 @@ import (
 	"ceci/internal/config"
 	"ceci/internal/sigenv"
 	"ceci/internal/store"
+	"ceci/internal/trust"
 )
 
 // ---- fixtures ----
@@ -110,13 +111,13 @@ func newFixture(t *testing.T) *fixture {
 }
 
 // controller is a fresh controller on the fixture's database, like a restart.
-func (f *fixture) controller(t *testing.T, trust ...sigenv.TrustSet) *Controller {
+func (f *fixture) controller(t *testing.T, sets ...sigenv.TrustSet) *Controller {
 	t.Helper()
-	if len(trust) == 0 {
-		trust = []sigenv.TrustSet{f.vendor.trust}
+	if len(sets) == 0 {
+		sets = []sigenv.TrustSet{f.vendor.trust}
 	}
 	var mu sync.Mutex
-	c := New(Options{Store: f.st, Audit: f.audit, Trust: newTrust(trust, "config"), Now: f.clock.now,
+	c := New(Options{Store: f.st, Audit: f.audit, Trust: newTrust(sets, "config"), Now: f.clock.now,
 		Instance: func() string { return f.inst },
 		Notify: func(_ context.Context, n Notice) error {
 			mu.Lock()
@@ -124,6 +125,7 @@ func (f *fixture) controller(t *testing.T, trust ...sigenv.TrustSet) *Controller
 			mu.Unlock()
 			return nil
 		}})
+	c.SetTrustSink(trust.TableSink{})
 	if err := c.Load(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -460,6 +462,11 @@ func TestLifecycleAnnouncesOnce(t *testing.T) {
 	// unlicensed→active, active→grace, grace→expired
 	if n := f.auditCount(t, "license.state"); n != 3 {
 		t.Fatalf("license.state events: %d", n)
+	}
+	var te int
+	f.st.R.QueryRow("SELECT COUNT(*) FROM trust_events WHERE type = 'license.state'").Scan(&te)
+	if te != 3 {
+		t.Fatalf("license.state trust events: %d", te)
 	}
 	if n := f.auditCount(t, "license.warning"); n != 3 {
 		t.Fatalf("license.warning events: %d", n)

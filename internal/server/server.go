@@ -67,6 +67,12 @@ type Deps struct {
 func New(d Deps) (*Server, error) {
 	s := &Server{cfg: d.Config, st: d.Store, kr: d.Keyring, audit: d.Audit, certs: d.Certs, backups: d.Backups, license: d.License, log: d.Log, version: d.Version,
 		started: time.Now(), auth: auth.NewService(d.Store, d.Config.Auth.SessionTTL.D()), oidc: oidcClient{flows: map[string]oidcFlow{}}, metrics: newMetrics(), bus: newBus()}
+	if d.Certs != nil {
+		d.Certs.SetTrustSink(s)
+	}
+	if d.License != nil {
+		d.License.SetTrustSink(s)
+	}
 	for _, c := range d.Config.TrustedProxies {
 		p, err := netip.ParsePrefix(c)
 		if err != nil {
@@ -97,6 +103,7 @@ func (s *Server) Run(ctx context.Context) {
 			return
 		case <-t.C:
 			s.auth.CleanupSessions(ctx)
+			s.pruneTrustEvents(ctx)
 		}
 	}
 }
@@ -171,6 +178,7 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/pki/ca.pem", s.handlePKIFile("ca"))
 	r.Get("/pki/chain.pem", s.handlePKIFile("chain"))
 	r.Get("/pki/crl.pem", s.handlePKIFile("crl"))
+	r.Get("/pki/crl/{file}", s.handleIssuerCRL)
 
 	r.Route("/v1", func(r chi.Router) {
 		r.Post("/auth/login", s.handleLogin)
@@ -190,6 +198,7 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/auth/totp/recovery-codes", s.handleTOTPRecovery)
 			r.Post("/auth/password", s.handleChangePassword)
 			r.Get("/info", s.handleInfo)
+			r.Get("/trust/events", s.handleTrustEvents)
 			r.Get("/stats", s.handleStats)
 
 			r.Get("/projects", s.handleListProjects)

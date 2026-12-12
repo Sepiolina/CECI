@@ -4,6 +4,7 @@
 package certs
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/tls"
@@ -15,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +27,7 @@ import (
 	ccrypto "ceci/internal/crypto"
 	"ceci/internal/pki"
 	"ceci/internal/store"
+	"ceci/internal/trust"
 )
 
 const (
@@ -66,9 +69,10 @@ type Manager struct {
 
 	server atomic.Pointer[tls.Certificate]
 
-	crlMu    sync.Mutex
-	crl      []byte
-	crlUntil time.Time
+	crlMu sync.Mutex
+	crls  map[string]cachedCRL // by issuer kid; "" is /pki/crl.pem
+
+	trust trust.Sink // nil: no trust events
 
 	applyMu sync.Mutex // serialises binding writes
 }
@@ -77,6 +81,14 @@ func New(st *store.Store, kr *ccrypto.Keyring, al *audit.Logger, cfg *config.Con
 	return &Manager{st: st, kr: kr, audit: al, cfg: cfg, log: log, revoked: map[string]struct{}{},
 		http: &http.Client{Timeout: 15 * time.Second}}
 }
+
+type cachedCRL struct {
+	pem   []byte
+	until time.Time
+}
+
+// SetTrustSink makes revocations and CA rotations emit trust events.
+func (m *Manager) SetTrustSink(s trust.Sink) { m.trust = s }
 
 // Params are the issue parameters of a certificate, reused on renewal.
 type Params struct {
@@ -289,17 +301,39 @@ func (m *Manager) insert(ctx context.Context, tx *store.Tx, r record) (int64, er
 	}
 	id, _ := res.LastInsertId()
 	if r.TrackSerial {
-		if err := trackSerial(ctx, tx, id, r.PrincipalID, r.Leaf); err != nil {
+		if err := m.trackSerial(ctx, tx, id, r.PrincipalID, r.Leaf); err != nil {
 			return 0, err
 		}
 	}
 	return id, nil
 }
 
-func trackSerial(ctx context.Context, tx *store.Tx, certID int64, pid *int64, leaf *x509.Certificate) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO cert_serials(serial, cert_id, principal_id, not_after, created_at) VALUES(?,?,?,?,?)`,
-		pki.SerialHex(leaf.SerialNumber), certID, pid, leaf.NotAfter.UnixMilli(), store.Now())
+func (m *Manager) trackSerial(ctx context.Context, tx *store.Tx, certID int64, pid *int64, leaf *x509.Certificate) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO cert_serials(serial, cert_id, principal_id, not_after, created_at, issuer_fp, purpose)
+		VALUES(?,?,?,?,?,?,'mtls')`,
+		pki.SerialHex(leaf.SerialNumber), certID, pid, leaf.NotAfter.UnixMilli(), store.Now(), m.issuerFPOf(leaf))
 	return err
+}
+
+// issuerFPOf is the fingerprint of the intermediate CA that signed leaf, or
+// "" when none of CECI's intermediates did.
+func (m *Manager) issuerFPOf(leaf *x509.Certificate) string {
+	m.mu.RLock()
+	cas := m.cas
+	m.mu.RUnlock()
+	return issuerFP(cas, leaf)
+}
+
+func issuerFP(cas []*x509.Certificate, leaf *x509.Certificate) string {
+	for _, ca := range cas {
+		if !ca.IsCA || ca.Equal(leaf) || (len(leaf.AuthorityKeyId) > 0 && !bytes.Equal(leaf.AuthorityKeyId, ca.SubjectKeyId)) {
+			continue
+		}
+		if leaf.CheckSignatureFrom(ca) == nil {
+			return pki.Fingerprint(ca)
+		}
+	}
+	return ""
 }
 
 // replaceLeaf swaps in a new certificate (renewal, re-import, re-enrollment).
@@ -326,7 +360,7 @@ func (m *Manager) replaceLeaf(ctx context.Context, tx *store.Tx, c *Cert, leaf *
 		return err
 	}
 	if track {
-		return trackSerial(ctx, tx, c.ID, c.PrincipalID, leaf)
+		return m.trackSerial(ctx, tx, c.ID, c.PrincipalID, leaf)
 	}
 	return nil
 }
@@ -432,9 +466,58 @@ func (m *Manager) load(ctx context.Context) error {
 	m.root, m.inter, m.cas, m.revoked = root, inter, cas, revoked
 	m.mu.Unlock()
 	m.crlMu.Lock()
-	m.crl = nil
+	m.crls = nil
 	m.crlMu.Unlock()
-	return nil
+	return m.backfillIssuers(ctx, cas)
+}
+
+const backfillSetting = "pki.issuer_fp_backfill"
+
+// backfillIssuers fills cert_serials.issuer_fp for rows written before
+// RFC-005 PR 4, once: each serial whose certificate is still stored is
+// checked against the known intermediates. The rest stay ” (legacy) and are
+// listed on /pki/crl.pem until they expire.
+func (m *Manager) backfillIssuers(ctx context.Context, cas []*x509.Certificate) error {
+	if _, err := store.GetSetting(ctx, m.st.R, backfillSetting); err == nil {
+		return nil
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	done, legacy := 0, 0
+	err := m.st.Tx(ctx, func(tx *store.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT s.serial, IFNULL(c.cert_pem, '') FROM cert_serials s
+			LEFT JOIN certificates c ON c.id = s.cert_id AND c.serial = s.serial WHERE s.issuer_fp = ''`)
+		if err != nil {
+			return err
+		}
+		found := map[string]string{}
+		for rows.Next() {
+			var serial, pemText string
+			if err := rows.Scan(&serial, &pemText); err != nil {
+				rows.Close()
+				return err
+			}
+			if leaf, err := pki.ParseCert(pemText); err == nil && pki.SerialHex(leaf.SerialNumber) == serial {
+				if fp := issuerFP(cas, leaf); fp != "" {
+					found[serial] = fp
+					continue
+				}
+			}
+			legacy++
+		}
+		rows.Close()
+		for serial, fp := range found {
+			if _, err := tx.ExecContext(ctx, "UPDATE cert_serials SET issuer_fp = ? WHERE serial = ?", fp, serial); err != nil {
+				return err
+			}
+		}
+		done = len(found)
+		return store.SetSetting(ctx, tx, backfillSetting, fmt.Sprintf("%d filled, %d legacy", done, legacy))
+	})
+	if err == nil && done+legacy > 0 {
+		m.log.Info("recorded the issuing CA of existing certificate serials", "filled", done, "legacy", legacy)
+	}
+	return err
 }
 
 func (m *Manager) loadRevoked(ctx context.Context) (map[string]struct{}, error) {
@@ -508,6 +591,10 @@ func (m *Manager) RotateIntermediate(ctx context.Context, ev audit.Event) (pki.I
 		}
 		ev.Action, ev.Resource = "ca.rotate", "ca/internal"
 		ev.Detail = merge(ev.Detail, map[string]any{"old": pki.Fingerprint(old.Cert), "new": pki.Fingerprint(inter.Cert)})
+		if err := trust.Emit(ctx, m.trust, tx, trust.CARotated, map[string]any{"purpose": "mtls",
+			"old_kid": pki.IssuerKID(old.Cert), "new_kid": pki.IssuerKID(inter.Cert)}); err != nil {
+			return err
+		}
 		return m.audit.LogTx(ctx, tx, ev)
 	})
 	if err != nil {
@@ -644,7 +731,7 @@ func (m *Manager) Issue(ctx context.Context, ev audit.Event, in IssueInput) (*Ce
 		return nil, err
 	}
 	_, inter := m.issuer()
-	leaf, err := pki.Sign(inter, key.Public(), req)
+	leaf, err := m.sign(inter, key.Public(), req)
 	if err != nil {
 		return nil, errf(400, "%v", err)
 	}
@@ -703,7 +790,7 @@ func (m *Manager) Renew(ctx context.Context, ev audit.Event, ref string) (*Cert,
 		return nil, err
 	}
 	_, inter := m.issuer()
-	leaf, err := pki.Sign(inter, key.Public(), req)
+	leaf, err := m.sign(inter, key.Public(), req)
 	if err != nil {
 		return nil, err
 	}
@@ -961,35 +1048,77 @@ func (m *Manager) revokeTx(ctx context.Context, tx *store.Tx, c *Cert, reason st
 		now, reason, now, c.ID); err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT serial FROM cert_serials WHERE cert_id = ? AND revoked_at IS NULL", c.ID)
+	rows, err := tx.QueryContext(ctx, "SELECT serial, issuer_fp, purpose FROM cert_serials WHERE cert_id = ? AND revoked_at IS NULL", c.ID)
 	if err != nil {
 		return err
 	}
-	var serials []string
+	type rev struct{ serial, issuer, purpose string }
+	var revs []rev
 	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
+		var r rev
+		if err := rows.Scan(&r.serial, &r.issuer, &r.purpose); err != nil {
 			rows.Close()
 			return err
 		}
-		serials = append(serials, s)
+		revs = append(revs, r)
 	}
 	rows.Close()
 	if _, err := tx.ExecContext(ctx, "UPDATE cert_serials SET revoked_at = ?, reason = ? WHERE cert_id = ? AND revoked_at IS NULL",
 		now, reason, c.ID); err != nil {
 		return err
 	}
+	// Trust events: one per serial, then one per CRL that changes.
+	at := time.UnixMilli(now).UTC().Format(time.RFC3339)
+	crls := map[string]bool{}
+	for _, r := range revs {
+		kid := kidOf(r.issuer)
+		data := map[string]any{"serial": r.serial, "issuer_kid": kid, "purpose": r.purpose, "reason": reason, "at": at}
+		if c.Params.Service != "" {
+			data["sub"] = pki.ServiceURI(c.Params.Service).String()
+		}
+		if err := trust.Emit(ctx, m.trust, tx, trust.CertRevoked, data); err != nil {
+			return err
+		}
+		crls[kid] = true
+	}
+	_, cur := m.issuer()
+	curKID := pki.IssuerKID(cur.Cert)
+	for _, kid := range sortedKeys(crls) {
+		data := map[string]any{"issuer_kid": kid, "url": m.crlURL(kid)}
+		if kid == "" { // legacy rows are only on /pki/crl.pem, signed by the current intermediate
+			data = map[string]any{"issuer_kid": curKID, "url": m.publicPath("/pki/crl.pem"), "legacy": true}
+		}
+		if err := trust.Emit(ctx, m.trust, tx, trust.CRLUpdated, data); err != nil {
+			return err
+		}
+	}
 	tx.AfterCommit(func() {
 		m.mu.Lock()
-		for _, s := range serials {
-			m.revoked[s] = struct{}{}
+		for _, r := range revs {
+			m.revoked[r.serial] = struct{}{}
 		}
 		m.mu.Unlock()
 		m.crlMu.Lock()
-		m.crl = nil
+		m.crls = nil
 		m.crlMu.Unlock()
 	})
 	return nil
+}
+
+func kidOf(issuerFP string) string {
+	if len(issuerFP) < 16 {
+		return ""
+	}
+	return issuerFP[:16]
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Delete removes a certificate. Certificates CECI issued are revoked first so
@@ -1017,14 +1146,70 @@ func (m *Manager) Delete(ctx context.Context, ev audit.Event, ref string) error 
 	})
 }
 
-// CRL returns the current revocation list (cached for an hour).
+// CRL is /pki/crl.pem: signed by the current intermediate, listing the
+// revoked serials it issued plus legacy rows whose issuer is unknown
+// (RFC-005 section 7.4). Cached for an hour, rebuilt after a revocation.
 func (m *Manager) CRL(ctx context.Context) ([]byte, error) {
+	_, inter := m.issuer()
+	return m.buildCRL(ctx, "", inter, true)
+}
+
+// IssuerCRL is /pki/crl/<kid>.pem: the CRL of one intermediate CA, current
+// or previous, listing only the serials it issued. Unknown kid: 404.
+func (m *Manager) IssuerCRL(ctx context.Context, kid string) ([]byte, error) {
+	m.mu.RLock()
+	cas := m.cas
+	m.mu.RUnlock()
+	for _, c := range cas[1:] { // cas[0] is the root
+		if pki.IssuerKID(c) != kid {
+			continue
+		}
+		ca, err := m.intermediateCA(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		return m.buildCRL(ctx, kid, ca, false)
+	}
+	return nil, errf(404, "no CA with id %q", kid)
+}
+
+// intermediateCA returns an intermediate with its private key (kept for
+// every intermediate so it can keep signing its CRL).
+func (m *Manager) intermediateCA(ctx context.Context, cert *x509.Certificate) (*pki.CA, error) {
+	if _, cur := m.issuer(); cur.Cert.Equal(cert) {
+		return cur, nil
+	}
+	var id int64
+	if err := m.st.R.QueryRowContext(ctx, "SELECT id FROM certificates WHERE source = 'ca' AND profile = 'intermediate' AND fingerprint = ?",
+		pki.Fingerprint(cert)).Scan(&id); err != nil {
+		return nil, err
+	}
+	c, err := m.Get(ctx, fmt.Sprint(id))
+	if err != nil {
+		return nil, err
+	}
+	kp, err := m.KeyPEM(c)
+	if err != nil {
+		return nil, err
+	}
+	key, err := pki.ParseKey(kp)
+	if err != nil {
+		return nil, err
+	}
+	return &pki.CA{Cert: cert, Key: key}, nil
+}
+
+func (m *Manager) buildCRL(ctx context.Context, cacheKey string, ca *pki.CA, withLegacy bool) ([]byte, error) {
 	m.crlMu.Lock()
 	defer m.crlMu.Unlock()
-	if m.crl != nil && time.Now().Before(m.crlUntil) {
-		return m.crl, nil
+	if c, ok := m.crls[cacheKey]; ok && time.Now().Before(c.until) {
+		return c.pem, nil
 	}
-	rows, err := m.st.R.QueryContext(ctx, "SELECT serial, revoked_at FROM cert_serials WHERE revoked_at IS NOT NULL AND not_after > ?", store.Now())
+	q := "SELECT serial, revoked_at FROM cert_serials WHERE revoked_at IS NOT NULL AND not_after > ? AND purpose = 'mtls' AND issuer_fp = ?"
+	if withLegacy {
+		q = "SELECT serial, revoked_at FROM cert_serials WHERE revoked_at IS NOT NULL AND not_after > ? AND purpose = 'mtls' AND issuer_fp IN (?, '')"
+	}
+	rows, err := m.st.R.QueryContext(ctx, q, store.Now(), pki.Fingerprint(ca.Cert))
 	if err != nil {
 		return nil, err
 	}
@@ -1039,11 +1224,38 @@ func (m *Manager) CRL(ctx context.Context) ([]byte, error) {
 		entries = append(entries, pki.Revoked{Serial: s, RevokedAt: time.UnixMilli(at)})
 	}
 	rows.Close()
-	_, inter := m.issuer()
-	crl, err := pki.CRL(inter, time.Now().Unix(), entries, 7*day)
+	crl, err := pki.CRL(ca, time.Now().Unix(), entries, 7*day)
 	if err != nil {
 		return nil, err
 	}
-	m.crl, m.crlUntil = crl, time.Now().Add(time.Hour)
+	if m.crls == nil {
+		m.crls = map[string]cachedCRL{}
+	}
+	m.crls[cacheKey] = cachedCRL{pem: crl, until: time.Now().Add(time.Hour)}
 	return crl, nil
+}
+
+// crlURL is where the CRL of the intermediate kid is published, or "" without public_url.
+func (m *Manager) crlURL(kid string) string {
+	if kid == "" {
+		return ""
+	}
+	return m.publicPath("/pki/crl/" + kid + ".pem")
+}
+
+// publicPath is path under public_url, or path alone without one.
+func (m *Manager) publicPath(path string) string {
+	if m.cfg.PublicURL == "" {
+		return path
+	}
+	return strings.TrimRight(m.cfg.PublicURL, "/") + path
+}
+
+// sign issues a leaf with the current intermediate's CRL in its CRL
+// Distribution Points (when public_url is set and pki.crl_distribution_points is on).
+func (m *Manager) sign(ca *pki.CA, pub crypto.PublicKey, req pki.Request) (*x509.Certificate, error) {
+	if m.cfg.PublicURL != "" && m.cfg.PKI.CRLDPEnabled() {
+		req.CRLDistributionPoints = []string{m.crlURL(pki.IssuerKID(ca.Cert))}
+	}
+	return pki.Sign(ca, pub, req)
 }

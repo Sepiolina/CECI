@@ -65,7 +65,18 @@
     }
     loadLicense();
     const t = setInterval(loadLicense, 5 * 60 * 1000);
-    return () => clearInterval(t);
+    // Admins also follow the trust stream (it needs read on "trust"), so a
+    // license change shows at once. EventSource resumes with Last-Event-ID.
+    let es: EventSource | null = null;
+    if (can('admin')) {
+      es = new EventSource('/v1/trust/events');
+      es.addEventListener('license.state', () => loadLicense());
+      es.addEventListener('reload', () => loadLicense());
+    }
+    return () => {
+      clearInterval(t);
+      es?.close();
+    };
   });
   const licBanner = $derived.by(() => {
     const l = license.status;

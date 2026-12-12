@@ -122,6 +122,15 @@ type TLSConfig struct {
 type PKIConfig struct {
 	DefaultTTL Duration `yaml:"default_ttl"` // leaf certificates
 	ServerTTL  Duration `yaml:"server_ttl"`  // CECI's own server certificate
+	// CRLDistributionPoints puts the issuer's CRL URL (under public_url) in
+	// new leaf certificates. Default on when public_url is set; turn it off
+	// if clients that check revocation cannot reach public_url.
+	CRLDistributionPoints *bool `yaml:"crl_distribution_points"`
+}
+
+// CRLDPEnabled: the CRL URL goes into new leaves.
+func (p PKIConfig) CRLDPEnabled() bool {
+	return p.CRLDistributionPoints == nil || *p.CRLDistributionPoints
 }
 
 type InjectConfig struct {
@@ -442,6 +451,7 @@ tls:
 pki:
   default_ttl: 90d              # issued certificates
   server_ttl: 90d               # CECI's own server certificate (renewed automatically)
+  crl_distribution_points: true # new certificates name their CRL under public_url (only when public_url is set)
 
 inject:
   allowed_dirs: []              # where certificate files may be written; default <data_dir>/out

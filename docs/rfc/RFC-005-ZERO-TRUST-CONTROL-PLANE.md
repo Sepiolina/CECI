@@ -138,6 +138,11 @@ A one-time Go step after the migration fills `issuer_fp` for legacy rows by chec
 known intermediates (stored PEM in `certificates`); rows whose leaf is gone keep `''` and stay on the legacy CRL
 (section 7.4).
 
+*(As built in PR 4.)* `seq` is `INTEGER PRIMARY KEY AUTOINCREMENT`, so a sequence number is never reused even after
+every row was pruned (a client's `Last-Event-ID` must never name a different event). The backfill runs once and
+records its result in the `pki.issuer_fp_backfill` setting. New serials get `issuer_fp` from the CA whose key
+signed them (matching `AuthorityKeyId` and checking the signature).
+
 ### 3.3 `0010_tokens.sql` (M5B)
 
 ```sql
@@ -822,7 +827,11 @@ CECI stores and signs; `blake3-256` is accepted as an opaque 32-byte hex value.
 | `/pki/crl/<issuer-kid>.pem` | each retained mTLS intermediate | serials it issued |
 | `/pki/codesign-crl.pem` | code-signing intermediate | revoked code-signing serials |
 
-New leaves carry a `CRLDistributionPoints` extension pointing at their issuer's URL under `public_url`. CRL
+New leaves carry a `CRLDistributionPoints` extension pointing at their issuer's URL under `public_url`.
+*(As built in PR 4.)* `<issuer-kid>` is the first 16 hex digits of the SHA-256 fingerprint of the CA certificate
+(`pki.IssuerKID`). The extension is added only when `public_url` is set, and `pki.crl_distribution_points: false`
+turns it off (for clients that check revocation but cannot reach `public_url`). Old intermediates keep their keys
+(`keep_key`), so each can keep signing its own CRL until its certificates expire. CRL
 validity stays 7 days, cached for 1 hour, rebuilt immediately on revocation (as today). The brief's `/ca/…` paths
 are not added (section 12, C2).
 
@@ -860,16 +869,24 @@ project, reason required) → CRL rebuild, trust events `cert.revoked` (`purpose
 - `certs.Manager` and `license.Controller` get a `TrustSink` interface (`Emit(tx, type, data)`), implemented by
   the server, so they do not import `internal/server`.
 - `sse.send` gains an `id` parameter; existing `/events` and `?watch=1` streams are unchanged.
+- *(As built in PR 4.)* `sse.sendID` was added next to `sse.send`. The stream starts with `ready {seq}`; without
+  `Last-Event-ID` (or `?last_event_id=`) it carries only what happens next. With an id it replays `seq > id`; it
+  answers `reload` instead when the id is not a number, was never issued by this database, points before pruned
+  events, or more than 10,000 events follow it, and when a slow stream overflows. Delivery is at least once and, for
+  commits that race, can be slightly out of order: clients keep the highest id they have seen and treat events as
+  idempotent. Commands without a running server (`ceci license apply`, `ceci ca rotate-intermediate`) record their
+  events with `trust.TableSink`: streams see them on their next reconnect (within the 15-minute lifetime).
+  Opening a stream is audited as a read (`trust.watch`, sampled); a refusal is an audited denial.
 
 ### 8.2 Event types
 
 | type | data | emitted by |
 |---|---|---|
 | `cert.revoked` | `{serial, issuer_kid, purpose, reason, at, sub, host}` | `revokeTx`, host revoke, signer revoke |
-| `crl.updated` | `{issuer_kid, number, url}` | CRL rebuild |
+| `crl.updated` | `{issuer_kid, url}`, plus `legacy: true` for `/pki/crl.pem` (CRLs are rebuilt lazily, so no number yet) | revocation |
 | `ca.rotated` | `{purpose, old_kid, new_kid}` | intermediate rotation |
 | `jwks.rotated` | `{kids}` | key rotation / emergency rotation |
-| `principal.disabled` | `{sub}` | principal disabled or deleted |
+| `principal.disabled` | `{sub, kind, name, why}`; `sub` is `ceci://svc/<name>` for services, `user:<name>` for users; `why` is `disabled` or `deleted` | principal disabled or deleted |
 | `host.revoked` | `{host, serial}` | fleet revoke (also emits `cert.revoked`) |
 | `artifact.revoked` | `{digest_alg, digest, receipt}` | artifact revoke |
 | `license.state` | `{state, license_id, not_after, grace_until}` | license controller |

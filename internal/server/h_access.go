@@ -11,7 +11,9 @@ import (
 
 	"ceci/internal/auth"
 	"ceci/internal/config"
+	"ceci/internal/pki"
 	"ceci/internal/store"
+	"ceci/internal/trust"
 )
 
 func (s *Server) handleListPrincipals(w http.ResponseWriter, r *http.Request) {
@@ -152,6 +154,9 @@ func (s *Server) handleUpdatePrincipal(w http.ResponseWriter, r *http.Request) {
 				if _, err := tx.ExecContext(r.Context(), "DELETE FROM sessions WHERE principal_id = ?", id); err != nil {
 					return err
 				}
+				if err := s.Emit(r.Context(), tx, trust.PrincipalDisabled, principalSub(cur.Kind, cur.Name, "disabled")); err != nil {
+					return err
+				}
 			}
 			changes["disabled"] = *in.Disabled
 		}
@@ -225,6 +230,9 @@ func (s *Server) handleDeletePrincipal(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if _, err := tx.ExecContext(r.Context(), "DELETE FROM principals WHERE id = ?", id); err != nil {
+			return err
+		}
+		if err := s.Emit(r.Context(), tx, trust.PrincipalDisabled, principalSub(cur.Kind, cur.Name, "deleted")); err != nil {
 			return err
 		}
 		if n, err := auth.CountOwners(r.Context(), tx); err != nil {
@@ -343,4 +351,14 @@ func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(204)
+}
+
+// principalSub is the trust-event data for a principal that can no longer
+// act: services by their certificate identity, users by name.
+func principalSub(kind, name, why string) map[string]any {
+	sub := "user:" + name
+	if kind == "service" {
+		sub = pki.ServiceURI(name).String()
+	}
+	return map[string]any{"sub": sub, "kind": kind, "name": name, "why": why}
 }
