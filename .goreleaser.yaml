@@ -15,7 +15,10 @@ builds:
     binary: ceci
     env: [CGO_ENABLED=0]
     flags: [-trimpath]
-    tags: [release]   # release guard: refuses the placeholder OID PEN (internal/pki/oids_release.go)
+    # Release guard: final releases build with the "release" tag, which
+    # refuses the placeholder OID PEN (internal/pki/oids_release.go).
+    # Pre-releases (v1.2.0-rc1) may carry the placeholder.
+    tags: ['{{ if .Prerelease }}prerelease{{ else }}release{{ end }}']
     ldflags: ["-s -w -X main.version={{ .Version }}"]
     goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
@@ -24,7 +27,10 @@ builds:
     binary: cecipack
     env: [CGO_ENABLED=0]
     flags: [-trimpath]
-    tags: [release]   # release guard: refuses the placeholder OID PEN (internal/pki/oids_release.go)
+    # Release guard: final releases build with the "release" tag, which
+    # refuses the placeholder OID PEN (internal/pki/oids_release.go).
+    # Pre-releases (v1.2.0-rc1) may carry the placeholder.
+    tags: ['{{ if .Prerelease }}prerelease{{ else }}release{{ end }}']
     ldflags: ["-s -w -X main.version={{ .Version }}"]
     goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
