@@ -276,7 +276,7 @@ Built-in roles (custom roles possible later):
 | `viewer` | read; secrets stay masked |
 | `service` | read configs; KV per binding; fetch own certs |
 | `auditor` | read audit log only |
-| `signer` | code signing only (`sign` on `proj/<p>/signing`): signer certificates and artifact receipts; no read, revoke or policy (M5, RFC-005 7) |
+| `signer` | code signing only (`sign` on `proj/<p>/signing`): signer certificates, digest signatures, artifact receipts, and approving or rejecting others' four-eyes requests (users only); no revoke or policy (M5, RFC-005 7) |
 
 A **RoleBinding** is `(principal|group, role, scope)` where scope is a resource-path glob: `*`, `env/test/**`, `env/prod/kv/sessions`.
 
@@ -399,11 +399,18 @@ POST   /v1/enroll                           # {token, csr} → cert + chain (no 
 GET    /pki/ca.pem   /pki/crl.pem           # public; crl.pem: current intermediate's revocations + legacy rows
 GET    /pki/crl/{issuer-kid}.pem            # public; one CRL per intermediate, signed by it (RFC-005 7.4)
 GET    /pki/codesign-ca.pem /pki/codesign-crl.pem   # public; code-signing CAs (current first) and the current one's CRL (RFC-005 7)
-GET|PUT /v1/projects/{p}/signing/policy     # {enabled, max_ttl}; PUT needs admin on proj/<p>
-POST   /v1/projects/{p}/signing/certs       # {csr, ttl, reason} → signer cert (sign on proj/<p>/signing; 402 without feature:codesign)
+GET|PUT /v1/projects/{p}/signing/policy     # {enabled, four_eyes, max_ttl}; PUT needs admin on proj/<p>
+POST   /v1/projects/{p}/signing/certs       # {csr, ttl, reason} → signer cert, or 202 + request with four-eyes (sign on proj/<p>/signing; 402 without feature:codesign)
 POST   /v1/projects/{p}/signing/artifacts   # {name, version, digest_alg, digest, cert_serial} → receipt
 POST   /v1/projects/{p}/signing/{certs/{serial}|artifacts/{id}}/revoke  # sign + admin; trust events
 POST   /v1/pki/rotate-codesign              # owner
+POST   /v1/projects/{p}/signing/digests     # {name, version, digest_alg, digest, reason} → receipt + release attestation (path B), or 202 with four-eyes
+GET    /v1/projects/{p}/signing/artifacts/{id}/attestation   # the .ceciatt envelope (read or sign)
+GET    /v1/projects/{p}/signing/requests[?status=pending|issued|rejected|cancelled|expired]   # four-eyes requests (read or sign)
+POST   /v1/projects/{p}/signing/requests/{id}/{approve|reject|cancel}   # approve/reject: another user with sign; cancel: the requester
+GET    /pki/release-keys.json                # public; CECI's release keys (what verifiers pin)
+GET    /v1/pki/release-keys                  # owner; every release key with its state
+POST   /v1/pki/release-keys/rotate | /{kid}/withdraw   # owner, {reason}; rotated keys stay published, withdrawn ones do not
 GET    /v1/trust/events                     # SSE: revocations, CRL/CA/license changes, jwks.rotated; Last-Event-ID replay (read on trust)
 
 # Service tokens for downstream services (M5, RFC-005 section 6)
@@ -612,7 +619,8 @@ ceci ca show | rotate-intermediate
 ceci license show | apply FILE [--force --reason R] | verify FILE [--keys F] | reset-clock --reason R
 ceci enroll --server URL --token T --out DIR [--ca-fingerprint sha256:…]
 ceci renew  --server URL --dir DIR [--if-expiring 30d]
-ceci sign-cert --project P [--ttl 1h] [--out DIR]   # code-signing certificate for a key made here (CECI_TOKEN or CECI_CERT/KEY)
+ceci sign-cert --project P [--ttl 1h] [--out DIR] [--wait] | --request ID   # code-signing certificate for a key made here (CECI_TOKEN or CECI_CERT/KEY)
+ceci verify-bundle --digest ALG:HEX (--attestation F --release-keys F | --sig F --cert F --ca F --root F [--crl F]) [--online URL]   # offline check of either path
 ceci agent  --config agent.yaml           # renew certs + file sinks on remote hosts; short-lived identities renew at 50% ± 10%; trust_stream: true reacts to CA rotations/revocations at once
 ceci run --env ENV [--config NAME]... [--cert NAME] -- CMD...   # inject config + certs, run CMD
 ceci kv get|set|del|ls ENV/COLL/KEY
@@ -781,7 +789,7 @@ ceci/
 | **Release wizard** ✅ | `cecipack`: wizard + `build`/`test` commands, plug-and-play `CECI.zip` for Windows/Linux with script, pm2, systemd or a Windows service, optional prefilled secrets, live self-test; `ceci doctor`; CI on Linux + Windows and tagged releases. |
 | **M3: access** ✅ | Per-environment network policies (allow/deny CIDRs, require mTLS), OIDC sign-in with PKCE, JIT users and group → role bindings, `local_login: false` with owner break-glass, RLS with CEL per action + test panel. Then: IP auto-map, four-eyes approval for config changes, TOTP with recovery codes. Still to do: CEL IP rules, OIDC as resource server. |
 | **M4: polish** ✅ | Scheduled backups (cron schedule, integrity-checked copies, keep N, status in UI/doctor/metrics) + `ceci restore`; `/metrics` (Prometheus text format, no client library); live updates over SSE (`?watch=1` per collection, `/events` per project, every event re-checked against roles, private rows, RLS and network policy); `ceci agent` (identity renewal, owned-certificate sync, reload hooks, systemd unit, Windows service). Then: GoReleaser (archives for 6 platforms, SHA256SUMS, multi-arch image on ghcr.io, one GitHub release with the cecipack zips) and a hardened image (distroless, non-root, `ceci health` HEALTHCHECK, `CECI_TLS_INTERNAL`/`CECI_TLS_HOSTS`). Still to do: text merge view, install script. |
-| **M5: zero-trust control plane** (in progress) | Planned in [`docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md`](docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md), tracked in [`docs/rfc/M5-PROGRESS.md`](docs/rfc/M5-PROGRESS.md). Done: OID registry and release guard, signed envelope (`internal/sigenv`, `ceci-license`), license controller (`internal/license`, `/v1/license`, `ceci license`, Settings → License, banner, metrics; the first gate is `feature:codesign` for new signer certificates), trust event stream (`/v1/trust/events`) and per-issuer CRLs with CRL Distribution Points in new leaves, service JWTs for downstream services (`POST /v1/auth/token`, `/.well-known/jwks.json`, audiences, key rotation, `pkg/verify`). Capability certificates: short-lived client profiles (`short-client-24h/8h/4h`, `GET /v1/cert-profiles`) whose non-critical `id-ceci-ce-capabilities` extension records the service's roles, scopes, place, entitlements and license state at issue time, plus the `id-ceci-cp-shortLived-v1` policy; the agent renews them at 50% ± 10% and can follow the trust stream. Code signing, path A: a separate code-signing CA (never trusted for mTLS), short-lived signer certificates for keys that stay with the signer (`ceci sign-cert`, 15 min–24 h, gated by `feature:codesign`), artifact receipts, revocation with trust events and CRLs, and a built-in `signer` role. Pre-release tags may ship the placeholder OID PEN; final releases may not. A database written by a newer CECI is now refused at start and by `ceci restore`. |
+| **M5: zero-trust control plane** (in progress) | Planned in [`docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md`](docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md), tracked in [`docs/rfc/M5-PROGRESS.md`](docs/rfc/M5-PROGRESS.md). Done: OID registry and release guard, signed envelope (`internal/sigenv`, `ceci-license`), license controller (`internal/license`, `/v1/license`, `ceci license`, Settings → License, banner, metrics; the first gate is `feature:codesign` for new signer certificates), trust event stream (`/v1/trust/events`) and per-issuer CRLs with CRL Distribution Points in new leaves, service JWTs for downstream services (`POST /v1/auth/token`, `/.well-known/jwks.json`, audiences, key rotation, `pkg/verify`). Capability certificates: short-lived client profiles (`short-client-24h/8h/4h`, `GET /v1/cert-profiles`) whose non-critical `id-ceci-ce-capabilities` extension records the service's roles, scopes, place, entitlements and license state at issue time, plus the `id-ceci-cp-shortLived-v1` policy; the agent renews them at 50% ± 10% and can follow the trust stream. Code signing, path A: a separate code-signing CA (never trusted for mTLS), short-lived signer certificates for keys that stay with the signer (`ceci sign-cert`, 15 min–24 h, gated by `feature:codesign`), artifact receipts, revocation with trust events and CRLs, and a built-in `signer` role. Four-eyes code signing (a second person approves each certificate or signature), path B release attestations signed with CECI's release keys (`/pki/release-keys.json`, rotation and withdrawal), `ceci verify-bundle` for offline checks, and a per-project Code signing page. Pre-release tags may ship the placeholder OID PEN; final releases may not. A database written by a newer CECI is now refused at start and by `ceci restore`. |
 | Later | ACME client for public certs, config references `${kv:…}`, KMS/TPM KEK, Litestream guide, custom roles. |
 
 ---

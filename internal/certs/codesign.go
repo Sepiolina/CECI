@@ -195,8 +195,11 @@ func (m *Manager) RotateCodesign(ctx context.Context, ev audit.Event) (pki.Info,
 // SigningPolicy is a project's code-signing policy (projects.signing_policy).
 // The zero value (stored as '{}') means signing is disabled.
 type SigningPolicy struct {
-	Enabled bool   `json:"enabled"`
-	MaxTTL  string `json:"max_ttl,omitempty"` // cap for signer certificates; "" = 24h
+	Enabled bool `json:"enabled"`
+	// FourEyes: every signer certificate and digest signature waits for a
+	// second person (a user with sign, not the requester) to approve it.
+	FourEyes bool   `json:"four_eyes"`
+	MaxTTL   string `json:"max_ttl,omitempty"` // cap for signer certificates; "" = 24h
 }
 
 func (p *SigningPolicy) maxTTL() time.Duration {
@@ -257,7 +260,7 @@ func (m *Manager) SetSigningPolicy(ctx context.Context, ev audit.Event, project 
 			return errf(404, "project %q not found", project)
 		}
 		ev.Action, ev.Resource = "codesign.policy.update", "proj/"+project+"/signing"
-		ev.Detail = merge(ev.Detail, map[string]any{"enabled": p.Enabled, "max_ttl": p.MaxTTL})
+		ev.Detail = merge(ev.Detail, map[string]any{"enabled": p.Enabled, "four_eyes": p.FourEyes, "max_ttl": p.MaxTTL})
 		return m.audit.LogTx(ctx, tx, ev)
 	})
 }
@@ -303,27 +306,36 @@ func signerURI(kind, name string) (string, error) {
 	return "", errf(403, "only users and services can get signer certificates")
 }
 
-// IssueSigner issues a short-lived signer certificate for in.CSR's key.
-// The caller has `sign` on proj/<p>/signing and the license allows
-// feature:codesign (the server checks both first).
-func (m *Manager) IssueSigner(ctx context.Context, ev audit.Event, in SignerInput) (*Signer, error) {
-	csr, err := pki.ParseCSR(in.CSR)
+// signerPlan is a checked signer certificate request.
+type signerPlan struct {
+	pid int64
+	pol SigningPolicy
+	key any // the CSR's public key
+	ttl time.Duration
+	sub string
+	csr string
+}
+
+// planSigner checks a signer certificate request against the project's
+// policy (q: the store, or the transaction that issues it).
+func planSigner(ctx context.Context, q store.Querier, project string, who Actor, csrPEM, ttlText string) (*signerPlan, error) {
+	csr, err := pki.ParseCSR(csrPEM)
 	if err != nil {
 		return nil, errf(400, "%v", err)
 	}
 	if err := pki.CheckSignerKey(csr.PublicKey); err != nil {
 		return nil, errf(400, "%v", err)
 	}
-	pid, pol, err := projectPolicy(ctx, m.st.R, in.Project)
+	pid, pol, err := projectPolicy(ctx, q, project)
 	if err != nil {
 		return nil, err
 	}
 	if !pol.Enabled {
-		return nil, errf(409, "code signing is disabled for project %s: an admin enables it in its signing policy", in.Project)
+		return nil, errf(409, "code signing is disabled for project %s: an admin enables it in its signing policy", project)
 	}
 	ttl := pki.CodesignDefaultTTL
-	if in.TTL != "" {
-		d, err := config.ParseDuration(in.TTL)
+	if ttlText != "" {
+		d, err := config.ParseDuration(ttlText)
 		if err != nil {
 			return nil, errf(400, "ttl must be a duration such as 30m or 1h")
 		}
@@ -333,47 +345,81 @@ func (m *Manager) IssueSigner(ctx context.Context, ev audit.Event, in SignerInpu
 		return nil, errf(400, "ttl must be between 15m and 24h")
 	}
 	if maxTTL := pol.maxTTL(); ttl > maxTTL {
-		return nil, errf(400, "project %s allows signer certificates of at most %s", in.Project, pol.MaxTTL)
+		return nil, errf(400, "project %s allows signer certificates of at most %s", project, pol.MaxTTL)
 	}
-	sub, err := signerURI(in.PrincipalKind, in.PrincipalName)
+	sub, err := who.uri()
 	if err != nil {
 		return nil, err
+	}
+	return &signerPlan{pid: pid, pol: pol, key: csr.PublicKey, ttl: ttl, sub: sub, csr: csrPEM}, nil
+}
+
+// IssueSigner issues a short-lived signer certificate for in.CSR's key.
+// The caller has `sign` on proj/<p>/signing and the license allows
+// feature:codesign (the server checks both first). With four-eyes on, it
+// returns a pending request instead, which a second person approves.
+func (m *Manager) IssueSigner(ctx context.Context, ev audit.Event, in SignerInput) (*Signer, *SigningRequest, error) {
+	who := Actor{ID: in.PrincipalID, Name: in.PrincipalName, Kind: in.PrincipalKind}
+	plan, err := planSigner(ctx, m.st.R, in.Project, who, in.CSR, in.TTL)
+	if err != nil {
+		return nil, nil, err
+	}
+	if plan.pol.FourEyes {
+		req, err := m.createRequest(ctx, ev, plan.pid, in.Project, kindCert,
+			certRequest{CSR: in.CSR, TTL: plan.ttl.String()}, who)
+		return nil, req, err
 	}
 	ca, err := m.ensureCodesign(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	u := pki.ServiceURI(in.PrincipalName)
-	if in.PrincipalKind == "user" {
-		u = pki.UserURI(in.PrincipalName)
+	var sg *Signer
+	err = m.st.Tx(ctx, func(tx *store.Tx) error {
+		sg, err = m.issueSignerTx(ctx, tx, ev, ca, plan, in.Project, who, in.License, "")
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
 	}
-	req := pki.SignerRequest{Subject: u, CommonName: in.PrincipalName, TTL: ttl,
-		Capabilities: &pki.Capabilities{Subject: sub, Project: in.Project, License: in.License}}
+	return sg, nil, nil
+}
+
+// issueSignerTx signs and records a signer certificate in tx (pure
+// computation: the code-signing CA already exists).
+func (m *Manager) issueSignerTx(ctx context.Context, tx *store.Tx, ev audit.Event, ca *pki.CA, plan *signerPlan, project string,
+	who Actor, license *pki.LicenseClaim, approvedBy string) (*Signer, error) {
+	u := pki.ServiceURI(who.Name)
+	if who.Kind == "user" {
+		u = pki.UserURI(who.Name)
+	}
+	req := pki.SignerRequest{Subject: u, CommonName: who.Name, TTL: plan.ttl,
+		Capabilities: &pki.Capabilities{Subject: plan.sub, Project: project, License: license}}
 	kid := pki.IssuerKID(ca.Cert)
 	if m.cfg.PublicURL != "" && m.cfg.PKI.CRLDPEnabled() {
 		req.CRLDistributionPoints = []string{m.crlURL(kid)}
 	}
-	leaf, err := pki.SignCodesign(ca, csr.PublicKey, req)
+	leaf, err := pki.SignCodesign(ca, plan.key, req)
 	if err != nil {
 		return nil, errf(400, "%v", err)
 	}
 	serial := pki.SerialHex(leaf.SerialNumber)
-	err = m.st.Tx(ctx, func(tx *store.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO cert_serials(serial, cert_id, principal_id, not_after, created_at, issuer_fp, purpose, project_id)
-			VALUES(?, NULL, ?, ?, ?, ?, 'codesign', ?)`, serial, in.PrincipalID, leaf.NotAfter.UnixMilli(), store.Now(),
-			pki.Fingerprint(ca.Cert), pid); err != nil {
-			return err
-		}
-		ev.Action, ev.Resource = "codesign.cert.issue", "proj/"+in.Project+"/signing"
-		ev.Detail = merge(ev.Detail, map[string]any{"serial": serial, "subject": sub, "ttl": ttl.String(),
-			"not_after": leaf.NotAfter.UTC().Format(time.RFC3339), "issuer_kid": kid})
-		return m.audit.LogTx(ctx, tx, ev)
-	})
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO cert_serials(serial, cert_id, principal_id, not_after, created_at, issuer_fp, purpose, project_id)
+		VALUES(?, NULL, ?, ?, ?, ?, 'codesign', ?)`, serial, who.ID, leaf.NotAfter.UnixMilli(), store.Now(),
+		pki.Fingerprint(ca.Cert), plan.pid); err != nil {
+		return nil, err
+	}
+	ev.Action, ev.Resource = "codesign.cert.issue", "proj/"+project+"/signing"
+	detail := map[string]any{"serial": serial, "subject": plan.sub, "ttl": plan.ttl.String(),
+		"not_after": leaf.NotAfter.UTC().Format(time.RFC3339), "issuer_kid": kid}
+	if approvedBy != "" {
+		detail["approved_by"] = approvedBy
+	}
+	ev.Detail = merge(ev.Detail, detail)
+	if err := m.audit.LogTx(ctx, tx, ev); err != nil {
 		return nil, err
 	}
 	root, _ := m.issuer()
-	return &Signer{Serial: serial, Subject: sub, Project: in.Project, NotBefore: leaf.NotBefore.UnixMilli(),
+	return &Signer{Serial: serial, Subject: plan.sub, Project: project, NotBefore: leaf.NotBefore.UnixMilli(),
 		NotAfter: leaf.NotAfter.UnixMilli(), Certificate: string(pki.EncodeCerts(leaf)),
 		Chain: string(pki.EncodeCerts(ca.Cert, root.Cert)), IssuerKID: kid}, nil
 }
@@ -473,9 +519,12 @@ type Artifact struct {
 	SignerName string `json:"signer"`
 	CertSerial string `json:"cert_serial"`
 	ApprovedBy string `json:"approved_by"`
-	RevokedAt  *int64 `json:"revoked_at"`
-	Reason     string `json:"revoke_reason,omitempty"`
-	CreatedAt  int64  `json:"created_at"`
+	RequestID  string `json:"request_id,omitempty"`
+	// Attested: CECI signed a release attestation for it (path B).
+	Attested  bool   `json:"attested"`
+	RevokedAt *int64 `json:"revoked_at"`
+	Reason    string `json:"revoke_reason,omitempty"`
+	CreatedAt int64  `json:"created_at"`
 }
 
 // ArtifactInput reports an artifact the caller signed with a signer certificate.
@@ -592,12 +641,12 @@ func (m *Manager) RecordArtifact(ctx context.Context, ev audit.Event, in Artifac
 }
 
 const artifactCols = `a.id, p.name, a.name, a.version, a.digest_alg, a.digest, a.signer_name, a.cert_serial, a.approved_by,
-	a.revoked_at, a.revoke_reason, a.created_at`
+	a.request_id, a.attestation IS NOT NULL, a.revoked_at, a.revoke_reason, a.created_at`
 
 func scanArtifact(sc interface{ Scan(...any) error }) (*Artifact, error) {
 	a := &Artifact{}
 	err := sc.Scan(&a.ID, &a.Project, &a.Name, &a.Version, &a.DigestAlg, &a.Digest, &a.SignerName, &a.CertSerial, &a.ApprovedBy,
-		&a.RevokedAt, &a.Reason, &a.CreatedAt)
+		&a.RequestID, &a.Attested, &a.RevokedAt, &a.Reason, &a.CreatedAt)
 	return a, err
 }
 

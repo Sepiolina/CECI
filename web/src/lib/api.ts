@@ -16,7 +16,7 @@ let onUnauthorized: () => void = () => {};
 // Paths that belong to a project. The UI calls them without a project
 // (`/v1/envs/prod/...`) and the client adds the current one.
 let project = 'default';
-const projectPaths = ['/v1/envs', '/v1/configs', '/v1/compare', '/v1/collections', '/v1/events', '/v1/changes'];
+const projectPaths = ['/v1/envs', '/v1/configs', '/v1/compare', '/v1/collections', '/v1/events', '/v1/changes', '/v1/signing'];
 
 export function setApiProject(name: string) {
   project = name;
@@ -136,3 +136,14 @@ export type EnrollToken = { id: string; service: string; cert_name: string; para
 export type PKIInfo = { ca: { root: CertInfo; intermediate: CertInfo; fingerprint: string }; service_url: string; mtls_listen: string; client_auth: string; allowed_dirs: string[]; allow_hooks: boolean; default_ttl: string; server_cert?: { names: string[]; not_after: number; serial: string } };
 export type Webhook = { url: string; format: 'json' | 'slack' | 'discord' | 'ntfy' };
 export type NotifySettings = { expiry_days: number[]; webhooks: Webhook[] };
+export type SigningPolicy = { enabled: boolean; four_eyes?: boolean; max_ttl?: string };
+export type SigningRequest = {
+  id: number; project: string; kind: 'cert' | 'digest'; request: Record<string, string>; requested_by: string; requested_by_kind: string;
+  reason: string; status: 'pending' | 'issued' | 'rejected' | 'cancelled' | 'expired'; decided_by?: string; decision_note?: string;
+  result?: string; certificate?: string; chain?: string; created_at: number; expires_at: number; decided_at: number | null;
+};
+export type SignerCert = { serial: string; subject: string; project: string; not_after: number; issuer_kid?: string; revoked_at: number | null; revoke_reason?: string; created_at?: number };
+export type SigningReceipt = {
+  id: number; project: string; name: string; version: string; digest_alg: string; digest: string; signer: string; cert_serial: string;
+  approved_by: string; request_id?: string; attested: boolean; revoked_at: number | null; revoke_reason?: string; created_at: number;
+};

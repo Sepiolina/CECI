@@ -192,6 +192,13 @@ func (l *Logger) UpdateSettings(ctx context.Context, s Settings, ev Event) error
 // LogTx appends an event inside an existing write transaction, so the change and
 // its audit record commit together.
 func (l *Logger) LogTx(ctx context.Context, tx *store.Tx, e Event) error {
+	_, err := l.LogTxHash(ctx, tx, e)
+	return err
+}
+
+// LogTxHash is LogTx that returns the new row's hash, so a record signed in
+// the same transaction can point into the chain (RFC-005 section 7.3).
+func (l *Logger) LogTxHash(ctx context.Context, tx *store.Tx, e Event) (string, error) {
 	if e.Class == "" {
 		e.Class = ClassEvent
 	}
@@ -208,13 +215,13 @@ func (l *Logger) LogTx(ctx context.Context, tx *store.Tx, e Event) error {
 	if len(e.Detail) > 0 {
 		b, err := json.Marshal(e.Detail)
 		if err != nil {
-			return err
+			return "", err
 		}
 		detail = string(b)
 	}
 	prev, err := l.headHash(ctx, tx, e.Class)
 	if err != nil {
-		return err
+		return "", err
 	}
 	e.PrevHash = prev
 	e.Hash = computeHash(prev, &e, detail)
@@ -224,7 +231,7 @@ func (l *Logger) LogTx(ctx context.Context, tx *store.Tx, e Event) error {
 		e.TS, e.Class, e.RequestID, nullID(e.ActorID), e.ActorName, e.ActorKind, e.AuthMethod, e.IP,
 		e.UserAgent, e.Action, e.Resource, e.Env, e.Outcome, e.Reason, detail, e.Count, e.PrevHash, e.Hash)
 	if err != nil {
-		return err
+		return "", err
 	}
 	e.ID, _ = res.LastInsertId()
 	if l.stream != nil {
@@ -233,7 +240,7 @@ func (l *Logger) LogTx(ctx context.Context, tx *store.Tx, e Event) error {
 			l.stream.Write(append(b, '\n'))
 		})
 	}
-	return nil
+	return e.Hash, nil
 }
 
 func nullID(id int64) any {
