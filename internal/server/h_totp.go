@@ -50,20 +50,32 @@ func (s *Server) loadTOTP(ctx context.Context, q store.Querier, pid int64) (*tot
 }
 
 // checkSecondFactor accepts a current code (once) or an unused recovery code.
-// It returns how it was accepted: "totp" or "recovery".
-func (s *Server) checkSecondFactor(ctx context.Context, tx *store.Tx, pid int64, t *totpRow, code string) (string, bool) {
+// It returns how it was accepted: "totp" or "recovery". It reads the row
+// again inside tx (an IMMEDIATE transaction, so writers are serialised) and
+// only succeeds if its update changed it: two sign-ins sending the same code
+// at the same moment cannot both pass.
+func (s *Server) checkSecondFactor(ctx context.Context, tx *store.Tx, pid int64, code string) (string, bool) {
+	t, err := s.loadTOTP(ctx, tx, pid)
+	if err != nil || t == nil || !t.enabled {
+		return "", false
+	}
 	if st, ok := auth.VerifyTOTP(t.secret, code, time.Now(), t.lastStep); ok {
-		_, err := tx.ExecContext(ctx, "UPDATE totp SET last_step = ? WHERE principal_id = ? AND last_step < ?", st, pid, st)
-		return "totp", err == nil
+		res, err := tx.ExecContext(ctx, "UPDATE totp SET last_step = ? WHERE principal_id = ? AND last_step < ?", st, pid, st)
+		return "totp", err == nil && oneRow(res)
 	}
 	h := auth.RecoveryHash(code)
 	if i := slices.Index(t.recovery, h); i >= 0 {
-		left := slices.Delete(slices.Clone(t.recovery), i, i+1)
-		b, _ := json.Marshal(left)
-		_, err := tx.ExecContext(ctx, "UPDATE totp SET recovery = ? WHERE principal_id = ?", string(b), pid)
-		return "recovery", err == nil
+		old, _ := json.Marshal(t.recovery)
+		left, _ := json.Marshal(slices.Delete(slices.Clone(t.recovery), i, i+1))
+		res, err := tx.ExecContext(ctx, "UPDATE totp SET recovery = ? WHERE principal_id = ? AND recovery = ?", string(left), pid, string(old))
+		return "recovery", err == nil && oneRow(res)
 	}
 	return "", false
+}
+
+func oneRow(res sql.Result) bool {
+	n, err := res.RowsAffected()
+	return err == nil && n == 1
 }
 
 // totpProblem answers 401 and tells the login page to ask for a code.
@@ -240,7 +252,7 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		if t == nil || !t.enabled {
 			return errStatus(400, "two-factor sign-in is not on")
 		}
-		if _, ok := s.checkSecondFactor(r.Context(), tx, p.ID, t, in.Code); !ok {
+		if _, ok := s.checkSecondFactor(r.Context(), tx, p.ID, in.Code); !ok {
 			return errStatus(403, "wrong code")
 		}
 		if _, err := tx.ExecContext(r.Context(), "DELETE FROM totp WHERE principal_id = ?", p.ID); err != nil {
@@ -279,8 +291,10 @@ func (s *Server) handleTOTPRecovery(w http.ResponseWriter, r *http.Request) {
 		}
 		if st, ok := auth.VerifyTOTP(t.secret, in.Code, time.Now(), t.lastStep); !ok {
 			return errStatus(403, "wrong code")
-		} else if _, err := tx.ExecContext(r.Context(), "UPDATE totp SET last_step = ? WHERE principal_id = ?", st, p.ID); err != nil {
+		} else if res, err := tx.ExecContext(r.Context(), "UPDATE totp SET last_step = ? WHERE principal_id = ? AND last_step < ?", st, p.ID, st); err != nil {
 			return err
+		} else if !oneRow(res) {
+			return errStatus(403, "wrong code")
 		}
 		var hashes []string
 		codes, hashes = auth.NewRecoveryCodes(10)
@@ -321,7 +335,7 @@ func (s *Server) loginSecondStep(w http.ResponseWriter, r *http.Request, p *auth
 	var how string
 	err = s.st.Tx(r.Context(), func(tx *store.Tx) error {
 		var good bool
-		if how, good = s.checkSecondFactor(r.Context(), tx, p.ID, t, code); !good {
+		if how, good = s.checkSecondFactor(r.Context(), tx, p.ID, code); !good {
 			return errStatus(401, "wrong code")
 		}
 		return nil

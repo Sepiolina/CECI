@@ -39,4 +39,33 @@ func TestTOTP(t *testing.T) {
 	if len(codes) != 10 || RecoveryHash(codes[3]) != hashes[3] || RecoveryHash(" "+codes[3][:4]+" "+codes[3][5:]) != hashes[3] {
 		t.Fatalf("recovery codes: %v", codes)
 	}
+
+	// Spaces are tolerated; anything else is not a code.
+	if _, ok := VerifyTOTP(secret, code[:3]+" "+code[3:], now, 0); !ok {
+		t.Fatal("code with a space refused")
+	}
+	for _, c := range []string{"", "abcdef", "1234567", "0000000000", code + "0", "+" + code[1:]} {
+		if _, ok := VerifyTOTP(secret, c, now, 0); ok && c != code {
+			t.Fatalf("junk %q accepted", c)
+		}
+	}
+	// Drift window: one step either side, never two.
+	for d, want := range map[int64]bool{-2: false, -1: true, 0: true, 1: true, 2: false} {
+		c, _ := TOTPCode(secret, TOTPStep(now)+d)
+		if _, ok := VerifyTOTP(secret, c, now, 0); ok != want {
+			t.Errorf("step %+d: got %v want %v", d, ok, want)
+		}
+	}
+	// A used step blocks it and every earlier one.
+	next, _ := TOTPCode(secret, TOTPStep(now)+1)
+	if _, ok := VerifyTOTP(secret, prev, now, TOTPStep(now)+1); ok {
+		t.Fatal("older code accepted after a newer one")
+	}
+	if _, ok := VerifyTOTP(secret, next, now, TOTPStep(now)+1); ok {
+		t.Fatal("used code accepted")
+	}
+	// A broken secret never verifies.
+	if _, ok := VerifyTOTP("not base32!", "000000", now, 0); ok {
+		t.Fatal("bad secret verified")
+	}
 }
