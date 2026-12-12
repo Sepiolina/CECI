@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, enc, type Cert, type PKIInfo, type PrincipalInfo, type EnrollToken } from '../lib/api';
+  import { api, enc, nextCursor, type Cert, type PKIInfo, type PrincipalInfo, type EnrollToken } from '../lib/api';
   import { link, navigate, query, route, setQuery } from '../lib/router.svelte';
   import { can, toast, toastError } from '../lib/state.svelte';
   import { copy } from '../lib/util';
@@ -22,10 +22,28 @@
   let preset = $state<{ service?: string; profile?: string }>({});
   const admin = $derived(can('admin'));
 
+  // Certificates arrive in pages (RFC-005 section 9.4): fleets have thousands.
+  const pageSize = 500;
+  let next = $state('');
+  let loadingMore = $state(false);
+  async function loadMore() {
+    loadingMore = true;
+    try {
+      const l = await api.get<Cert[]>(`/v1/certs?limit=${pageSize}&cursor=${encodeURIComponent(next)}`);
+      list = [...list, ...l];
+      next = nextCursor(l);
+    } catch (e) {
+      toastError(e);
+    } finally {
+      loadingMore = false;
+    }
+  }
+
   async function load() {
     try {
-      const [l, p] = await Promise.all([api.get<Cert[]>('/v1/certs'), api.get<PKIInfo>('/v1/pki')]);
+      const [l, p] = await Promise.all([api.get<Cert[]>(`/v1/certs?limit=${pageSize}`), api.get<PKIInfo>('/v1/pki')]);
       list = l;
+      next = nextCursor(l);
       pki = p;
       if (admin) {
         const [pr, tk] = await Promise.all([api.get<PrincipalInfo[]>('/v1/principals').catch(() => []), api.get<EnrollToken[]>('/v1/enroll-tokens').catch(() => [])]);
@@ -234,6 +252,12 @@
       </tbody>
     </table>
   </div>
+  {#if next}
+    <div class="row" style="margin-top:10px">
+      <span class="faint small">Showing the first {list.length} certificates; the counts above cover these only.</span>
+      <button class="btn sm right" onclick={loadMore} disabled={loadingMore}>Load more</button>
+    </div>
+  {/if}
 </div>
 
 {#if modal === 'issue'}

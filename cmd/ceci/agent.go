@@ -49,6 +49,7 @@ func cmdAgent(args []string) error {
 		return nil
 	}
 	a := agent.New(cfg, app.NewLogger(*level))
+	a.Version = version
 	if *once {
 		return a.Once(context.Background())
 	}

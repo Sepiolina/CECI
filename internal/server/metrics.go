@@ -253,6 +253,7 @@ func (s *Server) writeMetrics(r *http.Request, w *metricWriter) {
 		}
 	}
 	s.writeLicenseMetrics(w)
+	s.writeHostMetrics(w)
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	w.head("go_goroutines", "gauge", "Goroutines.")

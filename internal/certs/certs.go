@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -274,6 +275,102 @@ func (m *Manager) List(ctx context.Context, f ListFilter) ([]*Cert, error) {
 	return out, rows.Err()
 }
 
+// PageFilter is a page of List (GET /v1/certs with limit, cursor or sort).
+type PageFilter struct {
+	ListFilter
+	Sort   string // "" or "not_after": CA certificates last, soonest expiry first (as List); "name"
+	Cursor string
+	Limit  int
+	// Allow, when set, keeps only the certificates it returns true for (the
+	// caller's permissions), so pages stay full.
+	Allow func(*Cert) bool
+}
+
+type certCursor struct {
+	S  string `json:"s"`
+	CA bool   `json:"ca,omitempty"`
+	NA int64  `json:"na,omitempty"`
+	N  string `json:"n,omitempty"`
+	I  int64  `json:"i"`
+}
+
+// Page lists certificates with keyset paging; next is "" on the last page.
+func (m *Manager) Page(ctx context.Context, f PageFilter) (out []*Cert, next string, err error) {
+	if f.Sort == "" {
+		f.Sort = "not_after"
+	}
+	if f.Sort != "not_after" && f.Sort != "name" {
+		return nil, "", errf(400, "sort must be not_after or name")
+	}
+	if f.Limit == 0 {
+		f.Limit = 100
+	}
+	if f.Limit < 1 || f.Limit > 500 {
+		return nil, "", errf(400, "limit must be between 1 and 500")
+	}
+	q := "SELECT " + certCols + certFrom + " WHERE 1=1"
+	var args []any
+	if f.Source != "" {
+		q += " AND c.source = ?"
+		args = append(args, f.Source)
+	}
+	if f.Query != "" {
+		q += " AND (c.name LIKE ? OR c.info LIKE ? OR COALESCE(p.name,'') LIKE ?)"
+		like := "%" + f.Query + "%"
+		args = append(args, like, like, like)
+	}
+	if f.Cursor != "" {
+		var c certCursor
+		b, err := base64.RawURLEncoding.DecodeString(f.Cursor)
+		if err != nil || json.Unmarshal(b, &c) != nil || c.I <= 0 || c.S != f.Sort {
+			return nil, "", errf(400, "cursor is not one this server returned for sort=%s", f.Sort)
+		}
+		if f.Sort == "name" {
+			q += " AND (c.name, c.id) > (?, ?)"
+			args = append(args, c.N, c.I)
+		} else {
+			q += " AND (c.source = 'ca', c.not_after, c.id) > (?, ?, ?)"
+			args = append(args, c.CA, c.NA, c.I)
+		}
+	}
+	if f.Sort == "name" {
+		q += " ORDER BY c.name, c.id"
+	} else {
+		q += " ORDER BY c.source = 'ca', c.not_after, c.id"
+	}
+	rows, err := m.st.R.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, "", err
+	}
+	defer rows.Close()
+	out = []*Cert{}
+	more := false
+	for rows.Next() {
+		c, err := scanCert(rows)
+		if err != nil {
+			return nil, "", err
+		}
+		if (f.Status != "" && c.Status != f.Status) || (f.Allow != nil && !f.Allow(c)) {
+			continue
+		}
+		if len(out) == f.Limit {
+			more = true
+			break
+		}
+		c.CertPEM, c.ChainPEM = "", ""
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	if more {
+		last := out[len(out)-1]
+		b, _ := json.Marshal(certCursor{S: f.Sort, CA: last.Source == "ca", NA: last.NotAfter, N: last.Name, I: last.ID})
+		next = base64.RawURLEncoding.EncodeToString(b)
+	}
+	return out, next, nil
+}
+
 // ---- keys ----
 
 func keyAAD(name string) []byte { return []byte("certkey/" + name) }
@@ -390,6 +487,11 @@ func (m *Manager) replaceLeaf(ctx context.Context, tx *store.Tx, c *Cert, leaf *
 		q += ", key_enc = NULL, dek = NULL"
 	}
 	if _, err := tx.ExecContext(ctx, q+" WHERE id = ?", append(args, c.ID)...); err != nil {
+		return err
+	}
+	// A fleet host keeps its identity across renewals (RFC-005 section 9).
+	if _, err := tx.ExecContext(ctx, "UPDATE hosts SET serial = ?, not_after = ? WHERE cert_id = ? AND revoked_at IS NULL",
+		pki.SerialHex(leaf.SerialNumber), leaf.NotAfter.UnixMilli(), c.ID); err != nil {
 		return err
 	}
 	if track {
