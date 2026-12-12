@@ -16,7 +16,7 @@ let onUnauthorized: () => void = () => {};
 // Paths that belong to a project. The UI calls them without a project
 // (`/v1/envs/prod/...`) and the client adds the current one.
 let project = 'default';
-const projectPaths = ['/v1/envs', '/v1/configs', '/v1/compare', '/v1/collections', '/v1/events', '/v1/changes', '/v1/signing'];
+const projectPaths = ['/v1/envs', '/v1/configs', '/v1/compare', '/v1/collections', '/v1/events', '/v1/changes', '/v1/signing', '/v1/hosts', '/v1/fleet-tokens'];
 
 export function setApiProject(name: string) {
   project = name;
@@ -139,6 +139,12 @@ export type CertBinding = { id: number; cert_id: number; kind: string; dir: stri
 export type CertDetail = Cert & { binding_list: CertBinding[]; binding_files: string[] };
 export type DownloadLink = { path: string; expires_at: number };
 export type EnrollToken = { id: string; service: string; cert_name: string; params: CertParams; allow_cidr: string; expires_at: number; used_at: number | null; used_ip: string; created_by: string; created_at: number };
+export type HostStatus = 'ok' | 'renew-due' | 'expired' | 'stale' | 'revoked';
+export type Host = { id: number; project: string; service: string; fleet_token?: string; hostname: string; os: string; arch: string; agent_version: string; serial: string; not_after: number; last_ip: string; last_seen_at: number | null; check_every_s: number; uptime_s: number; labels: Record<string, string>; enrolled_at: number; revoked_at: number | null; revoke_reason?: string; status: HostStatus };
+export type HostPage = { hosts: Host[]; next_cursor: string; counts?: Record<HostStatus, number> };
+export type FleetToken = { id: string; name: string; project: string; service: string; env: string; cert_profile: string; allow_cidrs: string[]; max_uses: number; uses: number; expires_at: number; revoked_at: number | null; created_by: string; created_at: number; status: 'active' | 'used-up' | 'expired' | 'revoked' };
+export type FleetTokenCreated = { token: string; info: FleetToken; server: string; ca_fingerprint: string; commands: { linux: string; windows: string } };
+export type HostFilter = { q?: string; ip?: string; serial?: string; expires_before?: string; seen_before?: string; state?: string };
 export type PKIInfo = { ca: { root: CertInfo; intermediate: CertInfo; fingerprint: string }; service_url: string; mtls_listen: string; client_auth: string; allowed_dirs: string[]; allow_hooks: boolean; default_ttl: string; server_cert?: { names: string[]; not_after: number; serial: string } };
 export type Webhook = { url: string; format: 'json' | 'slack' | 'discord' | 'ntfy' };
 export type NotifySettings = { expiry_days: number[]; webhooks: Webhook[] };

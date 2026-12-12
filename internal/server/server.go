@@ -83,6 +83,9 @@ func New(d Deps) (*Server, error) {
 	s.keys = tokens.NewKeys(d.Store, d.Keyring, d.Audit, d.Config.Auth.JWT.RotateEvery.D())
 	s.keys.SetTrustSink(s)
 	s.hosts = fleet.New(d.Store, d.Audit, d.Log)
+	if d.Certs != nil {
+		s.hosts.UseCerts(d.Certs, s.licenseStatus)
+	}
 	s.release = attest.New(d.Store, d.Keyring, d.Audit)
 	s.release.SetTrustSink(s)
 	if d.Certs != nil {
@@ -249,6 +252,7 @@ func (s *Server) Handler() http.Handler {
 				r.Delete("/", s.handleDeleteProject)
 				s.projectRoutes(r)
 				s.signingRoutes(r) // explicit projects only: no legacy alias
+				s.fleetRoutes(r)
 			})
 			// Legacy paths without a project refer to the "default" project.
 			r.Group(func(r chi.Router) {

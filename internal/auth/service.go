@@ -229,6 +229,13 @@ func (s *Service) checkRate(key string) bool {
 	return len(keep) < 10
 }
 
+// Allowed reports whether key (e.g. "fleet-ip:10.0.0.1") has had fewer
+// than 10 failures in 15 minutes: the login limiter, for other endpoints.
+func (s *Service) Allowed(key string) bool { return s.checkRate(key) }
+
+// Failed records a failure for key.
+func (s *Service) Failed(key string) { s.fail(key) }
+
 func (s *Service) fail(key string) {
 	s.fmu.Lock()
 	s.failures[key] = append(s.failures[key], time.Now())

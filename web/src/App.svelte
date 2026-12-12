@@ -16,6 +16,7 @@
   import Configs from './routes/Configs.svelte';
   import Approvals from './routes/Approvals.svelte';
   import Signing from './routes/Signing.svelte';
+  import Fleet from './routes/Fleet.svelte';
   import TwoFactor from './lib/components/TwoFactor.svelte';
   import ConfigEdit from './routes/ConfigEdit.svelte';
   import Compare from './routes/Compare.svelte';
@@ -124,6 +125,7 @@
     { href: '/collections', label: 'Key-value data', icon: 'db' },
     { href: '/approvals', label: 'Approvals', icon: 'check' },
     { href: '/signing', label: 'Code signing', icon: 'key' },
+    { href: '/fleet', label: 'Fleet', icon: 'server' },
   ];
   const globalNav = $derived([
     { href: '/certificates', label: 'Certificates', icon: 'cert', show: true },
@@ -225,6 +227,8 @@
           <Approvals />
         {:else if match('/signing', p)}
           <Signing />
+        {:else if match('/fleet', p)}
+          <Fleet />
         {:else if match('/compare', p)}
           <Compare />
         {:else if match('/collections/:env/:name', p)}

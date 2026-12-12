@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -109,6 +110,11 @@ type Params struct {
 	TTL        string   `json:"ttl,omitempty"`
 	KeyType    string   `json:"key_type,omitempty"`
 	Enrolled   bool     `json:"enrolled,omitempty"` // the key lives on the service host
+	// Fleet hosts (RFC-005 section 9.1): ceci://host/<id> is added as a SAN
+	// and to the capabilities, with the token's project and environment.
+	Host        string `json:"host,omitempty"`
+	HostProject string `json:"host_project,omitempty"`
+	HostEnv     string `json:"host_env,omitempty"`
 }
 
 // Cert is the API view of a stored certificate.
@@ -820,6 +826,13 @@ func (m *Manager) buildRequest(ctx context.Context, p Params) (pki.Request, erro
 		return pki.Request{}, errf(400, "%v", err)
 	}
 	req := pki.Request{CommonName: p.CommonName, DNS: dns, IPs: ips, Profile: prof.Base, TTL: ttl, ShortLived: prof.ShortLived}
+	if p.Host != "" {
+		u, err := url.Parse(p.Host)
+		if err != nil || u.Scheme != "ceci" || u.Host != "host" {
+			return pki.Request{}, errf(400, "invalid host identity %q", p.Host)
+		}
+		req.URIs = append(req.URIs, u)
+	}
 	if p.Service != "" {
 		req.URIs = append(req.URIs, pki.ServiceURI(p.Service))
 		if req.CommonName == "" && (prof.Base == pki.ProfileClient || len(dns) == 0) {
@@ -842,6 +855,15 @@ func (m *Manager) buildRequest(ctx context.Context, p Params) (pki.Request, erro
 		caps, err := m.capabilities(ctx, p.Service)
 		if err != nil {
 			return pki.Request{}, err
+		}
+		if p.Host != "" {
+			if caps.Project != p.HostProject {
+				caps.Environment = ""
+			}
+			caps.Host, caps.Project = p.Host, p.HostProject
+			if p.HostEnv != "" {
+				caps.Environment = p.HostEnv
+			}
 		}
 		if _, err := caps.Extension(); err != nil {
 			return pki.Request{}, errf(400, "the capabilities of %s do not fit in a certificate: %v", p.Service, err)
@@ -1209,29 +1231,94 @@ func (m *Manager) Revoke(ctx context.Context, ev audit.Event, ref, reason string
 }
 
 func (m *Manager) revokeTx(ctx context.Context, tx *store.Tx, c *Cert, reason string) error {
+	return m.revokeManyTx(ctx, tx, []*Cert{c}, reason)
+}
+
+// revokeManyTx revokes certificates in one transaction: their rows, their
+// serials (one cert.revoked each), the fleet hosts they identify (one
+// host.revoked each), and one crl.updated per CRL that changes.
+func (m *Manager) revokeManyTx(ctx context.Context, tx *store.Tx, cs []*Cert, reason string) error {
 	now := store.Now()
-	if _, err := tx.ExecContext(ctx, "UPDATE certificates SET revoked_at = ?, revoke_reason = ?, auto_renew = 0, updated_at = ? WHERE id = ?",
-		now, reason, now, c.ID); err != nil {
-		return err
+	ids := make([]int64, 0, len(cs))
+	subs := map[int64]string{}
+	for _, c := range cs {
+		if _, err := tx.ExecContext(ctx, "UPDATE certificates SET revoked_at = ?, revoke_reason = ?, auto_renew = 0, updated_at = ? WHERE id = ?",
+			now, reason, now, c.ID); err != nil {
+			return err
+		}
+		if err := m.markHostsTx(ctx, tx, "cert_id", c.ID, reason, now); err != nil {
+			return err
+		}
+		ids = append(ids, c.ID)
+		if c.Params.Service != "" {
+			subs[c.ID] = pki.ServiceURI(c.Params.Service).String()
+		}
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT serial, issuer_fp, purpose FROM cert_serials WHERE cert_id = ? AND revoked_at IS NULL", c.ID)
+	return m.revokeSerialsTx(ctx, tx, ids, subs, reason, now)
+}
+
+// markHostsTx marks the active hosts where col = v revoked and emits
+// host.revoked for each (RFC-005 section 8.2).
+func (m *Manager) markHostsTx(ctx context.Context, tx *store.Tx, col string, v int64, reason string, now int64) error {
+	rows, err := tx.QueryContext(ctx, `UPDATE hosts SET revoked_at = ?, revoke_reason = ? WHERE `+col+` = ? AND revoked_at IS NULL
+		RETURNING id, serial, cert_id, (SELECT name FROM projects WHERE id = hosts.project_id)`, now, reason, v)
 	if err != nil {
 		return err
 	}
-	type rev struct{ serial, issuer, purpose string }
-	var revs []rev
+	type host struct {
+		id     int64
+		serial string
+		cert   sql.NullInt64
+		proj   string
+	}
+	var hs []host
 	for rows.Next() {
-		var r rev
-		if err := rows.Scan(&r.serial, &r.issuer, &r.purpose); err != nil {
+		var h host
+		if err := rows.Scan(&h.id, &h.serial, &h.cert, &h.proj); err != nil {
 			rows.Close()
 			return err
 		}
-		revs = append(revs, r)
+		hs = append(hs, h)
 	}
 	rows.Close()
-	if _, err := tx.ExecContext(ctx, "UPDATE cert_serials SET revoked_at = ?, reason = ? WHERE cert_id = ? AND revoked_at IS NULL",
-		now, reason, c.ID); err != nil {
+	if err := rows.Err(); err != nil {
 		return err
+	}
+	at := time.UnixMilli(now).UTC().Format(time.RFC3339)
+	for _, h := range hs {
+		if err := trust.Emit(ctx, m.trust, tx, trust.HostRevoked, map[string]any{"host": pki.HostURI(h.id).String(), "host_id": h.id,
+			"project": h.proj, "serial": h.serial, "reason": reason, "at": at}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// revokeSerialsTx revokes every active serial of the certificates ids.
+func (m *Manager) revokeSerialsTx(ctx context.Context, tx *store.Tx, ids []int64, subs map[int64]string, reason string, now int64) error {
+	type rev struct {
+		serial, issuer, purpose string
+		cert                    int64
+	}
+	var revs []rev
+	for _, id := range ids {
+		rows, err := tx.QueryContext(ctx, `UPDATE cert_serials SET revoked_at = ?, reason = ? WHERE cert_id = ? AND revoked_at IS NULL
+			RETURNING serial, issuer_fp, purpose`, now, reason, id)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			r := rev{cert: id}
+			if err := rows.Scan(&r.serial, &r.issuer, &r.purpose); err != nil {
+				rows.Close()
+				return err
+			}
+			revs = append(revs, r)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
 	}
 	// Trust events: one per serial, then one per CRL that changes.
 	at := time.UnixMilli(now).UTC().Format(time.RFC3339)
@@ -1239,8 +1326,8 @@ func (m *Manager) revokeTx(ctx context.Context, tx *store.Tx, c *Cert, reason st
 	for _, r := range revs {
 		kid := kidOf(r.issuer)
 		data := map[string]any{"serial": r.serial, "issuer_kid": kid, "purpose": r.purpose, "reason": reason, "at": at}
-		if c.Params.Service != "" {
-			data["sub"] = pki.ServiceURI(c.Params.Service).String()
+		if sub := subs[r.cert]; sub != "" {
+			data["sub"] = sub
 		}
 		if err := trust.Emit(ctx, m.trust, tx, trust.CertRevoked, data); err != nil {
 			return err
@@ -1257,6 +1344,9 @@ func (m *Manager) revokeTx(ctx context.Context, tx *store.Tx, c *Cert, reason st
 		if err := trust.Emit(ctx, m.trust, tx, trust.CRLUpdated, data); err != nil {
 			return err
 		}
+	}
+	if len(revs) == 0 {
+		return nil
 	}
 	tx.AfterCommit(func() {
 		m.mu.Lock()

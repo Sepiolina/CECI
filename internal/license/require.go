@@ -10,6 +10,8 @@ const (
 	ProblemMissing = "urn:ceci:problem:license-missing"
 	ProblemExpired = "urn:ceci:problem:license-expired"
 	ProblemFeature = "urn:ceci:problem:license-feature"
+	// ProblemSeatLimit: a new fleet host would exceed limits.max_agents.
+	ProblemSeatLimit = "urn:ceci:problem:seat-limit"
 )
 
 // Denial is why a licensed feature is refused. It becomes a 402 problem.
@@ -20,6 +22,8 @@ type Denial struct {
 	State     State
 	LicenseID string
 	ExpiredAt int64 // unix ms, for license-expired
+	Limit     int64 // seat-limit: max_agents
+	Used      int64 // seat-limit: hosts not revoked
 }
 
 func (d *Denial) Error() string { return d.Detail }
@@ -30,6 +34,9 @@ func (d *Denial) Problem() map[string]any {
 		"feature": d.Feature, "license_state": string(d.State)}
 	if d.LicenseID != "" {
 		p["license_id"] = d.LicenseID
+	}
+	if d.Type == ProblemSeatLimit {
+		p["limit"], p["used"] = d.Limit, d.Used
 	}
 	if d.ExpiredAt != 0 {
 		p["expired_at"] = time.UnixMilli(d.ExpiredAt).UTC().Format(time.RFC3339)
@@ -72,4 +79,16 @@ func Deny(st Status, feature string) *Denial {
 		d.Detail = fmt.Sprintf("%s needs a license; this CECI has none.%s", feature, upload)
 	}
 	return d
+}
+
+// SeatLimit returns the denial for a new fleet host when used seats have
+// reached the license's max_agents (0 = unlimited), or nil (RFC-005 5.5).
+func SeatLimit(st Status, used int64) *Denial {
+	if st.MaxAgents <= 0 || used < st.MaxAgents {
+		return nil
+	}
+	return &Denial{Type: ProblemSeatLimit, Feature: "feature:fleet", State: st.State, LicenseID: st.LicenseID,
+		Limit: st.MaxAgents, Used: used,
+		Detail: fmt.Sprintf("New fleet hosts are paused: license %s allows %d hosts and %d are enrolled. Revoke hosts that are gone, "+
+			"or upload a license with more seats. Enrolled hosts are not affected.", st.LicenseID, st.MaxAgents, used)}
 }

@@ -12,6 +12,7 @@ import (
 	"ceci/internal/auth"
 	"ceci/internal/certs"
 	"ceci/internal/config"
+	"ceci/internal/fleet"
 	"ceci/internal/store"
 )
 
@@ -495,9 +496,20 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Token string `json:"token"`
 		CSR   string `json:"csr"`
+		// Fleet tokens only (RFC-005 section 9.1); ignored for ceci_enr_.
+		Hostname     string `json:"hostname"`
+		MachineHash  string `json:"machine_hash"`
+		OS           string `json:"os"`
+		Arch         string `json:"arch"`
+		AgentVersion string `json:"agent_version"`
 	}
 	if err := decode(r, &body); err != nil {
 		s.fail(w, r, err)
+		return
+	}
+	if isFleetToken(body.Token) {
+		s.handleFleetEnroll(w, r, fleet.EnrollInput{Token: body.Token, CSR: body.CSR, Hostname: body.Hostname,
+			MachineHash: body.MachineHash, OS: body.OS, Arch: body.Arch, AgentVersion: body.AgentVersion})
 		return
 	}
 	res, err := s.certs.Enroll(r.Context(), s.ev(r, "", "", ""), body.Token, body.CSR)
