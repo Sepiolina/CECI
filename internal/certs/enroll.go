@@ -282,7 +282,7 @@ func (m *Manager) RenewWithCSR(ctx context.Context, ev audit.Event, presented *x
 	}
 	serial := pki.SerialHex(presented.SerialNumber)
 	var certID sql.NullInt64
-	if err := m.st.R.QueryRowContext(ctx, "SELECT cert_id FROM cert_serials WHERE serial = ? AND revoked_at IS NULL", serial).Scan(&certID); err != nil || !certID.Valid {
+	if err := m.st.R.QueryRowContext(ctx, "SELECT cert_id FROM cert_serials WHERE serial = ? AND revoked_at IS NULL AND purpose = 'mtls'", serial).Scan(&certID); err != nil || !certID.Valid {
 		return nil, errf(403, "the presented certificate is unknown or revoked")
 	}
 	c, err := m.Get(ctx, fmt.Sprint(certID.Int64))

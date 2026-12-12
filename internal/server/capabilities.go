@@ -60,12 +60,22 @@ func capabilitiesOf(p *auth.Principal, lic license.Status) *pki.Capabilities {
 				c.Entitlements = append(c.Entitlements, f)
 			}
 		}
+	}
+	c.License = licenseClaimOf(lic)
+	return c
+}
+
+// licenseClaimOf is the license as the capabilities extension records it:
+// nil unless a license is loaded and active, in grace or expired.
+func licenseClaimOf(lic license.Status) *pki.LicenseClaim {
+	switch lic.State {
+	case license.Active, license.Grace, license.Expired:
 		if lic.LicenseID != "" {
-			c.License = &pki.LicenseClaim{ID: lic.LicenseID, State: string(lic.State),
+			return &pki.LicenseClaim{ID: lic.LicenseID, State: string(lic.State),
 				NotAfter: time.UnixMilli(lic.NotAfter), GraceUntil: time.UnixMilli(lic.GraceEnd)}
 		}
 	}
-	return c
+	return nil
 }
 
 // commonPlace returns the project (and environment) that every scope is

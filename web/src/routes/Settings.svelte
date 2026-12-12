@@ -517,6 +517,7 @@
           <option value="admin">admin</option>
           {#if session.me?.can.owner && svc.kind === 'user'}<option value="owner">owner</option>{/if}
           <option value="auditor">auditor (audit log only)</option>
+          <option value="signer">signer (code signing only)</option>
         </select>
       </label>
       <label class="field">Scope

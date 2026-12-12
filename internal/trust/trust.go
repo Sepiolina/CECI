@@ -17,6 +17,7 @@ const (
 	CARotated         = "ca.rotated"
 	PrincipalDisabled = "principal.disabled"
 	LicenseState      = "license.state"
+	ArtifactRevoked   = "artifact.revoked"
 )
 
 // Sink records an event in tx. It is delivered to live streams only if tx

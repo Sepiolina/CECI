@@ -38,12 +38,13 @@ Usage:
   ceci restore  [--config FILE] [--yes] BACKUP.db                 replace the database with a backup (CECI stopped)
   ceci agent    [--config agent.yaml] [--once]                    keep this host's certificates up to date (--example for a settings file)
   ceci health   [--config FILE]                                   exit 0 when the CECI on this machine is ready (Docker HEALTHCHECK)
-  ceci ca       show|rotate-intermediate [--config FILE]          internal certificate authority
+  ceci ca       show|rotate-intermediate|rotate-codesign [--config FILE]  internal certificate authority
   ceci license  show|apply FILE|verify FILE|reset-clock           the signed license file (see ceci license help)
 
 Service-side commands (talk to a CECI server):
   ceci enroll   --server URL --token T --ca-fingerprint FP --out DIR    get a certificate for a key made here
   ceci renew    --server URL --dir DIR                                  renew that certificate over mTLS
+  ceci sign-cert --project P [--ttl 1h] [--out DIR]                     short-lived code-signing certificate for a key made here
   ceci run      [--project P] [--env E] [--config NAME]... [--cert NAME] -- CMD  run CMD with configs and certs injected
 
   ceci version
@@ -87,6 +88,8 @@ func main() {
 		err = cmdEnroll(args)
 	case "renew":
 		err = cmdRenew(args)
+	case "sign-cert":
+		err = cmdSignCert(args)
 	case "run":
 		err = cmdRun(args)
 	case "version", "--version", "-v":

@@ -193,6 +193,8 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/pki/chain.pem", s.handlePKIFile("chain"))
 	r.Get("/pki/crl.pem", s.handlePKIFile("crl"))
 	r.Get("/pki/crl/{file}", s.handleIssuerCRL)
+	r.Get("/pki/codesign-ca.pem", s.handleCodesignFile("ca"))
+	r.Get("/pki/codesign-crl.pem", s.handleCodesignFile("crl"))
 	r.Get("/.well-known/jwks.json", s.handleJWKS)
 
 	r.Route("/v1", func(r chi.Router) {
@@ -231,6 +233,7 @@ func (s *Server) Handler() http.Handler {
 				r.Patch("/", s.handleUpdateProject)
 				r.Delete("/", s.handleDeleteProject)
 				s.projectRoutes(r)
+				s.signingRoutes(r) // explicit projects only: no legacy alias
 			})
 			// Legacy paths without a project refer to the "default" project.
 			r.Group(func(r chi.Router) {
@@ -254,6 +257,7 @@ func (s *Server) Handler() http.Handler {
 
 			r.Get("/pki", s.handlePKIInfo)
 			r.Post("/pki/rotate-intermediate", s.handleRotateIntermediate)
+			r.Post("/pki/rotate-codesign", s.handleRotateCodesign)
 			r.Post("/pki/renew", s.handleRenewCSR)
 			r.Get("/cert-profiles", s.handleListCertProfiles)
 			r.Get("/certs", s.handleListCerts)
