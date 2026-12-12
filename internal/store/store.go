@@ -79,23 +79,58 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	type mig struct {
+		name string
+		n    int
+	}
+	var todo []mig
+	latest := 0
 	for _, e := range entries {
 		n, err := strconv.Atoi(strings.SplitN(e.Name(), "_", 2)[0])
 		if err != nil {
 			return fmt.Errorf("bad migration name %s", e.Name())
 		}
-		if n <= current {
-			continue
+		latest = max(latest, n)
+		if n > current {
+			todo = append(todo, mig{e.Name(), n})
 		}
-		body, err := migrations.ReadFile("migrations/" + e.Name())
+	}
+	// A database written by a newer CECI has tables and columns this binary
+	// does not know about. Opening it would silently ignore them (and a later
+	// upgrade would skip their migrations), so refuse before touching it.
+	if current > latest {
+		return &NewerSchemaError{Database: current, Binary: latest}
+	}
+	for _, m := range todo {
+		body, err := migrations.ReadFile("migrations/" + m.name)
 		if err != nil {
 			return err
 		}
-		if err := s.applyMigration(ctx, e.Name(), n, string(body)); err != nil {
+		if err := s.applyMigration(ctx, m.name, m.n, string(body)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// NewerSchemaError: the database was written by a newer CECI than this binary.
+type NewerSchemaError struct{ Database, Binary int }
+
+func (e *NewerSchemaError) Error() string {
+	return fmt.Sprintf("the database schema is version %d but this CECI only knows up to version %d: "+
+		"it was used by a newer CECI. Run that version again, or restore a backup made with this version", e.Database, e.Binary)
+}
+
+// SchemaVersion is the highest migration built into this binary.
+func SchemaVersion() int {
+	entries, _ := fs.ReadDir(migrations, "migrations")
+	v := 0
+	for _, e := range entries {
+		if n, err := strconv.Atoi(strings.SplitN(e.Name(), "_", 2)[0]); err == nil {
+			v = max(v, n)
+		}
+	}
+	return v
 }
 
 // applyMigration runs one migration with foreign keys off, as SQLite

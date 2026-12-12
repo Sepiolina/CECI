@@ -1,4 +1,4 @@
-import { api, setApiProject, setCsrf, type Env, type Me, type Project } from './api';
+import { api, setApiProject, setCsrf, type Env, type LicenseResponse, type LicenseStatus, type Me, type Project } from './api';
 import { setRouteProject } from './router.svelte';
 
 // ---- session ----
@@ -20,6 +20,22 @@ export async function loadMe() {
 }
 
 export const can = (perm: string) => !!session.me?.can[perm];
+
+// ---- license (for the banner and Settings → License) ----
+export const license = $state<{ status: LicenseStatus | null; message: string }>({ status: null, message: '' });
+
+export async function loadLicense() {
+  try {
+    setLicense(await api.get<LicenseResponse>('/v1/license'));
+  } catch {
+    /* the banner is optional */
+  }
+}
+
+export function setLicense(r: LicenseResponse | null) {
+  license.status = r?.license ?? null;
+  license.message = r?.message ?? '';
+}
 
 // ---- projects ----
 export const projects = $state<{ list: Project[]; current: string; loaded: boolean }>({

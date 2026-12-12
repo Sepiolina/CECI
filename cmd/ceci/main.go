@@ -39,6 +39,7 @@ Usage:
   ceci agent    [--config agent.yaml] [--once]                    keep this host's certificates up to date (--example for a settings file)
   ceci health   [--config FILE]                                   exit 0 when the CECI on this machine is ready (Docker HEALTHCHECK)
   ceci ca       show|rotate-intermediate [--config FILE]          internal certificate authority
+  ceci license  show|apply FILE|verify FILE|reset-clock           the signed license file (see ceci license help)
 
 Service-side commands (talk to a CECI server):
   ceci enroll   --server URL --token T --ca-fingerprint FP --out DIR    get a certificate for a key made here
@@ -76,6 +77,8 @@ func main() {
 		err = cmdHealth(args)
 	case "ca":
 		err = cmdCA(args)
+	case "license":
+		err = cmdLicense(args)
 	case "doctor", "check":
 		err = cmdDoctor(args)
 	case "service":

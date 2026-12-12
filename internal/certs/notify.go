@@ -99,10 +99,12 @@ func (m *Manager) SetNotifySettings(ctx context.Context, ev audit.Event, s Notif
 	})
 }
 
-// Notice is one message about a certificate.
+// Notice is one message about a certificate, or about the license
+// (then Cert is empty and License is set).
 type Notice struct {
-	Event    string `json:"event"` // cert.expiring | cert.expired | test
-	Cert     string `json:"certificate"`
+	Event    string `json:"event"` // cert.expiring | cert.expired | test | license.warning | license.state
+	Cert     string `json:"certificate,omitempty"`
+	License  string `json:"license_id,omitempty"`
 	Status   string `json:"status"`
 	DaysLeft int    `json:"days_left"`
 	NotAfter string `json:"not_after"`
@@ -170,7 +172,11 @@ func (m *Manager) send(ctx context.Context, w config.Webhook, n Notice) error {
 	req.Header.Set("Content-Type", ctype)
 	req.Header.Set("User-Agent", "ceci")
 	if w.Format == "ntfy" {
-		req.Header.Set("Title", "CECI certificate "+n.Cert)
+		if n.License != "" {
+			req.Header.Set("Title", "CECI license "+n.License)
+		} else {
+			req.Header.Set("Title", "CECI certificate "+n.Cert)
+		}
 		req.Header.Set("Tags", "warning")
 		if n.DaysLeft <= 1 {
 			req.Header.Set("Priority", "high")
@@ -196,6 +202,15 @@ func (m *Manager) sendAll(ctx context.Context, s NotifySettings, n Notice) error
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// Notify sends n to every configured webhook. Without webhooks it does nothing.
+func (m *Manager) Notify(ctx context.Context, n Notice) error {
+	s := m.NotifySettings(ctx)
+	if len(s.Webhooks) == 0 {
+		return nil
+	}
+	return m.sendAll(ctx, s, n)
 }
 
 // TestNotify sends a test message to every configured webhook.

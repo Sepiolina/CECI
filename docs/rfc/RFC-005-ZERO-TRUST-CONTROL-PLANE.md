@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Draft**, for review. Decisions C3, C5, C7, C9, C10, C13 locked by Mai on 2026-12-11 (PR #6 review). No implementation yet. |
+| Status | Accepted; being implemented PR by PR (see [`M5-PROGRESS.md`](M5-PROGRESS.md)). Decisions C3, C5, C7, C9, C10, C13 locked by Mai on 2026-12-11 (PR #6 review). |
 | Baseline | `main` at `0bf4f47` (v0.1.0-rc1, milestone M4 complete) |
 | Covers | M5A license controller · M5B capability certs and scoped JWTs · M5C code-signing sub-CA · M5D fleet enrollment · M5E platform polish |
 | Companion | [`OID-REGISTRY.md`](OID-REGISTRY.md) (normative for every OID used here) |
@@ -112,8 +112,9 @@ CREATE UNIQUE INDEX licenses_one_active ON licenses(active) WHERE active = 1;
 ```
 
 Runtime state (computed, but persisted so restarts do not re-announce transitions) lives in `settings`:
-`license.state`, `license.state_since`, `license.clock_high_water` (section 5.4), `license.notice.<days>`
-(warnings already sent).
+`license.state`, `license.state_since`, `license.clock_high_water` (section 5.4), and
+`license.notice.<license_id>.<first 12 hex of the envelope SHA-256>.<days>` (warnings already sent; the hash
+makes a renewed file with the same `license_id` warn again before its own end; `grace.<n>` for day *n* of GRACE).
 
 ### 3.2 `0009_trust.sql` (M5B/M5C)
 
@@ -445,11 +446,14 @@ Migration path to hybrid (no flag day):
 | Field | Rule |
 |---|---|
 | `v` | MUST be `1`. Unknown fields: rejected (strict). New fields arrive with `v: 2`. |
-| times | RFC 3339 UTC strings; `issued_at ≤ not_before < not_after` |
+| `license_id` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` (it appears in settings keys and a metric label) |
+| `customer` | `name` required, at most 200 bytes; `id` optional, at most 200 bytes |
+| `notes` | optional, at most 1024 bytes |
+| times | RFC 3339 UTC strings ending in `Z`, at most millisecond precision; `issued_at ≤ not_before < not_after` |
 | `grace_period_days` | integer 0–30; the 14–30 days of the brief are a vendor policy, the format allows 0 |
 | `instance` | optional. When present it MUST equal `sha256:<fingerprint of this CECI's root CA>` (`certs.CAInfo().Fingerprint`). Binds a license to one installation without phoning home |
 | `limits` | non-negative integers; `0` or absent = unlimited. v1 defines `max_agents` only (section 12, C4) |
-| `features` | strings matching `^feature(:[a-z0-9_]+){1,3}$`, at most 128 |
+| `features` | strings matching `^feature(:[a-z0-9_]+){1,3}$`, at most 128, no duplicates |
 
 ### 4.5 Vendor trust set
 
@@ -459,6 +463,13 @@ Migration path to hybrid (no flag day):
   compiled-in keys** (community and self-built binaries). Official builds ignore it and say so in the log. This
   keeps official builds' rules unambiguous and lets anyone who builds from the MIT source see and change them.
 - Vendor key rotation: a build may pin several trust sets; a license verifies if it satisfies any one of them.
+  `vendor_keys.json` (and `license.trust_bundle`) is therefore one `ceci-trust/v1` object or a JSON array of them;
+  `[]` pins nothing. Every set must be for context `ceci-license-v1`.
+- *(As built in PR 3.)* This repository's `vendor_keys.json` is `[]`. To make an official build, run
+  `ceci-license keygen` offline and commit the public `vendor-keys.json` it writes as
+  `internal/license/vendor_keys.json`; `TestLoadTrust` then needs its expectation updated, on purpose.
+- A stored license is verified again at every start. If this build no longer trusts its key, or the license is
+  bound to another `instance`, CECI reports `UNLICENSED` with the reason.
 
 ### 4.6 Vendor tool
 
@@ -509,14 +520,23 @@ UNLICENSED ───────────────▶ NOT_YET_VALID ──
   webhook, sent once per threshold (`settings` `license.notice.<license_id>.<days>`, like `cert_notices`).
 - Replacing a license: the new envelope must verify; `active` moves in one transaction; the old row keeps
   `replaced_at`. A license with an **earlier** `not_after` than the active one needs `"force": true` and a
-  `reason` (audited), so an old file cannot be re-applied by mistake.
+  `reason` (audited), so an old file cannot be re-applied by mistake. So does a license that is still
+  `NOT_YET_VALID` while the active one is `ACTIVE` or `GRACE` (it would switch licensed features off until it
+  starts). A license that is already `EXPIRED` is refused. The same file twice answers 409.
+- Every refused upload is audited (`license.apply`, outcome `error`, with the reason); nothing is stored.
+- *(As built in PR 3.)* Warnings and state changes go to the certificate notification webhooks (Settings →
+  Notifications) with `event` `license.warning` / `license.state` and `license_id` instead of `certificate`. A
+  failed webhook is logged and audited (`license.notify`, outcome `error`) and not retried; the audit event is
+  the record. Day 0 of GRACE is announced by the state change, so the daily GRACE warning starts on day 1.
 
 ### 5.4 Clock rollback
 
 The controller keeps `license.clock_high_water = max(seen now)` (written at most every 10 minutes). If the wall
 clock is more than 1 hour behind it, evaluation uses the high-water mark, a `license.clock_skew` audit event is
-written once, and the UI shows the skew. Nothing is locked or deleted; it only stops a clock rollback from
-extending a license.
+written once per process start while the skew lasts, and the UI shows the skew. Nothing is locked or deleted;
+it only stops a clock rollback from extending a license. If the clock was wrongly set into the future, the
+high-water mark would keep a license looking older than it is: `ceci license reset-clock --reason R` (local CLI,
+audited as `license.clock_reset`) sets it back to the current time.
 
 ### 5.5 What each state allows (the degradation contract)
 
@@ -568,8 +588,11 @@ Other `type`s: `urn:ceci:problem:license-missing`, `…:license-feature` (featur
 | `DELETE /v1/license` | `owner` on `*`, `reason` required | back to `UNLICENSED` |
 | `GET /v1/license/history` | `audit` on `audit` | stored rows without envelopes |
 
-CLI: `ceci license apply FILE [--force --reason R]`, `ceci license show`, `ceci license verify FILE` (offline,
-no server). UI: **Settings → License** page; a banner in `App.svelte` for `GRACE`, `EXPIRED`, `NOT_YET_VALID` and
+CLI: `ceci license apply FILE [--force --reason R]`, `ceci license show [--json]`, `ceci license verify FILE
+[--keys vendor-keys.json]` (offline, no database), `ceci license reset-clock --reason R` (section 5.4). Like
+`ceci ca`, they work on the local data directory; a running server picks a change up within a minute.
+*(As built in PR 3.)* Until the trust stream (PR 4) exists, the banner polls `GET /v1/license` at sign-in and
+every 5 minutes. It shows nothing without a license. UI: **Settings → License** page; a banner in `App.svelte` for `GRACE`, `EXPIRED`, `NOT_YET_VALID` and
 30 days before expiry, driven by `/v1/license` and the `license.state` trust event.
 
 ### 5.8 Metrics

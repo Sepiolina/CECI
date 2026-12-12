@@ -402,6 +402,12 @@ POST   /v1/principals/{id}/tokens
 POST   /v1/services/{svc}/enrollment-tokens
 GET/POST/DELETE        /v1/rolebindings ...
 
+# License (M5, RFC-005 section 5)
+GET    /v1/license                          # state, dates, features; never the file itself (any signed-in principal)
+PUT    /v1/license                          # the signed file (raw or multipart "file"); ?force=1&reason=…  (admin on license)
+DELETE /v1/license?reason=…                 # back to UNLICENSED, the file stays in the history (owner)
+GET    /v1/license/history                  # (audit)
+
 # Audit & ops
 GET    /v1/audit                            # ?actor=&resource=&request_id=&since=
 GET    /v1/audit/verify
@@ -585,6 +591,7 @@ ceci init                     # create db, KEK, CA, first admin, server cert
 ceci serve [--config ceci.yaml]
 ceci admin create-user | reset-password | disable-local-login
 ceci ca show | rotate-intermediate
+ceci license show | apply FILE [--force --reason R] | verify FILE [--keys F] | reset-clock --reason R
 ceci enroll --server URL --token T --out DIR [--ca-fingerprint sha256:…]
 ceci renew  --server URL --dir DIR [--if-expiring 30d]
 ceci agent  --config agent.yaml           # renew certs + file sinks on remote hosts
@@ -660,6 +667,9 @@ notify:
 backup:
   schedule: "0 3 * * *"
   keep: 14
+
+license:
+  trust_bundle: ""               # vendor keys for license files; only read by builds without built-in keys
 ```
 
 Every key can also be set with an environment variable: `CECI_LISTEN`, `CECI_AUTH_OIDC_ISSUER`, …
@@ -749,6 +759,7 @@ ceci/
 | **Release wizard** ✅ | `cecipack`: wizard + `build`/`test` commands, plug-and-play `CECI.zip` for Windows/Linux with script, pm2, systemd or a Windows service, optional prefilled secrets, live self-test; `ceci doctor`; CI on Linux + Windows and tagged releases. |
 | **M3: access** ✅ | Per-environment network policies (allow/deny CIDRs, require mTLS), OIDC sign-in with PKCE, JIT users and group → role bindings, `local_login: false` with owner break-glass, RLS with CEL per action + test panel. Then: IP auto-map, four-eyes approval for config changes, TOTP with recovery codes. Still to do: CEL IP rules, OIDC as resource server. |
 | **M4: polish** ✅ | Scheduled backups (cron schedule, integrity-checked copies, keep N, status in UI/doctor/metrics) + `ceci restore`; `/metrics` (Prometheus text format, no client library); live updates over SSE (`?watch=1` per collection, `/events` per project, every event re-checked against roles, private rows, RLS and network policy); `ceci agent` (identity renewal, owned-certificate sync, reload hooks, systemd unit, Windows service). Then: GoReleaser (archives for 6 platforms, SHA256SUMS, multi-arch image on ghcr.io, one GitHub release with the cecipack zips) and a hardened image (distroless, non-root, `ceci health` HEALTHCHECK, `CECI_TLS_INTERNAL`/`CECI_TLS_HOSTS`). Still to do: text merge view, install script. |
+| **M5: zero-trust control plane** (in progress) | Planned in [`docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md`](docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md), tracked in [`docs/rfc/M5-PROGRESS.md`](docs/rfc/M5-PROGRESS.md). Done: OID registry and release guard, signed envelope (`internal/sigenv`, `ceci-license`), license controller (`internal/license`, `/v1/license`, `ceci license`, Settings → License, banner, metrics; nothing is gated yet). A database written by a newer CECI is now refused at start and by `ceci restore`. |
 | Later | ACME client for public certs, config references `${kv:…}`, KMS/TPM KEK, Litestream guide, custom roles. |
 
 ---

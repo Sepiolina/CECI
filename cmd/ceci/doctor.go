@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"ceci/internal/certs"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
+	"ceci/internal/store"
 )
 
 // cmdDoctor checks an installation and explains each problem in plain words.
@@ -220,8 +222,12 @@ func (d *doctor) checkDatabase(ctx context.Context, cfg *config.Config) {
 	a, err := app.Open(ctx, cfg, app.NewLogger("error"))
 	if err != nil {
 		hint := ""
-		if strings.Contains(err.Error(), "does not match") {
+		var newer *store.NewerSchemaError
+		switch {
+		case strings.Contains(err.Error(), "does not match"):
 			hint = "this master.key belongs to another database: use the key that was saved with this data folder"
+		case errors.As(err, &newer):
+			hint = "install the newer CECI again; going back a version needs a backup made by this version (ceci restore)"
 		}
 		d.fail("Database", err.Error(), hint)
 		return
@@ -250,6 +256,8 @@ func (d *doctor) checkDatabase(ctx context.Context, cfg *config.Config) {
 	} else {
 		d.ok("Encryption", "every stored value and private key is AES-256-GCM encrypted")
 	}
+
+	d.checkLicense(ctx, a)
 
 	if res, err := a.Audit.Verify(ctx); err != nil {
 		d.fail("Audit log", err.Error(), "")
@@ -418,5 +426,44 @@ func (d *doctor) checkBackups(ctx context.Context, cfg *config.Config, a *app.Ap
 	default:
 		d.ok("Backups", fmt.Sprintf("last %s ago, %s in %s, next %s", time.Since(time.UnixMilli(st.LastAt)).Round(time.Minute),
 			copies, st.Dir, time.UnixMilli(st.NextAt).Format("2006-01-02 15:04")))
+	}
+}
+
+// checkLicense reports the vendor keys and the license state. No license is
+// fine: everything except licensed M5 features works without one.
+func (d *doctor) checkLicense(ctx context.Context, a *app.App) {
+	var ca int
+	_ = a.Store.R.QueryRowContext(ctx, "SELECT COUNT(*) FROM certificates WHERE source = 'ca'").Scan(&ca)
+	if ca == 0 { // a.Certs would create the CA; the doctor only looks
+		d.info("License", "checked after the first start")
+		return
+	}
+	cm, err := a.Certs(ctx)
+	if err != nil {
+		d.warn("License", "cannot check: "+err.Error(), "")
+		return
+	}
+	lc, err := a.License(ctx, cm)
+	if err != nil {
+		d.fail("License", err.Error(), "fix license.trust_bundle in ceci.yaml, or remove it")
+		return
+	}
+	st := lc.Status()
+	keys := "no vendor keys"
+	if len(st.TrustedKeyIDs) > 0 {
+		keys = "vendor keys (" + st.TrustSource + "): " + strings.Join(st.TrustedKeyIDs, ", ")
+	}
+	switch {
+	case st.ClockSkew:
+		d.warn("License", string(st.State)+"; the system clock is behind the latest time CECI has seen",
+			"fix the clock; if it was wrongly set into the future before, run `ceci license reset-clock --reason ...`")
+	case st.State == "unlicensed" && st.Reason != "":
+		d.warn("License", st.Reason, "upload a license this build accepts (Settings → License)")
+	case st.State == "grace" || st.State == "expired" || (st.State == "active" && st.DaysLeft < 30):
+		d.warn("License", st.Text(), "")
+	case st.State == "unlicensed":
+		d.info("License", "none ("+keys+"); licensed M5 features are off, everything else works")
+	default:
+		d.ok("License", st.Text()+" "+keys)
 	}
 }
