@@ -387,7 +387,8 @@ POST   /v1/envs/{env}/kv/{coll}/_batch      # atomic list of ops
 # Certificates & PKI
 GET    /v1/certs                            # ?expiring_within=30d&source=imported|issued
 POST   /v1/certs/import                     # multipart: pem/pfx (+password)
-POST   /v1/certs/issue                      # {name, profile, sans[], ttl, service}
+POST   /v1/certs/issue                      # {name, profile, sans[], ttl, service}; profile may be short-client-24h|8h|4h (fixed ttl, capabilities extension)
+GET    /v1/cert-profiles                    # profiles (built-in: client, server, server+client, short-client-*); any signed-in principal
 GET    /v1/certs/{id}
 GET    /v1/certs/{id}/bundle                # ?format=pem|p12|zip (authz: owner service / admin)
 POST   /v1/certs/{id}/renew
@@ -604,7 +605,7 @@ ceci ca show | rotate-intermediate
 ceci license show | apply FILE [--force --reason R] | verify FILE [--keys F] | reset-clock --reason R
 ceci enroll --server URL --token T --out DIR [--ca-fingerprint sha256:…]
 ceci renew  --server URL --dir DIR [--if-expiring 30d]
-ceci agent  --config agent.yaml           # renew certs + file sinks on remote hosts
+ceci agent  --config agent.yaml           # renew certs + file sinks on remote hosts; short-lived identities renew at 50% ± 10%; trust_stream: true reacts to CA rotations/revocations at once
 ceci run --env ENV [--config NAME]... [--cert NAME] -- CMD...   # inject config + certs, run CMD
 ceci kv get|set|del|ls ENV/COLL/KEY
 ceci config get|put|diff ENV/NAME [ENV2]
@@ -772,7 +773,7 @@ ceci/
 | **Release wizard** ✅ | `cecipack`: wizard + `build`/`test` commands, plug-and-play `CECI.zip` for Windows/Linux with script, pm2, systemd or a Windows service, optional prefilled secrets, live self-test; `ceci doctor`; CI on Linux + Windows and tagged releases. |
 | **M3: access** ✅ | Per-environment network policies (allow/deny CIDRs, require mTLS), OIDC sign-in with PKCE, JIT users and group → role bindings, `local_login: false` with owner break-glass, RLS with CEL per action + test panel. Then: IP auto-map, four-eyes approval for config changes, TOTP with recovery codes. Still to do: CEL IP rules, OIDC as resource server. |
 | **M4: polish** ✅ | Scheduled backups (cron schedule, integrity-checked copies, keep N, status in UI/doctor/metrics) + `ceci restore`; `/metrics` (Prometheus text format, no client library); live updates over SSE (`?watch=1` per collection, `/events` per project, every event re-checked against roles, private rows, RLS and network policy); `ceci agent` (identity renewal, owned-certificate sync, reload hooks, systemd unit, Windows service). Then: GoReleaser (archives for 6 platforms, SHA256SUMS, multi-arch image on ghcr.io, one GitHub release with the cecipack zips) and a hardened image (distroless, non-root, `ceci health` HEALTHCHECK, `CECI_TLS_INTERNAL`/`CECI_TLS_HOSTS`). Still to do: text merge view, install script. |
-| **M5: zero-trust control plane** (in progress) | Planned in [`docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md`](docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md), tracked in [`docs/rfc/M5-PROGRESS.md`](docs/rfc/M5-PROGRESS.md). Done: OID registry and release guard, signed envelope (`internal/sigenv`, `ceci-license`), license controller (`internal/license`, `/v1/license`, `ceci license`, Settings → License, banner, metrics; nothing is gated yet), trust event stream (`/v1/trust/events`) and per-issuer CRLs with CRL Distribution Points in new leaves, service JWTs for downstream services (`POST /v1/auth/token`, `/.well-known/jwks.json`, audiences, key rotation, `pkg/verify`). Pre-release tags may ship the placeholder OID PEN; final releases may not. A database written by a newer CECI is now refused at start and by `ceci restore`. |
+| **M5: zero-trust control plane** (in progress) | Planned in [`docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md`](docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md), tracked in [`docs/rfc/M5-PROGRESS.md`](docs/rfc/M5-PROGRESS.md). Done: OID registry and release guard, signed envelope (`internal/sigenv`, `ceci-license`), license controller (`internal/license`, `/v1/license`, `ceci license`, Settings → License, banner, metrics; nothing is gated yet), trust event stream (`/v1/trust/events`) and per-issuer CRLs with CRL Distribution Points in new leaves, service JWTs for downstream services (`POST /v1/auth/token`, `/.well-known/jwks.json`, audiences, key rotation, `pkg/verify`). Capability certificates: short-lived client profiles (`short-client-24h/8h/4h`, `GET /v1/cert-profiles`) whose non-critical `id-ceci-ce-capabilities` extension records the service's roles, scopes, place, entitlements and license state at issue time, plus the `id-ceci-cp-shortLived-v1` policy; the agent renews them at 50% ± 10% and can follow the trust stream. Pre-release tags may ship the placeholder OID PEN; final releases may not. A database written by a newer CECI is now refused at start and by `ceci restore`. |
 | Later | ACME client for public certs, config references `${kv:…}`, KMS/TPM KEK, Litestream guide, custom roles. |
 
 ---

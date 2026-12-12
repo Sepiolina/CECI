@@ -655,6 +655,27 @@ LicenseBinding ::= SEQUENCE {
 - Size cap 4 KiB DER; at most 64 entries per list (issue fails with 400 above that).
 - Encoded with Go's `encoding/asn1` (explicit tags map directly to struct tags), no new dependency.
 
+*(As built in PR 6.)* `internal/pki/capabilities.go` (`Capabilities`, `Extension`, `ParseCapabilities`,
+`IsShortLived`); `pkg/verify` re-exports them as `CertCapabilities(cert)` and `ShortLived(cert)`. Encoding details:
+
+- The three lists are `[]asn1.RawValue` holding explicit `UTF8String` elements: `encoding/asn1` refuses the `utf8`
+  tag on a `[]string` and would otherwise pick `PrintableString` for some entries. Entries are sorted, deduplicated,
+  1–256 bytes each, at most 64 per list; an empty list is left out.
+- `ParseCapabilities` reads the version before anything else: an unknown version returns "absent" without an error,
+  as OID-REGISTRY §3 requires; malformed DER of version 1 is an error.
+- The server computes the content (`internal/server/capabilities.go`, wired with `certs.SetCapabilityResolver`):
+  - `roles`: the service's role bindings. An unknown role asserts nothing.
+  - `scopes`: `normalized-glob:perm` for every permission of every binding.
+  - `project` / `environment`: set only when every non-feature binding sits inside one literal project (and
+    environment). A wildcard there, or two projects, leaves them out.
+  - `entitlements`: the license `features` that the service may `use` (the same check as `tokens.Decide`). They
+    are listed in `active`, `grace` and `expired`; in `expired` the list is frozen (C3).
+  - `license`: present when a license is loaded and in one of those three states.
+- An unknown or disabled service gets no certificate: 400 and 403.
+- Content that does not fit the limits returns 400 at issue time, before anything is signed.
+- The extension is present only in certificates issued from a profile with `capabilities: true`. Every
+  M1–M4 profile and every existing certificate is unchanged.
+
 ### 6.2 Token endpoint: `POST /v1/auth/token`
 
 Registered in the `requireAuth` group. Callers: `kind = service` principals authenticated by **mTLS** or an
@@ -771,7 +792,7 @@ so another repository imports it with a `replace` directive, or copies the one f
 
 ### 6.5 Short-lived certificate profiles
 
-`cert_profiles` holds named profiles. Built-in rows inserted by `0010`:
+`cert_profiles` holds named profiles. Built-in rows inserted by `0010` (as built: `0011_profiles.sql`):
 
 | name | base | ttl | renew at | capabilities |
 |---|---|---|---|---|
@@ -785,6 +806,46 @@ so another repository imports it with a `replace` directive, or copies the one f
 minute after a mass enrollment), and **renew immediately** on a `cert.revoked`/`ca.rotated` trust event that names
 its serial or issuer (agent subscribes to `/v1/trust/events` when `trust_stream: true` in `agent.yaml`, default on
 for fleet-enrolled agents). Polling stays as the fallback.
+
+*(As built in PR 6.)*
+
+- **Profiles.** `internal/certs/profiles.go` loads `cert_profiles` at start. A row that fails its checks is logged
+  and cannot be used to issue. The checks are:
+  - a `short_lived` profile needs a fixed `ttl` of 1 h–24 h;
+  - `capabilities` is only allowed on base `client`;
+  - `renew_at` must be below 1.
+
+  Only the built-in rows exist for now; there is no API to add profiles. `GET /v1/cert-profiles` lists them for
+  any signed-in principal (definitions hold no secrets).
+- **Issue, enroll and renew.**
+  - `profile` takes a profile name. `certificates.profile` keeps the base profile, so M2 readers and filters are
+    unchanged, and `params.profile` keeps the name.
+  - A short profile refuses a request `ttl` (400) and needs a service (400).
+  - Every renewal, including `/v1/pki/renew` over mTLS with a CSR, recomputes the capabilities, so a binding or
+    license change shows up at the next renewal.
+- **CECI's auto-renew** renews at the profile's `renew_at` (50% for `short-*`, 2/3 otherwise), with no jitter:
+  the jitter is the agent's.
+- **Status.** Short-lived certificates show `warning` below 40% of their life left and `critical` below 15%
+  (`certs.ShortStatusOf`); day-based buckets would call every one of them critical. They never send expiry
+  webhooks.
+- **Serial pruning.** `cert_serials` rows that expired more than 7 days ago, were never revoked and are no
+  current certificate are pruned on the 5-minute tick. Without that, every renewal would add a row forever.
+  Revoked serials stay for the CRLs.
+- **Agent.**
+  - A short-lived identity renews at 40–60% of its life. The percentage is derived from SHA-256 of the serial,
+    so it is spread across a fleet but stable for one host between checks. `renew_before` still applies to other
+    identities.
+  - `trust_stream` defaults to **false**. Fleet enrollment (PR 10) can turn it on for fleet hosts.
+  - With it on, the agent follows `/v1/trust/events` with `Last-Event-ID`:
+    - `ca.rotated` (purpose `mtls` or empty): renew the identity at once.
+    - `cert.revoked` for the serial in a synced folder: sync at once.
+    - `cert.revoked` for the identity itself: logged as an error, because renewing with a revoked certificate
+      cannot work.
+    - `reload`: check everything.
+  - The stream needs read on `trust` for the service, for example a `viewer` binding on `trust`. Without it, the
+    agent logs once and keeps polling.
+  - The agent reconnects with backoff from 5 s to 5 min, and treats 2 minutes without data as a dead link (the
+    server pings every 25 s).
 
 ### 6.6 Signing keys and JWKS
 

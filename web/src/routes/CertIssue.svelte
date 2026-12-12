@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type Cert, type DownloadLink } from '../lib/api';
+  import { api, type Cert, type CertProfile, type DownloadLink } from '../lib/api';
   import { toastError } from '../lib/state.svelte';
   import Modal from '../lib/components/Modal.svelte';
   import Icon from '../lib/components/Icon.svelte';
@@ -33,10 +33,23 @@
     { id: 'server', label: 'Server', hint: 'HTTPS for a service (nginx, Node, Go…). Needs DNS names or IPs.' },
     { id: 'client', label: 'Client', hint: 'Identity for a service calling CECI or other services over mTLS.' },
     { id: 'server+client', label: 'Both', hint: 'A service that serves TLS and also calls others with mTLS.' },
+    { id: 'short', label: 'Short-lived', hint: 'A client identity valid for hours that also carries what the service may do (its capabilities), for services that check them offline. Renew it with ceci agent.' },
   ];
 
+  // Short-lived profiles come from the server (cert_profiles).
+  let shortProfiles = $state<CertProfile[]>([]);
+  let shortProfile = $state('short-client-8h');
+  $effect(() => {
+    api.get<{ profiles: CertProfile[] }>('/v1/cert-profiles').then((r) => {
+      shortProfiles = r.profiles.filter((p) => p.short_lived);
+      if (shortProfiles.length && !shortProfiles.some((p) => p.name === shortProfile)) shortProfile = shortProfiles[0].name;
+    }).catch(() => {});
+  });
+  const isShort = $derived(f.profile === 'short');
+  const isClient = $derived(f.profile === 'client' || isShort);
+
   const suggested = $derived.by(() => {
-    if (f.service) return f.profile === 'server' ? `${f.service}-tls` : `${f.service}-${f.profile === 'client' ? 'client' : 'mtls'}`;
+    if (f.service) return f.profile === 'server' ? `${f.service}-tls` : `${f.service}-${isShort ? 'short' : isClient ? 'client' : 'mtls'}`;
     const first = f.sans.split(/[\s,]+/).find(Boolean);
     return first ? first.replace(/^\*\./, 'wildcard.').replace(/[^A-Za-z0-9._-]/g, '-') : '';
   });
@@ -49,7 +62,7 @@
 
   function pickProfile(p: string) {
     f.profile = p;
-    if (!f.service && p !== 'client') f.keep_key = true;
+    if (!f.service && p !== 'client' && p !== 'short') f.keep_key = true;
   }
 
   async function submit(e: Event) {
@@ -58,10 +71,10 @@
     try {
       result = await api.post('/v1/certs/issue', {
         name: f.name.trim(),
-        profile: f.profile,
+        profile: isShort ? shortProfile : f.profile,
         service: f.service,
-        sans: f.profile === 'client' ? [] : f.sans.split(/[\s,]+/).filter(Boolean),
-        ttl: f.ttl.trim(),
+        sans: isClient ? [] : f.sans.split(/[\s,]+/).filter(Boolean),
+        ttl: isShort ? '' : f.ttl.trim(),
         key_type: f.key_type,
         keep_key: f.keep_key,
         auto_renew: f.auto_renew,
@@ -92,8 +105,8 @@
         <span class="hint">{profiles.find((p) => p.id === f.profile)?.hint}</span>
       </div>
       <label class="field">Service <span class="hint">{f.profile === 'server' ? 'optional' : 'whose identity this is'}</span>
-        <select class="input" bind:value={f.service} required={f.profile === 'client'}>
-          <option value="">{f.profile === 'client' ? 'choose…' : '— none —'}</option>
+        <select class="input" bind:value={f.service} required={isClient}>
+          <option value="">{isClient ? 'choose…' : '— none —'}</option>
           {#each services as s}<option>{s}</option>{/each}
         </select>
         {#if !services.length}<span class="hint">No services yet: <a href="/settings/access">create one</a></span>{/if}
@@ -101,16 +114,25 @@
       <label class="field">Name
         <input class="input mono" bind:value={f.name} oninput={() => (nameTouched = true)} required pattern="[A-Za-z0-9][A-Za-z0-9._\-]*" placeholder="api-gateway" />
       </label>
-      {#if f.profile !== 'client'}
+      {#if !isClient}
         <label class="field full">DNS names and IPs
           <textarea class="input mono" rows="2" bind:value={f.sans} required={f.profile === 'server'} placeholder="api.internal, localhost, 10.0.0.5"></textarea>
           <span class="hint">Comma or newline separated. Wildcards like *.svc.internal are allowed.</span>
         </label>
       {/if}
-      <label class="field">Valid for
-        <input class="input" bind:value={f.ttl} placeholder={defaultTTL || '90d'} />
-        <span class="hint">e.g. 30d, 90d, 365d, 24h</span>
-      </label>
+      {#if isShort}
+        <label class="field">Valid for
+          <select class="input" bind:value={shortProfile}>
+            {#each shortProfiles as p}<option value={p.name}>{p.ttl} ({p.name})</option>{/each}
+          </select>
+          <span class="hint">Renewed at half its life. The capabilities are a snapshot of the service's access when issued.</span>
+        </label>
+      {:else}
+        <label class="field">Valid for
+          <input class="input" bind:value={f.ttl} placeholder={defaultTTL || '90d'} />
+          <span class="hint">e.g. 30d, 90d, 365d, 24h</span>
+        </label>
+      {/if}
       <label class="field">Key type
         <select class="input" bind:value={f.key_type}>
           <option value="ecdsa-p256">ECDSA P-256 (recommended)</option>
@@ -122,7 +144,7 @@
       <div class="field full opts">
         <label class="check"><input type="checkbox" bind:checked={f.keep_key} /> Keep private key on CECI (encrypted)</label>
         <span class="hint">Needed to write the certificate to files for local services, to auto-renew and to download it again. Off: the key exists only in the one-time download.</span>
-        <label class="check" class:dim={!f.keep_key}><input type="checkbox" bind:checked={f.auto_renew} disabled={!f.keep_key} /> Renew automatically at 2/3 of its lifetime</label>
+        <label class="check" class:dim={!f.keep_key}><input type="checkbox" bind:checked={f.auto_renew} disabled={!f.keep_key} /> Renew automatically at {isShort ? 'half' : '2/3'} of its lifetime</label>
       </div>
       <label class="field full">Notes <input class="input" bind:value={f.notes} placeholder="optional" /></label>
     </form>

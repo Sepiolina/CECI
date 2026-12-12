@@ -73,7 +73,7 @@ func (m *Manager) CreateEnrollToken(ctx context.Context, ev audit.Event, in Enro
 		in.Profile = pki.ProfileClient
 	}
 	p := Params{Profile: in.Profile, Service: in.Service, SANs: cleanSANs(in.SANs), TTL: in.TTL, Enrolled: true}
-	if _, err := m.buildRequest(p); err != nil {
+	if _, err := m.buildRequest(ctx, p); err != nil {
 		return "", nil, err
 	}
 	if existing, err := m.Get(ctx, in.CertName); err == nil {
@@ -215,7 +215,7 @@ func (m *Manager) Enroll(ctx context.Context, ev audit.Event, token, csrPEM stri
 			return errf(403, "the service for this token is disabled or deleted")
 		}
 		p.Service = svcName
-		req, err := m.buildRequest(p)
+		req, err := m.buildRequest(ctx, p)
 		if err != nil {
 			return err
 		}
@@ -239,7 +239,7 @@ func (m *Manager) Enroll(ctx context.Context, ev audit.Event, token, csrPEM stri
 			}
 			certID = existing.ID
 		case errors.Is(err, store.ErrNotFound):
-			certID, err = m.insert(ctx, tx, record{Name: certName, Source: "issued", Profile: p.Profile, PrincipalID: &pid,
+			certID, err = m.insert(ctx, tx, record{Name: certName, Source: "issued", Profile: req.Profile, PrincipalID: &pid,
 				Leaf: leaf, Chain: m.chainFor(), Params: p, CreatedBy: "enroll:" + id, TrackSerial: true})
 			if err != nil {
 				return err
@@ -297,7 +297,7 @@ func (m *Manager) RenewWithCSR(ctx context.Context, ev audit.Event, presented *x
 	}
 	p := c.Params
 	p.Service = c.Service
-	req, err := m.buildRequest(p)
+	req, err := m.buildRequest(ctx, p)
 	if err != nil {
 		return nil, err
 	}

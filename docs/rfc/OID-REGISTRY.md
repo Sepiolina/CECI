@@ -99,7 +99,9 @@ Rules:
 - Semantics: a snapshot at issue time. Verifiers MUST still check the certificate's validity period, chain and
   revocation status. `license.state` lets a verifier apply its own policy offline (for example a banner in `grace`).
 - Unknown `version`: verifiers MUST ignore the extension (treat as absent), not reject the certificate.
-- Go mapping: `encoding/asn1` with `asn1:"optional,explicit,tag:N,utf8"` struct tags.
+- Go mapping: `encoding/asn1` with `asn1:"optional,explicit,tag:N,utf8"` struct tags for the strings; the lists are
+  `[]asn1.RawValue` of explicit `UTF8String` elements (`encoding/asn1` does not apply `utf8` to `[]string`). As
+  built in `internal/pki/capabilities.go` (PR 6).
 
 ## 4. Extended key purposes
 
@@ -114,7 +116,7 @@ Asserted in the `certificatePolicies` extension (non-critical), without qualifie
 
 | Name | Asserts |
 |---|---|
-| `id-ceci-cp-shortLived-v1` | Validity ≤ 24 h; issued from a named CECI short-lived profile; renewal expected at ≤ 50% of lifetime; revocation is still published (CRL and trust stream). |
+| `id-ceci-cp-shortLived-v1` | Validity ≤ 24 h; issued from a named CECI short-lived profile; renewal expected at about half the lifetime (CECI: 50%; `ceci agent`: 50% ± 10%, fixed per serial, RFC-005 §6.5); revocation is still published (CRL and trust stream). |
 | `id-ceci-cp-codeSigning-v1` | Issued by the CECI code-signing intermediate; validity 15 min–24 h; issuance subject to the project's signing policy (optionally four-eyes); every issuance and every recorded artifact is in the hash-chained audit log. |
 | `id-ceci-cp-fleetEnrollment-v1` | Key generated on the host; issued against a bounded fleet bootstrap token (max uses, expiry, CIDR allowlist, fixed project/service/profile). |
 

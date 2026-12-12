@@ -319,6 +319,19 @@
             {#if c.info.uris.length}<dt>URIs</dt><dd class="mono small">{c.info.uris.join(', ')}</dd>{/if}
             <dt>Issuer</dt><dd>{c.info.issuer}</dd>
             <dt>Usage</dt><dd>{c.info.usages.join(', ') || '—'}</dd>
+            {#if c.params?.profile && c.params.profile !== c.profile}<dt>Profile</dt><dd><code>{c.params.profile}</code>{#if c.info.short_lived} <span class="faint">· short-lived, renewed at half its life</span>{/if}</dd>{/if}
+            {#if c.info.capabilities}
+              {@const cap = c.info.capabilities}
+              <dt>Capabilities</dt>
+              <dd class="small">
+                <span class="faint">Snapshot when issued; verifiers read it offline.</span>
+                {#if cap.project}<div>Project <b>{cap.project}</b>{#if cap.environment} · environment <b>{cap.environment}</b>{/if}</div>{/if}
+                {#if cap.roles?.length}<div>Roles <span class="mono">{cap.roles.join(', ')}</span></div>{/if}
+                {#if cap.scopes?.length}<div>Scopes <span class="mono">{cap.scopes.join(', ')}</span></div>{/if}
+                {#if cap.entitlements?.length}<div>Entitlements <span class="mono">{cap.entitlements.join(', ')}</span></div>{/if}
+                {#if cap.license}<div>License <span class="mono">{cap.license.id}</span> · {cap.license.state}</div>{/if}
+              </dd>
+            {/if}
             <dt>Key</dt><dd>{c.info.key_type} · {c.has_key ? 'stored on CECI (encrypted)' : 'not stored'}</dd>
             <dt>Serial</dt><dd class="mono small">{c.serial}</dd>
             <dt>SHA-256</dt><dd class="mono small">{colonHex(c.fingerprint)}</dd>

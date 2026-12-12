@@ -71,6 +71,7 @@ func New(d Deps) (*Server, error) {
 		started: time.Now(), auth: auth.NewService(d.Store, d.Config.Auth.SessionTTL.D()), oidc: oidcClient{flows: map[string]oidcFlow{}}, metrics: newMetrics(), bus: newBus()}
 	if d.Certs != nil {
 		d.Certs.SetTrustSink(s)
+		d.Certs.SetCapabilityResolver(s.serviceCapabilities)
 	}
 	if d.License != nil {
 		d.License.SetTrustSink(s)
@@ -254,6 +255,7 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/pki", s.handlePKIInfo)
 			r.Post("/pki/rotate-intermediate", s.handleRotateIntermediate)
 			r.Post("/pki/renew", s.handleRenewCSR)
+			r.Get("/cert-profiles", s.handleListCertProfiles)
 			r.Get("/certs", s.handleListCerts)
 			r.Post("/certs/issue", s.handleIssueCert)
 			r.Post("/certs/import", s.handleImportCert)

@@ -244,7 +244,9 @@ func (m *Manager) CheckExpiry(ctx context.Context) {
 		return
 	}
 	for _, c := range certs {
-		if c.RevokedAt != nil {
+		// Short-lived certificates (hours) are renewed by their holder long
+		// before any day-based threshold; a notice per renewal would be noise.
+		if c.RevokedAt != nil || c.Info.ShortLived {
 			continue
 		}
 		left := time.Until(time.UnixMilli(c.NotAfter))
