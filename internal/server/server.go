@@ -25,6 +25,7 @@ import (
 	"ceci/internal/certs"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
+	"ceci/internal/fleet"
 	"ceci/internal/license"
 	"ceci/internal/pki"
 	"ceci/internal/store"
@@ -45,6 +46,7 @@ type Server struct {
 	license *license.Controller
 	keys    *tokens.Keys
 	release *attest.Keys
+	hosts   *fleet.Hosts
 	log     *slog.Logger
 	trusted []netip.Prefix
 	version string
@@ -80,6 +82,7 @@ func New(d Deps) (*Server, error) {
 	}
 	s.keys = tokens.NewKeys(d.Store, d.Keyring, d.Audit, d.Config.Auth.JWT.RotateEvery.D())
 	s.keys.SetTrustSink(s)
+	s.hosts = fleet.New(d.Store, d.Audit, d.Log)
 	s.release = attest.New(d.Store, d.Keyring, d.Audit)
 	s.release.SetTrustSink(s)
 	if d.Certs != nil {
@@ -107,6 +110,7 @@ func (s *Server) Run(ctx context.Context) {
 	if s.license != nil {
 		go s.license.Run(ctx)
 	}
+	go s.hosts.Run(ctx)
 	s.tickJWTKeys(ctx)
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
@@ -131,6 +135,8 @@ func (s *Server) tickJWTKeys(ctx context.Context) {
 
 // projectRoutes are the environment, config and KV routes of one project.
 func (s *Server) projectRoutes(r chi.Router) {
+	r.Get("/hosts", s.handleListHosts)
+	r.Get("/hosts/{id}", s.handleGetHost)
 	r.Get("/envs", s.handleListEnvs)
 	r.Post("/envs", s.handleCreateEnv)
 	r.Patch("/envs/{env}", s.handleUpdateEnv)
@@ -224,6 +230,7 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/auth/password", s.handleChangePassword)
 			r.Get("/info", s.handleInfo)
 			r.Get("/trust/events", s.handleTrustEvents)
+			r.Post("/agent/heartbeat", s.handleHeartbeat)
 			r.Post("/auth/token", s.handleMintToken)
 			r.Get("/auth/jwt-keys", s.handleListJWTKeys)
 			r.Post("/auth/jwt-keys/rotate", s.handleRotateJWTKeys)

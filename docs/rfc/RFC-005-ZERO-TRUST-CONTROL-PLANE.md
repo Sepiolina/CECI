@@ -310,6 +310,14 @@ CREATE INDEX hosts_active   ON hosts(project_id, id) WHERE revoked_at IS NULL;
 At 2,000 rows every filter is fast even as a scan; the indexes exist for stable keyset pagination
 (`ORDER BY <col>, id` with `WHERE (<col>, id) > (?, ?)`) and to stay fast at 50,000 hosts.
 
+*(As built in PR 9.)* Both tables landed together in `0014_fleet.sql` (two higher than this section, like every
+migration since PR 8), so PR 10 needs no migration and the M5E files become `0015_roles.sql` and
+`0016_interpolation.sql`. Differences from the sketch above:
+
+- `hosts` gains `check_every_s` (the agent's reported check interval, used for the stale rule) and `uptime_s`.
+- An extra partial index `hosts_cert(cert_id) WHERE cert_id IS NOT NULL` lets a certificate renewal update the
+  host's `serial` and `not_after` in the same transaction.
+
 ### 3.6 `0013_roles.sql` (M5E)
 
 ```sql
@@ -1226,6 +1234,46 @@ the id list hash, plus one per host in the `read` chain. `POST …/fleet-tokens/
 New **Fleet** page under the project (`/p/<project>/fleet`): token list and creation (shows the token once and a
 script snippet), host table with search, filters, keyset paging, multi-select and **Revoke** with a confirmation that
 states the count. Certificates page gains server-side paging/filtering for the same scale (today it loads every row).
+
+### 9.5 As built in PR 9 (inventory and heartbeat)
+
+PR 9 ships the inventory and heartbeat only. Hosts are created by fleet enrollment in PR 10; until then the table is
+empty and every heartbeat answers 202.
+
+- **Package.** `internal/fleet` (`Hosts`: heartbeat buffer, flush loop, inventory queries, status counts, seat count);
+  routes in `internal/server/h_hosts.go`.
+- **Heartbeat** (`POST /v1/agent/heartbeat`).
+  - mTLS only: the caller must have authenticated with its client certificate. A Bearer token or a browser session
+    is refused with 403 and audited as `host.heartbeat` deny, even when sent over a host's own TLS connection.
+  - The host is found by the peer certificate's serial **and** the authenticated principal, and must not be revoked.
+    A certificate that is not a host's gets 202 and nothing is stored (so `ceci agent` on M1–M4 installs keeps working).
+  - Body ≤ 4 KB, strict JSON: `{agent_version, os, arch, hostname, uptime_s, check_every_s}`. Hostname is required,
+    ≤ 253 printable characters; `check_every_s` ≤ 7 days. The answer is `{host_id, flush_every_s: 60}`.
+  - The newest heartbeat per host is buffered and flushed every 60 s in one transaction (also at shutdown). A failed
+    flush keeps the buffer unless a newer heartbeat arrived; a host revoked before the flush is not updated.
+  - Changes of hostname, IP or agent version are merged per flush (`{from, to}`) and audited as `host.update` in the
+    sampled `read` chain, actor `system`, resource `host/<id>`.
+  - `ceci agent` sends a heartbeat after each check (version, OS, arch, hostname, its own uptime, `check_every`). A
+    404 (older server) turns heartbeats off for the process; other errors are logged and never fail the check.
+- **Status.** `revoked` > `expired` (`not_after` passed) > `stale` (not seen, or since enrollment if never seen, for
+  3× the host's `check_every_s`; 30 min when unknown) > `renew-due` (past 2/3 of the certificate's life) > `ok`.
+  The list filter `state=stale|expired|active|revoked` and the counts use the same rule in SQL.
+- **Inventory** (`GET /v1/projects/{p}/hosts[/{id}]`, also `/v1/hosts` for the default project; `read` on
+  `proj/<p>/hosts`).
+  - `q` is a case-insensitive substring match on `hostname_norm` with `%`, `_` and `\` escaped (no separate prefix
+    mode). `ip` must parse as an address; `serial` is matched lower-case.
+  - `expires_before` and `seen_before` take RFC 3339, Unix milliseconds or a duration (`14d`, `2h`: from now for
+    expiry, before now for last seen).
+  - `sort=hostname|not_after|last_seen` (default `hostname`), `limit` 1–500 (default 100). The cursor is opaque
+    base64url JSON holding the sort, the last value and the id. A cursor from another sort, or with a value of the
+    wrong type, is a 400. Hosts never seen sort first under `last_seen`.
+  - A host id from another project is a 404.
+- **Certificates paging.** `GET /v1/certs` keeps its old answer (every row) unless `limit`, `cursor` or `sort`
+  (`not_after` default, or `name`) is given; then it returns at most `limit` rows (≤ 500) of the same shape and the
+  next cursor in the `X-Next-Cursor` header. Permission filtering happens before the page is cut, so pages stay full.
+  The Certificates page loads 500 at a time with **Load more**. The Fleet page (host table) comes with PR 10.
+- **Seats and metrics.** `/v1/license` now fills `seats_used` with the number of hosts not revoked (cached 30 s);
+  `/metrics` adds `ceci_hosts{status}`.
 
 ---
 

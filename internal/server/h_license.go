@@ -18,7 +18,7 @@ func (s *Server) licenseStatus() license.Status {
 	if s.license == nil {
 		return license.Status{State: license.Unlicensed, Features: []string{}, TrustSource: "none", TrustedKeyIDs: []string{}}
 	}
-	return s.license.Status()
+	return s.withSeats(s.license.Status())
 }
 
 // GET /v1/license: any signed-in principal. Never the envelope bytes.

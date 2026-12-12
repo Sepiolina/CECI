@@ -59,6 +59,28 @@ type certDetail struct {
 
 func (s *Server) handleListCerts(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	if q.Has("limit") || q.Has("cursor") || q.Has("sort") {
+		// Paged (RFC-005 section 9.4): the same array, the next cursor in a header.
+		p := principal(r)
+		f := certs.PageFilter{ListFilter: certs.ListFilter{Source: q.Get("source"), Status: q.Get("status"), Query: q.Get("q")},
+			Sort: q.Get("sort"), Cursor: q.Get("cursor"), Allow: func(c *certs.Cert) bool { return p.Can(auth.PermRead, c.Resource()) || ownsCert(p, c) }}
+		if l := q.Get("limit"); l != "" {
+			n, err := strconv.Atoi(l)
+			if err != nil {
+				problem(w, 400, "limit must be a number")
+				return
+			}
+			f.Limit = n
+		}
+		list, next, err := s.certs.Page(r.Context(), f)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		w.Header().Set("X-Next-Cursor", next)
+		writeJSON(w, 200, list)
+		return
+	}
 	list, err := s.certs.List(r.Context(), certs.ListFilter{Source: q.Get("source"), Status: q.Get("status"), Query: q.Get("q")})
 	if err != nil {
 		s.fail(w, r, err)

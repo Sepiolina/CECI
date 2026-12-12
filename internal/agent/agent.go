@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -204,6 +205,11 @@ type Agent struct {
 
 	wake     chan wake // from the trust stream
 	readySeq int64     // the trust stream's newest event at connect
+
+	// Version is sent in heartbeats (agent_version).
+	Version     string
+	started     time.Time
+	noHeartbeat bool // the server has no heartbeat endpoint (older CECI)
 }
 
 // wake is what a trust event asks the agent to do.
@@ -216,7 +222,7 @@ const (
 )
 
 func New(cfg *Config, log *slog.Logger) *Agent {
-	return &Agent{cfg: cfg, log: log, now: time.Now, wake: make(chan wake, 8)}
+	return &Agent{cfg: cfg, log: log, now: time.Now, wake: make(chan wake, 8), started: time.Now()}
 }
 
 // Run checks at once, then every check_every, until ctx ends. ready is
@@ -265,7 +271,30 @@ func (a *Agent) once(ctx context.Context, renewNow bool) error {
 			errs = append(errs, fmt.Errorf("%s: %w", s.Name, err))
 		}
 	}
+	a.heartbeat(ctx)
 	return errors.Join(errs...)
+}
+
+// heartbeat tells CECI this host is alive (RFC-005 section 9.2). It never
+// fails a check: an older CECI without the endpoint (404) is remembered,
+// logged once and not asked again.
+func (a *Agent) heartbeat(ctx context.Context) {
+	if a.noHeartbeat {
+		return
+	}
+	host, _ := os.Hostname()
+	body := map[string]any{"agent_version": a.Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "hostname": host,
+		"uptime_s": int64(time.Since(a.started) / time.Second), "check_every_s": int64(a.cfg.CheckEvery.D() / time.Second)}
+	err := a.call(ctx, "POST", "/v1/agent/heartbeat", body, nil)
+	var he *httpError
+	switch {
+	case err == nil:
+	case errors.As(err, &he) && he.Status == http.StatusNotFound:
+		a.noHeartbeat = true
+		a.log.Info("this CECI has no heartbeat endpoint (older version): heartbeats are off")
+	default:
+		a.log.Warn("heartbeat", "err", err)
+	}
 }
 
 var errIdentityExpired = errors.New("the identity certificate has expired: enroll this host again (ceci enroll)")
@@ -318,13 +347,21 @@ func (a *Agent) call(ctx context.Context, method, path string, body any, out any
 		if p.Detail == "" {
 			p.Detail = strings.TrimSpace(string(b))
 		}
-		return fmt.Errorf("%s %s: %d %s", method, path, resp.StatusCode, p.Detail)
+		return &httpError{Status: resp.StatusCode, msg: fmt.Sprintf("%s %s: %d %s", method, path, resp.StatusCode, p.Detail)}
 	}
 	if out != nil {
 		return json.Unmarshal(b, out)
 	}
 	return nil
 }
+
+// httpError is an answer of CECI with an error status.
+type httpError struct {
+	Status int
+	msg    string
+}
+
+func (e *httpError) Error() string { return e.msg }
 
 func readLeaf(dir string) (*x509.Certificate, error) {
 	b, err := os.ReadFile(filepath.Join(dir, "cert.pem"))

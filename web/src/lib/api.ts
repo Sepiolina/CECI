@@ -69,6 +69,10 @@ async function request<T = any>(method: string, path: string, body?: unknown, op
   if (etag && data && typeof data === 'object' && !Array.isArray(data)) {
     Object.defineProperty(data, '_etag', { value: etag, enumerable: false });
   }
+  const next = res.headers.get('X-Next-Cursor');
+  if (next !== null && Array.isArray(data)) {
+    Object.defineProperty(data, '_next', { value: next, enumerable: false });
+  }
   return data as T;
 }
 
@@ -81,6 +85,8 @@ export const api = {
 };
 
 export const enc = encodeURIComponent;
+/** The next-page cursor of a paged list answer ('' on the last page). */
+export const nextCursor = (list: unknown): string => ((list as { _next?: string })?._next ?? '');
 export const q = (params: Record<string, string | number | undefined | null>) => {
   const u = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') u.set(k, String(v));
