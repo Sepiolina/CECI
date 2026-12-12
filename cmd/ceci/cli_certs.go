@@ -140,6 +140,12 @@ func (f clientFlags) client() (*client, error) {
 }
 
 func (c *client) do(method, path string, body any) ([]byte, error) {
+	_, out, err := c.doStatus(method, path, body)
+	return out, err
+}
+
+// doStatus is do that also returns the status of a successful answer.
+func (c *client) doStatus(method, path string, body any) (int, []byte, error) {
 	var rd io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -147,7 +153,7 @@ func (c *client) do(method, path string, body any) ([]byte, error) {
 	}
 	req, err := http.NewRequest(method, c.base+path, rd)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -157,23 +163,23 @@ func (c *client) do(method, path string, body any) ([]byte, error) {
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 	out, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	if resp.StatusCode >= 300 {
 		var p struct {
 			Detail string `json:"detail"`
 		}
 		if json.Unmarshal(out, &p) == nil && p.Detail != "" {
-			return nil, fmt.Errorf("%s %s: %s (%d)", method, path, p.Detail, resp.StatusCode)
+			return resp.StatusCode, nil, fmt.Errorf("%s %s: %s (%d)", method, path, p.Detail, resp.StatusCode)
 		}
-		return nil, fmt.Errorf("%s %s: %s", method, path, resp.Status)
+		return resp.StatusCode, nil, fmt.Errorf("%s %s: %s", method, path, resp.Status)
 	}
-	return out, nil
+	return resp.StatusCode, out, nil
 }
 
 func normFingerprint(s string) string {

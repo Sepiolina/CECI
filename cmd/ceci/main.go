@@ -44,7 +44,9 @@ Usage:
 Service-side commands (talk to a CECI server):
   ceci enroll   --server URL --token T --ca-fingerprint FP --out DIR    get a certificate for a key made here
   ceci renew    --server URL --dir DIR                                  renew that certificate over mTLS
-  ceci sign-cert --project P [--ttl 1h] [--out DIR]                     short-lived code-signing certificate for a key made here
+  ceci sign-cert --project P [--ttl 1h] [--out DIR] [--wait]            short-lived code-signing certificate for a key made here
+  ceci verify-bundle --digest ALG:HEX (--attestation F --release-keys F | --sig F --cert F --ca F --root F) [--online URL]
+                                                                        check a signed digest offline
   ceci run      [--project P] [--env E] [--config NAME]... [--cert NAME] -- CMD  run CMD with configs and certs injected
 
   ceci version
@@ -90,6 +92,8 @@ func main() {
 		err = cmdRenew(args)
 	case "sign-cert":
 		err = cmdSignCert(args)
+	case "verify-bundle":
+		err = cmdVerifyBundle(args)
 	case "run":
 		err = cmdRun(args)
 	case "version", "--version", "-v":

@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"ceci/internal/attest"
 	"ceci/internal/audit"
 	"ceci/internal/config"
 	ccrypto "ceci/internal/crypto"
@@ -77,6 +78,7 @@ type Manager struct {
 	codesign    *pki.CA             // current code-signing CA; nil until first use (guarded by mu)
 	codesignCAs []*x509.Certificate // every code-signing CA, current first (guarded by mu)
 	codesignMu  sync.Mutex          // serialises creating and rotating the code-signing CA
+	release     *attest.Keys        // release keys (path B); nil: digest signing is unavailable
 
 	profiles     map[string]*Profile // cert_profiles, by name (guarded by mu)
 	capabilities CapabilityResolver  // nil: profiles with capabilities cannot issue

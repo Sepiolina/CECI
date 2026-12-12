@@ -242,6 +242,11 @@ CREATE INDEX signed_artifacts_digest ON signed_artifacts(digest_alg, digest);
 CREATE INDEX signed_artifacts_project ON signed_artifacts(project_id, id);
 ```
 
+*(As built.)* PR 7 shipped `0012_codesign.sql` without `signing_requests`; PR 8 added it as
+`0013_signing_requests.sql` with two more columns: `requested_by_kind` (user or service, so approval can re-check
+that the requester is still the same, enabled principal) and `result_data` (the issued signer certificate and chain
+as JSON, so the requester can fetch it from the request).
+
 Code-signing leaf certificates live only in `cert_serials` (`purpose = 'codesign'`, `cert_id NULL`), not in
 `certificates`, so CI signing every few minutes does not flood the certificate inventory or its unique names.
 
@@ -1006,8 +1011,8 @@ are not added (section 12, C2).
 - **Policy.**
   - `GET/PUT /v1/projects/{p}/signing/policy`: `{enabled, max_ttl}`. Reading needs read on `proj/<p>/signing`;
     writing needs admin on `proj/<p>` and is audited as `codesign.policy.update`.
-  - `four_eyes: true` returns 400 until PR 8. It is refused rather than ignored, so nobody believes there is a
-    second approver when there isn't.
+  - `four_eyes: true` returned 400 in PR 7, so nobody believed there was a second approver when there wasn't. PR 8
+    accepts it (section 7.5c).
   - A disabled policy gives 409 on issue.
 - **Order of checks on `POST …/signing/certs`:**
   1. `sign` on `proj/<p>/signing`; a denial is audited.
@@ -1041,8 +1046,81 @@ are not added (section 12, C2).
   - Writes `signer-key.pem` (0600), `signer.pem` and `chain.pem` (code-signing CA, then root) through
     temporary files.
   - Prints the serial to record.
-  - `--wait` for four-eyes comes with PR 8.
+  - `--wait` and `--request` for four-eyes came with PR 8 (section 7.5c).
 - **`ceci doctor`** reports how many projects can sign and the code-signing CA's expiry.
+
+### 7.5c As built in PR 8 (four-eyes, path B, verify-bundle)
+
+- **Package layout.**
+  - `internal/certs/signreq.go`: requests, approval, path B.
+  - `internal/attest`: the release keys.
+  - `pkg/verify/attestation.go`: offline checks of both paths.
+  - `cmd/ceci/cli_verify.go`: `ceci verify-bundle`.
+  - `web/src/routes/Signing.svelte`: the per-project Code signing page.
+- **Four-eyes.**
+  - With `four_eyes: true` in the policy, `POST …/signing/certs` and `POST …/signing/digests` answer 202 with a
+    pending request and a `Location` header. Every check of a direct issue runs first (CSR, key type, TTL, digest
+    format, policy), so a bad request is refused at once. Audit: `codesign.request.create`.
+  - **Who decides.** Approve or reject: a **user** with `sign` on `proj/<p>/signing` who is not the requester. Cancel:
+    the requester. Refusals are audited as denials (`codesign.request.<action>`, outcome `deny`). Reject needs a note.
+  - **Approval re-checks everything** in the transaction that issues:
+    - the license, `feature:codesign` (402)
+    - the policy is still enabled (409)
+    - the TTL is within today's `max_ttl` (400)
+    - the requester still exists, with the same name and kind, and is enabled (409)
+    - the request is still pending and unexpired (409)
+
+    A failed check rolls everything back, and the request stays pending. Two approvals at once: the conditional
+    `UPDATE … WHERE status = 'pending' AND expires_at > now` lets exactly one win; the other gets 409.
+  - **What approval does.** It issues the certificate for the requester's key and identity, or signs the digest as
+    the requester. The approver is recorded: `approved_by` in the receipt and attestation, and the `codesign.cert.issue`
+    audit row. Audit: `codesign.request.approve`.
+  - **Fetching.** The requester fetches the certificate from `GET …/signing/requests/{id}` (`certificate`, `chain`).
+    Requests are visible with read **or** sign, because an approver with only the `signer` role must see what it
+    approves.
+  - **Expiry.** Requests expire 24 h after creation. Expiry is applied when a request is read (status `expired`); no
+    sweeper is needed.
+  - **Status values.** `approved` stays in the CHECK constraint but is unused: approving issues at once (`issued`).
+- **Path B.** `POST …/signing/digests {name, version, digest_alg, digest, reason}`.
+  - The same gates as path A: `sign`, then the license, then the policy.
+  - It writes, in one transaction: the receipt (`cert_serial = ''`), the audit row `codesign.digest.sign`, and the
+    attestation. The attestation names the receipt and that audit row's hash (`audit.LogTxHash`), so it points into
+    the hash chain.
+  - The answer is `{artifact, attestation}`, 201. Repeating the same request without four-eyes returns the first
+    unrevoked receipt with 200.
+  - `GET …/signing/artifacts/{id}/attestation` downloads `receipt-<id>.ceciatt` (read or sign). A path A receipt has
+    none (404).
+  - Receipts show `attested`.
+- **Release keys** (`signing_keys.purpose = 'release'`, never in the JWKS).
+  - An Ed25519 key is created at the first attestation.
+  - `GET /pki/release-keys.json` (public) is `{format: "ceci-release-keys/v1", context: "ceci-artifact-v1", sets:
+    [{set_id, state, created_at, keys: [{alg, key_id, public_key, required}]}]}`. It lists active and retiring sets.
+    A verifier uses the set whose keys signed the envelope, with every key in that set required (Ed25519 now,
+    Ed25519 + ML-DSA-65 later).
+  - **Rotate** (`POST /v1/pki/release-keys/rotate`, owner, reason): a new active key. The old one stays published as
+    `retiring`, so its attestations keep verifying.
+  - **Withdraw** (`POST /v1/pki/release-keys/{kid}/withdraw`, owner, reason): the key leaves the file and its private
+    half is wiped. Its attestations stop verifying. Withdrawing the active key makes a new one at once.
+  - Every change emits `release_keys.rotated` and is audited (`release_key.create|rotate|withdraw`). Release keys never
+    rotate on a schedule, because an attestation must verify for as long as the artifact is in use.
+- **`ceci verify-bundle`** never hashes the artifact; `--digest` is what `gigic` or `sha256sum` computed.
+  - **Path B:** `--attestation` and `--release-keys` (as pinned).
+  - **Path A:** `--sig` (DER, or base64 of it), `--cert`, `--ca` (`/pki/codesign-ca.pem`), `--root` (`/pki/ca.pem`) and
+    optionally `--crl`, repeatable.
+  - **Path A checks:**
+    - the chain to the code-signing CA, for `codeSigning`, checked at the leaf's issue time
+    - `id-ceci-kp-artifactSigner` and the code-signing policy
+    - with `--crl`: a CRL signed by the leaf's issuer is required, and the serial must not be on it
+    - the ECDSA (ASN.1) or Ed25519 signature over the raw digest bytes (`verify.SignDigest`)
+  - **`--online URL`** also asks CECI for the receipt: by id for path B, by digest and signer serial for path A. It
+    fails when the receipt is missing or revoked. It needs `read` on the project's signing resource.
+- **`ceci sign-cert` with four-eyes.**
+  - On 202 it writes `signer-key.pem` and `request-id`, then prints how to fetch.
+  - `--wait` polls every 5 s until the request is decided (`--wait-timeout`, default 1 h).
+  - `--request ID` fetches later, with the key made earlier.
+  - Either way it checks that the certificate matches the key. A rejection prints who decided and their note.
+- **C3.** Approving needs the license, because it issues. Rejecting, cancelling, listing, downloading attestations,
+  and release key rotation or withdrawal never do.
 
 ### 7.5a Revoking a signer or an artifact
 
@@ -1088,6 +1166,7 @@ project, reason required) → CRL rebuild, trust events `cert.revoked` (`purpose
 | `host.revoked` | `{host, serial}` | fleet revoke (also emits `cert.revoked`) |
 | `artifact.revoked` | `{digest_alg, digest, receipt}` (as built in PR 7, plus `project, name, version, reason, at`) | artifact revoke |
 | `license.state` | `{state, license_id, not_after, grace_until}` | license controller |
+| `release_keys.rotated` | `{kids, active, withdrawn, reason}` (as built in PR 8: `kids` = the published key ids after the change, `reason` = `created`, `rotated` or `withdrawn`) | release key creation, rotation, withdrawal |
 
 Latency is one in-process channel send after commit (sub-millisecond on the server), plus the network.
 

@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"ceci/internal/attest"
 	"ceci/internal/audit"
 	"ceci/internal/auth"
 	"ceci/internal/backup"
@@ -43,6 +44,7 @@ type Server struct {
 	backups *backup.Manager
 	license *license.Controller
 	keys    *tokens.Keys
+	release *attest.Keys
 	log     *slog.Logger
 	trusted []netip.Prefix
 	version string
@@ -78,6 +80,11 @@ func New(d Deps) (*Server, error) {
 	}
 	s.keys = tokens.NewKeys(d.Store, d.Keyring, d.Audit, d.Config.Auth.JWT.RotateEvery.D())
 	s.keys.SetTrustSink(s)
+	s.release = attest.New(d.Store, d.Keyring, d.Audit)
+	s.release.SetTrustSink(s)
+	if d.Certs != nil {
+		d.Certs.SetReleaseKeys(s.release)
+	}
 	for _, c := range d.Config.TrustedProxies {
 		p, err := netip.ParsePrefix(c)
 		if err != nil {
@@ -195,6 +202,7 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/pki/crl/{file}", s.handleIssuerCRL)
 	r.Get("/pki/codesign-ca.pem", s.handleCodesignFile("ca"))
 	r.Get("/pki/codesign-crl.pem", s.handleCodesignFile("crl"))
+	r.Get("/pki/release-keys.json", s.handleReleaseKeysFile)
 	r.Get("/.well-known/jwks.json", s.handleJWKS)
 
 	r.Route("/v1", func(r chi.Router) {
@@ -258,6 +266,9 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/pki", s.handlePKIInfo)
 			r.Post("/pki/rotate-intermediate", s.handleRotateIntermediate)
 			r.Post("/pki/rotate-codesign", s.handleRotateCodesign)
+			r.Get("/pki/release-keys", s.handleListReleaseKeys)
+			r.Post("/pki/release-keys/rotate", s.handleReleaseKeyChange(false))
+			r.Post("/pki/release-keys/{kid}/withdraw", s.handleReleaseKeyChange(true))
 			r.Post("/pki/renew", s.handleRenewCSR)
 			r.Get("/cert-profiles", s.handleListCertProfiles)
 			r.Get("/certs", s.handleListCerts)

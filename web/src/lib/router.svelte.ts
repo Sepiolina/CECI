@@ -4,7 +4,7 @@
 // may use the short form (/configs/dev/api.env); it gets the current
 // project's prefix. route.path is the path without the prefix.
 
-const projectPages = ['/overview', '/configs', '/compare', '/collections'];
+const projectPages = ['/overview', '/configs', '/compare', '/collections', '/signing'];
 
 function split(pathname: string): { project: string; path: string } {
   const m = pathname.match(/^\/p\/([^/]+)(\/.*)?$/);

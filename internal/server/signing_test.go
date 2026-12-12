@@ -62,7 +62,7 @@ func TestCodeSigningPathA(t *testing.T) {
 	}
 	ci.must(403, "PUT", sp+"/policy", map[string]any{"enabled": true})
 	watcher.must(403, "PUT", sp+"/policy", map[string]any{"enabled": true})
-	c.must(400, "PUT", sp+"/policy", map[string]any{"enabled": true, "four_eyes": true})
+	c.must(400, "PUT", sp+"/policy", map[string]any{"enabled": true, "four_eyes": "yes"})
 	c.must(400, "PUT", sp+"/policy", map[string]any{"enabled": true, "max_ttl": "10m"})
 	c.must(400, "PUT", sp+"/policy", map[string]any{"enabled": true, "max_ttl": "25h"})
 	c.must(400, "PUT", sp+"/policy", map[string]any{"enabled": true, "surprise": 1})
