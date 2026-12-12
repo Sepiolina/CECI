@@ -28,6 +28,9 @@ var Roles = map[string][]Perm{
 	"viewer":  {PermRead},
 	"service": {PermRead, PermReveal, PermWrite, PermUse},
 	"auditor": {PermAudit},
+	// signer: code signing only (RFC-005 section 7.2), e.g. a CI service
+	// bound at proj/<p>/signing. It cannot revoke or change the policy.
+	"signer": {PermSign},
 }
 
 func ValidRole(r string) bool { _, ok := Roles[r]; return ok }

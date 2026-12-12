@@ -240,7 +240,7 @@ func (m *Manager) ClientPrincipal(ctx context.Context, leaf *x509.Certificate) (
 	serial := pki.SerialHex(leaf.SerialNumber)
 	var pid sql.NullInt64
 	var revoked sql.NullInt64
-	err := m.st.R.QueryRowContext(ctx, "SELECT principal_id, revoked_at FROM cert_serials WHERE serial = ?", serial).Scan(&pid, &revoked)
+	err := m.st.R.QueryRowContext(ctx, "SELECT principal_id, revoked_at FROM cert_serials WHERE serial = ? AND purpose = 'mtls'", serial).Scan(&pid, &revoked)
 	if err != nil || revoked.Valid || !pid.Valid {
 		return 0, errors.New("certificate is not a CECI service certificate")
 	}

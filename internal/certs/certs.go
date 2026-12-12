@@ -74,6 +74,10 @@ type Manager struct {
 
 	trust trust.Sink // nil: no trust events
 
+	codesign    *pki.CA             // current code-signing CA; nil until first use (guarded by mu)
+	codesignCAs []*x509.Certificate // every code-signing CA, current first (guarded by mu)
+	codesignMu  sync.Mutex          // serialises creating and rotating the code-signing CA
+
 	profiles     map[string]*Profile // cert_profiles, by name (guarded by mu)
 	capabilities CapabilityResolver  // nil: profiles with capabilities cannot issue
 
@@ -497,6 +501,9 @@ func (m *Manager) load(ctx context.Context) error {
 	m.crlMu.Unlock()
 	if err := m.loadProfiles(ctx); err != nil {
 		return fmt.Errorf("load certificate profiles: %w", err)
+	}
+	if err := m.loadCodesign(ctx); err != nil {
+		return fmt.Errorf("load code-signing CA: %w", err)
 	}
 	return m.backfillIssuers(ctx, cas)
 }
@@ -1206,7 +1213,7 @@ func (m *Manager) Delete(ctx context.Context, ev audit.Event, ref string) error 
 // (RFC-005 section 7.4). Cached for an hour, rebuilt after a revocation.
 func (m *Manager) CRL(ctx context.Context) ([]byte, error) {
 	_, inter := m.issuer()
-	return m.buildCRL(ctx, "", inter, true)
+	return m.buildCRL(ctx, "", inter, purposeMTLS, true)
 }
 
 // IssuerCRL is /pki/crl/<kid>.pem: the CRL of one intermediate CA, current
@@ -1223,7 +1230,17 @@ func (m *Manager) IssuerCRL(ctx context.Context, kid string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		return m.buildCRL(ctx, kid, ca, false)
+		return m.buildCRL(ctx, kid, ca, purposeMTLS, false)
+	}
+	for _, c := range m.codesignCerts() {
+		if pki.IssuerKID(c) != kid {
+			continue
+		}
+		ca, err := m.intermediateCA(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		return m.buildCRL(ctx, kid, ca, purposeCodesign, false)
 	}
 	return nil, errf(404, "no CA with id %q", kid)
 }
@@ -1234,8 +1251,12 @@ func (m *Manager) intermediateCA(ctx context.Context, cert *x509.Certificate) (*
 	if _, cur := m.issuer(); cur.Cert.Equal(cert) {
 		return cur, nil
 	}
+	if cur := m.currentCodesign(); cur != nil && cur.Cert.Equal(cert) {
+		return cur, nil
+	}
 	var id int64
-	if err := m.st.R.QueryRowContext(ctx, "SELECT id FROM certificates WHERE source = 'ca' AND profile = 'intermediate' AND fingerprint = ?",
+	if err := m.st.R.QueryRowContext(ctx, `SELECT id FROM certificates WHERE source = 'ca'
+		AND profile IN ('intermediate', 'codesign-intermediate') AND fingerprint = ?`,
 		pki.Fingerprint(cert)).Scan(&id); err != nil {
 		return nil, err
 	}
@@ -1254,17 +1275,19 @@ func (m *Manager) intermediateCA(ctx context.Context, cert *x509.Certificate) (*
 	return &pki.CA{Cert: cert, Key: key}, nil
 }
 
-func (m *Manager) buildCRL(ctx context.Context, cacheKey string, ca *pki.CA, withLegacy bool) ([]byte, error) {
+// buildCRL signs ca's CRL of revoked serials of one purpose (mtls or
+// codesign): a CA lists only what it issued for that purpose.
+func (m *Manager) buildCRL(ctx context.Context, cacheKey string, ca *pki.CA, purpose string, withLegacy bool) ([]byte, error) {
 	m.crlMu.Lock()
 	defer m.crlMu.Unlock()
 	if c, ok := m.crls[cacheKey]; ok && time.Now().Before(c.until) {
 		return c.pem, nil
 	}
-	q := "SELECT serial, revoked_at FROM cert_serials WHERE revoked_at IS NOT NULL AND not_after > ? AND purpose = 'mtls' AND issuer_fp = ?"
+	q := "SELECT serial, revoked_at FROM cert_serials WHERE revoked_at IS NOT NULL AND not_after > ? AND purpose = ? AND issuer_fp = ?"
 	if withLegacy {
-		q = "SELECT serial, revoked_at FROM cert_serials WHERE revoked_at IS NOT NULL AND not_after > ? AND purpose = 'mtls' AND issuer_fp IN (?, '')"
+		q = "SELECT serial, revoked_at FROM cert_serials WHERE revoked_at IS NOT NULL AND not_after > ? AND purpose = ? AND issuer_fp IN (?, '')"
 	}
-	rows, err := m.st.R.QueryContext(ctx, q, store.Now(), pki.Fingerprint(ca.Cert))
+	rows, err := m.st.R.QueryContext(ctx, q, store.Now(), purpose, pki.Fingerprint(ca.Cert))
 	if err != nil {
 		return nil, err
 	}

@@ -245,6 +245,13 @@ CREATE INDEX signed_artifacts_project ON signed_artifacts(project_id, id);
 Code-signing leaf certificates live only in `cert_serials` (`purpose = 'codesign'`, `cert_id NULL`), not in
 `certificates`, so CI signing every few minutes does not flood the certificate inventory or its unique names.
 
+*(As built in PR 7.)* The migration is `0012_codesign.sql`, numbered one higher than this section, like every
+migration since PR 5. Differences from the sketch above:
+
+- `signing_requests` is left to PR 8 (four-eyes).
+- `cert_serials` gains `project_id` (NULL for mTLS serials), so a project's signers can be listed and revoked.
+- `signed_artifacts` gains `revoke_reason`.
+
 ### 3.5 `0012_fleet.sql` (M5D)
 
 ```sql
@@ -746,7 +753,7 @@ do not change:
 | Perm | Resource | Built-in roles that get it |
 |---|---|---|
 | `use` | `feature/<…>` (feature `feature:gigi:runtime` ↔ resource `feature/gigi/runtime`) | owner, admin, service |
-| `sign` | `proj/<p>/signing` | owner, admin |
+| `sign` | `proj/<p>/signing` | owner, admin, **signer** (as built in PR 7: a built-in role with only `sign`) |
 
 A service still needs a **binding** on `feature/gigi/**` (for example `service @ feature/gigi/**`) to carry GIGI
 entitlements; the role grant alone matches nothing.
@@ -968,6 +975,75 @@ are not added (section 12, C2).
   code-signing CA, EKU, policy OID, CRL, signature over the digest, and (optional `--online`) the receipt exists and
   is not revoked. It does **not** hash `.gigipkg` files itself unless BLAKE3 is adopted (section 12, C5).
 
+### 7.5b As built in PR 7 (path A)
+
+- **Package layout.**
+  - `internal/pki/codesign.go`: `NewCodesignIntermediate`, `SignCodesign`, `CheckSignerKey`, `IsArtifactSigner`,
+    `HasCodeSigningPolicy`, `UserURI`.
+  - `internal/certs/codesign.go`: the CA lifecycle, policy, signers, artifacts and revocation.
+  - `internal/server/h_signing.go`: the routes.
+  - `cmd/ceci/cli_signing.go`: `ceci sign-cert`.
+- **The code-signing CA** (profile `codesign-intermediate`, setting `pki_codesign_id`) is created at the first
+  signer certificate.
+  - `POST /v1/pki/rotate-codesign` (owner) and `ceci ca rotate-codesign` replace it. Old ones stay, so they still
+    verify and still sign their own CRLs. Rotation emits `ca.rotated {purpose: codesign}`, which agents ignore.
+  - `GET /pki/codesign-ca.pem` lists every code-signing CA, current first. It is 404 until the first signer
+    certificate exists.
+  - The CA never joins `m.cas`, so it is in neither the TLS client pool nor `VerifyClient`. `ClientPrincipal` and
+    `RenewWithCSR` also require `purpose = 'mtls'`. A signer certificate presented in a TLS handshake is refused
+    ("incompatible key usage").
+- **Signer leaves.**
+  - Key: ECDSA P-256/P-384 or Ed25519; RSA is refused.
+  - Lifetime: 15 min–24 h, never past the CA. `NotBefore` is backdated by 1 minute, not 5.
+  - EKU codeSigning + `id-ceci-kp-artifactSigner`, policy `codeSigning-v1`.
+  - SAN `ceci://svc/<n>` or `ceci://user/<n>`, taken from the caller, never from the CSR.
+  - The capabilities extension carries `subject`, `project` and the license claim.
+- **CRLs.**
+  - With `public_url`, the CRL Distribution Point is `/pki/crl/<codesign-kid>.pem`, the per-issuer URL (as C10
+    taught), rather than `/pki/codesign-crl.pem`. Per-issuer URLs keep working after a rotation.
+  - `/pki/codesign-crl.pem` is the current code-signing CA's CRL.
+  - CRL queries filter by purpose, so the mTLS CRLs never list code-signing serials.
+- **Policy.**
+  - `GET/PUT /v1/projects/{p}/signing/policy`: `{enabled, max_ttl}`. Reading needs read on `proj/<p>/signing`;
+    writing needs admin on `proj/<p>` and is audited as `codesign.policy.update`.
+  - `four_eyes: true` returns 400 until PR 8. It is refused rather than ignored, so nobody believes there is a
+    second approver when there isn't.
+  - A disabled policy gives 409 on issue.
+- **Order of checks on `POST …/signing/certs`:**
+  1. `sign` on `proj/<p>/signing`; a denial is audited.
+  2. 402 unless the license is active or in grace and lists `feature:codesign`.
+  3. The CSR's signature and key type.
+  4. The policy is enabled.
+  5. The TTL, capped by `max_ttl`.
+
+  The issue is audited as `codesign.cert.issue`, with `reason` in the audit row.
+- **Artifacts.**
+  - `POST …/signing/artifacts` needs `sign`. The serial must be the caller's own, purpose `codesign`, in this
+    project, unrevoked and unexpired; otherwise 403.
+  - Digests are lowercase hex of exactly 64, 128 or 64 digits for `sha-256`, `sha-512` and `blake3-256`.
+  - Names are 1–256 characters without control characters; versions are up to 64.
+  - Reporting the same artifact with the same serial again returns the first receipt with 200 instead of 201.
+  - `GET …/signing/artifacts?digest=<alg>:<hex>` looks a digest up; `GET …/signing/artifacts/{id}` returns one
+    receipt. Both need read.
+- **Revocation.** `POST …/signing/certs/{serial}/revoke` and `…/signing/artifacts/{id}/revoke` need `sign` + `admin`
+  and a reason.
+  - A signer revocation emits `cert.revoked {serial, issuer_kid, purpose: codesign, reason, at, sub, project}` and
+    `crl.updated {issuer_kid, url, purpose: codesign}`.
+  - An artifact revocation emits `artifact.revoked {receipt, project, name, version, digest_alg, digest, reason, at}`.
+  - Revoking something already revoked gives 409.
+- **Licensing (C3).** Recording, listing and revoking are never license-gated. Without a license, signer
+  certificates that are already out keep recording until they expire.
+- **Roles.** The built-in `signer` role grants only `sign` (Mai, 2026-12-12). For CI: `signer @
+  proj/<p>/signing`. It cannot list (no `read`), revoke or change the policy.
+- **Serial pruning.** `PruneSerials` keeps a serial that any receipt names.
+- **`ceci sign-cert`.**
+  - Generates the key locally (P-256 or P-384) and checks that the returned certificate matches it.
+  - Writes `signer-key.pem` (0600), `signer.pem` and `chain.pem` (code-signing CA, then root) through
+    temporary files.
+  - Prints the serial to record.
+  - `--wait` for four-eyes comes with PR 8.
+- **`ceci doctor`** reports how many projects can sign and the code-signing CA's expiry.
+
 ### 7.5a Revoking a signer or an artifact
 
 `POST /v1/projects/{p}/signing/certs/{serial}/revoke` and `…/artifacts/{id}/revoke` (`sign` + `admin` on the
@@ -1010,7 +1086,7 @@ project, reason required) → CRL rebuild, trust events `cert.revoked` (`purpose
 | `jwks.rotated` | `{kids, active, retired, reason}` | key rotation / emergency rotation (as built in PR 5: `kids` = the published set after the change, `reason` = `scheduled` or `emergency`, never the owner's free-text reason) |
 | `principal.disabled` | `{sub, kind, name, why}`; `sub` is `ceci://svc/<name>` for services, `user:<name>` for users; `why` is `disabled` or `deleted` | principal disabled or deleted |
 | `host.revoked` | `{host, serial}` | fleet revoke (also emits `cert.revoked`) |
-| `artifact.revoked` | `{digest_alg, digest, receipt}` | artifact revoke |
+| `artifact.revoked` | `{digest_alg, digest, receipt}` (as built in PR 7, plus `project, name, version, reason, at`) | artifact revoke |
 | `license.state` | `{state, license_id, not_after, grace_until}` | license controller |
 
 Latency is one in-process channel send after commit (sub-millisecond on the server), plus the network.

@@ -80,11 +80,13 @@ func (m *Manager) AutoRenew(ctx context.Context) {
 // PruneSerials forgets serials of certificates that expired more than a
 // week ago and were never revoked: nothing can present them any more.
 // Short-lived certificates would otherwise add a row per renewal forever.
-// Revoked serials stay for the CRLs.
+// Revoked serials stay for the CRLs, and signer serials named by an
+// artifact receipt stay with it.
 func (m *Manager) PruneSerials(ctx context.Context) {
 	cut := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
 	if _, err := m.st.W.ExecContext(ctx, `DELETE FROM cert_serials WHERE revoked_at IS NULL AND not_after < ?
-		AND serial NOT IN (SELECT serial FROM certificates)`, cut); err != nil && ctx.Err() == nil {
+		AND serial NOT IN (SELECT serial FROM certificates)
+		AND serial NOT IN (SELECT cert_serial FROM signed_artifacts WHERE cert_serial != '')`, cut); err != nil && ctx.Err() == nil {
 		m.log.Warn("prune certificate serials", "err", err)
 	}
 }

@@ -36,8 +36,8 @@ func cmdCA(args []string) error {
 	fs := flag.NewFlagSet("ca", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "config file")
 	pos := parseFlags(fs, args)
-	if len(pos) != 1 || (pos[0] != "show" && pos[0] != "rotate-intermediate") {
-		return errors.New("usage: ceci ca show|rotate-intermediate")
+	if len(pos) != 1 || (pos[0] != "show" && pos[0] != "rotate-intermediate" && pos[0] != "rotate-codesign") {
+		return errors.New("usage: ceci ca show|rotate-intermediate|rotate-codesign")
 	}
 	ctx := context.Background()
 	a, err := openApp(ctx, *cfgPath)
@@ -58,9 +58,21 @@ func cmdCA(args []string) error {
 		fmt.Println("existing certificates stay valid; restart `ceci serve` to re-issue its server certificate")
 		return nil
 	}
+	if pos[0] == "rotate-codesign" {
+		in, err := m.RotateCodesign(ctx, auditCLI("", ""))
+		if err != nil {
+			return err
+		}
+		fmt.Println("new code-signing CA:", in.Subject, "valid until", time.UnixMilli(in.NotAfter).UTC().Format(time.DateOnly))
+		fmt.Println("signer certificates of the old one stay valid until they expire; publish the new /pki/codesign-ca.pem to verifiers")
+		return nil
+	}
 	info := m.CAInfo()
 	fmt.Printf("root:          %s\n               valid until %s\n", info.Root.Subject, time.UnixMilli(info.Root.NotAfter).UTC().Format(time.DateOnly))
 	fmt.Printf("intermediate:  %s\n               valid until %s\n", info.Intermediate.Subject, time.UnixMilli(info.Intermediate.NotAfter).UTC().Format(time.DateOnly))
+	if cs := m.CodesignInfo(); cs != nil {
+		fmt.Printf("code signing:  %s\n               valid until %s\n", cs.Subject, time.UnixMilli(cs.NotAfter).UTC().Format(time.DateOnly))
+	}
 	fmt.Printf("fingerprint:   %s\n\n", info.Fingerprint)
 	os.Stdout.Write(m.RootPEM())
 	return nil

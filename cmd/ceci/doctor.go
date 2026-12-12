@@ -304,6 +304,19 @@ func (d *doctor) checkDatabase(ctx context.Context, cfg *config.Config) {
 	default:
 		d.ok("Own CA", "CECI's certificate authority, valid until "+time.UnixMilli(soonest).Format("2006-01-02"))
 	}
+	var signing int
+	_ = a.Store.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM projects WHERE json_extract(signing_policy, '$.enabled') = 1`).Scan(&signing)
+	switch cs := cm.CodesignInfo(); {
+	case cs == nil && signing == 0:
+		d.info("Code signing", "not used (no project has signing enabled)")
+	case cs == nil:
+		d.info("Code signing", plural(signing, "project")+" can sign; the code-signing CA is created with the first signer certificate")
+	case time.Until(time.UnixMilli(cs.NotAfter)) < 90*24*time.Hour:
+		d.warn("Code signing", "the code-signing CA expires "+time.UnixMilli(cs.NotAfter).Format("2006-01-02"), "rotate it: ceci ca rotate-codesign")
+	default:
+		d.ok("Code signing", fmt.Sprintf("%s can sign; CA at /pki/codesign-ca.pem, valid until %s", plural(signing, "project"),
+			time.UnixMilli(cs.NotAfter).Format("2006-01-02")))
+	}
 	list, err := cm.List(ctx, certs.ListFilter{})
 	if err != nil {
 		d.fail("Certificates", err.Error(), "")

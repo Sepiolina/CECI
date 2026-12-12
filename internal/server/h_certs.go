@@ -513,7 +513,7 @@ func (s *Server) handleRenewCSR(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePKIInfo(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"ca": s.certs.CAInfo(), "service_url": s.certs.ServiceURL(), "mtls_listen": s.cfg.MTLSListen,
 		"client_auth": s.cfg.TLS.ClientAuth, "allowed_dirs": s.cfg.Inject.AllowedDirs, "allow_hooks": s.cfg.Inject.AllowHooks,
-		"default_ttl": config.FormatDuration(s.cfg.PKI.DefaultTTL.D())}
+		"default_ttl": config.FormatDuration(s.cfg.PKI.DefaultTTL.D()), "codesign_ca": s.certs.CodesignInfo()}
 	if c, err := s.certs.Get(r.Context(), certs.ServerName); err == nil {
 		out["server_cert"] = map[string]any{"names": append(c.Info.DNS, c.Info.IPs...), "not_after": c.NotAfter, "serial": c.Serial}
 	}
