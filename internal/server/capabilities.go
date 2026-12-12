@@ -39,7 +39,7 @@ func capabilitiesOf(p *auth.Principal, lic license.Status) *pki.Capabilities {
 	c := &pki.Capabilities{Subject: pki.ServiceURI(p.Name).String()}
 	var places []string
 	for _, b := range p.Bindings {
-		perms := auth.Roles[b.Role]
+		perms := p.RolePerms(b.Role)
 		if len(perms) == 0 {
 			continue
 		}

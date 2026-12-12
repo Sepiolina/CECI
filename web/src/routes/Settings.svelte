@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, enc, type AuditSettings, type Env, type Me, type PrincipalInfo, type TokenInfo, scoped } from '../lib/api';
+  import { api, ApiError, enc, type AuditSettings, type Env, type Me, type Perm, type PrincipalInfo, type RoleInfo, type TokenInfo, scoped } from '../lib/api';
   import { link } from '../lib/router.svelte';
   import { ask, can, currentProject, envs, loadEnvs, loadProjects, projects, session, setMe, toast, toastError, toggleTheme, ui } from '../lib/state.svelte';
   import { ago, bytes, copy } from '../lib/util';
@@ -155,6 +155,65 @@
       tokens = await api.get<TokenInfo[]>('/v1/tokens');
       if (can('admin')) principals = await api.get<PrincipalInfo[]>('/v1/principals');
     } catch (e) { toastError(e); }
+    if (can('admin')) loadRoles();
+  }
+
+  // ---------- roles (RFC-005 section 10.2) ----------
+  const allPerms: { perm: Perm; hint: string }[] = [
+    { perm: 'read', hint: 'list and read, secrets masked' },
+    { perm: 'reveal', hint: 'read secret values' },
+    { perm: 'write', hint: 'change configs and collections' },
+    { perm: 'admin', hint: 'environments, principals, tokens, settings' },
+    { perm: 'audit', hint: 'read the audit log' },
+    { perm: 'use', hint: 'carry licensed features (feature/…)' },
+    { perm: 'sign', hint: 'code signing' },
+  ];
+  let roles = $state<RoleInfo[]>([]);
+  const customRoles = $derived(roles.filter((r) => !r.builtin));
+  let roleEdit = $state<{ name: string; description: string; perms: Perm[]; isNew: boolean } | null>(null);
+
+  async function loadRoles() {
+    try {
+      roles = (await api.get<{ roles: RoleInfo[] }>('/v1/roles')).roles;
+    } catch { roles = []; } // only admins of everything may list roles
+  }
+
+  function openRole(r?: RoleInfo) {
+    roleEdit = r ? { name: r.name, description: r.description, perms: [...r.perms], isNew: false } : { name: '', description: '', perms: ['read'], isNew: true };
+  }
+
+  function togglePerm(p: Perm, on: boolean) {
+    if (!roleEdit) return;
+    roleEdit.perms = on ? [...roleEdit.perms.filter((x) => x !== p), p] : roleEdit.perms.filter((x) => x !== p);
+  }
+
+  async function saveRole(e: Event) {
+    e.preventDefault();
+    if (!roleEdit) return;
+    const r = roleEdit;
+    try {
+      if (r.isNew) await api.post('/v1/roles', { name: r.name, description: r.description, perms: r.perms });
+      else await api.patch(`/v1/roles/${enc(r.name)}`, { description: r.description, perms: r.perms });
+      toast(r.isNew ? `Created role ${r.name}` : `Saved role ${r.name}`);
+      roleEdit = null;
+      loadRoles();
+    } catch (err) { toastError(err); }
+  }
+
+  async function deleteRole(r: RoleInfo) {
+    const ok = await ask({ title: `Delete role "${r.name}"?`, message: 'Only a role that nothing is bound to can be deleted.', confirm: 'Delete', danger: true });
+    if (ok === null) return;
+    try {
+      await api.del(`/v1/roles/${enc(r.name)}`);
+      toast(`Deleted role ${r.name}`);
+      loadRoles();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const who = (err.body.bindings ?? []).map((b: { principal: string; scope: string }) => `${b.principal} @ ${b.scope}`);
+        const groups = (err.body.group_bindings ?? []).map((g: string) => `group ${g} (config file)`);
+        toast(`Still bound: ${[...who, ...groups].join(', ')}`, 'err');
+      } else toastError(err);
+    }
   }
 
   function openSvc(kind: 'service' | 'user') {
@@ -411,6 +470,36 @@
       </section>
     {/if}
 
+    {#if can('admin') && roles.length}
+      <section style="margin-top:24px">
+        <div class="row" style="margin-bottom:8px">
+          <h2 style="margin:0">Roles</h2>
+          <span class="faint small">A role is a set of permissions; a binding gives it to someone on a scope. Roles that grant admin or sign can only be changed by an owner.</span>
+          <button class="btn right" onclick={() => openRole()}><Icon name="plus" /> New role</button>
+        </div>
+        <div class="card flush">
+          <table class="t">
+            <thead><tr><th>Role</th><th>Permissions</th><th>Bound</th><th></th></tr></thead>
+            <tbody>
+              {#each roles as r (r.name)}
+                <tr>
+                  <td><b>{r.name}</b> {#if r.builtin}<span class="badge">built-in</span>{/if}{#if r.description}<div class="faint small">{r.description}</div>{/if}</td>
+                  <td>{#each r.perms as p}<span class="badge" class:warn={p === 'admin' || p === 'sign'}>{p}</span> {/each}</td>
+                  <td class="faint">{r.bindings}</td>
+                  <td style="text-align:right" class="nowrap">
+                    {#if !r.builtin}
+                      <button class="btn sm" onclick={() => openRole(r)}><Icon name="edit" size={13} /> Edit</button>
+                      <button class="btn sm danger" onclick={() => deleteRole(r)} title={r.bindings ? 'Remove its bindings first' : 'Delete'}><Icon name="trash" size={13} /></button>
+                    {/if}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    {/if}
+
   {:else if tab === 'audit' && as}
     <form class="card" onsubmit={saveAudit} style="max-width:720px">
       <div class="form-grid">
@@ -518,6 +607,11 @@
           {#if session.me?.can.owner && svc.kind === 'user'}<option value="owner">owner</option>{/if}
           <option value="auditor">auditor (audit log only)</option>
           <option value="signer">signer (code signing only)</option>
+          {#if customRoles.length}
+            <optgroup label="Custom roles">
+              {#each customRoles as r}<option value={r.name}>{r.name} ({r.perms.join(', ')})</option>{/each}
+            </optgroup>
+          {/if}
         </select>
       </label>
       <label class="field">Scope
@@ -540,6 +634,33 @@
   </Modal>
 {/if}
 
+{#if roleEdit}
+  {@const re = roleEdit}
+  <Modal title={re.isNew ? 'New role' : `Edit role ${re.name}`} onclose={() => (roleEdit = null)} width={560}>
+    <form id="roleform" style="display:grid;gap:12px" onsubmit={saveRole}>
+      {#if re.isNew}
+        <label class="field">Name <span class="hint">lower-case letters, digits, - and _, e.g. gigi-runtime</span>
+          <input class="input mono" bind:value={re.name} required pattern="[a-z][a-z0-9_\-]{'{'}1,31{'}'}" />
+        </label>
+      {/if}
+      <label class="field">Description <input class="input" bind:value={re.description} maxlength="200" placeholder="What it is for" /></label>
+      <div class="field">Permissions
+        {#each allPerms as p}
+          <label class="check"><input type="checkbox" checked={re.perms.includes(p.perm)} onchange={(ev) => togglePerm(p.perm, (ev.currentTarget as HTMLInputElement).checked)} /> <b>{p.perm}</b> <span class="faint small">{p.hint}</span></label>
+        {/each}
+      </div>
+      {#if (re.perms.includes('admin') || re.perms.includes('sign')) && !can('owner')}
+        <p class="hint">Only an owner can save a role that grants admin or sign.</p>
+      {/if}
+      {#if !re.isNew}<p class="faint small">Changes apply to everyone bound to this role from their next request.</p>{/if}
+    </form>
+    {#snippet footer()}
+      <button class="btn" onclick={() => (roleEdit = null)}>Cancel</button>
+      <button class="btn primary" form="roleform" disabled={re.perms.length === 0}>{re.isNew ? 'Create' : 'Save'}</button>
+    {/snippet}
+  </Modal>
+{/if}
+
 {#if tokOpen}
   <Modal title="New API token" onclose={() => (tokOpen = false)}>
     <form id="tokform" class="form-grid" onsubmit={createTok}>
@@ -554,7 +675,7 @@
       <label class="field">Expires after <input class="input" bind:value={tok.ttl} placeholder="never (or 90d)" /></label>
       <label class="field full">Scopes (optional)
         <input class="input mono" bind:value={tok.scopes} placeholder="proj/{projects.current}/env/prod/config/**:reveal" />
-        <span class="hint">Narrow the token below its owner's access. Format <code>glob:perm</code>; perms: read, reveal, write, admin, audit.</span>
+        <span class="hint">Narrow the token below its owner's access. Format <code>glob:perm</code>; perms: read, reveal, write, admin, audit, use, sign.</span>
       </label>
     </form>
     {#snippet footer()}

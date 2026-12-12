@@ -270,6 +270,7 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/principals", s.handleCreatePrincipal)
 			r.Patch("/principals/{id}", s.handleUpdatePrincipal)
 			r.Delete("/principals/{id}", s.handleDeletePrincipal)
+			s.roleRoutes(r)
 			r.Get("/tokens", s.handleListTokens)
 			r.Post("/tokens", s.handleCreateToken)
 			r.Delete("/tokens/{id}", s.handleDeleteToken)

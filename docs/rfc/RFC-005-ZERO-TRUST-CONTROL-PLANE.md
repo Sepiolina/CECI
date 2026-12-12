@@ -1363,15 +1363,49 @@ empty and every heartbeat answers 202.
 
 ### 10.2 Custom roles
 
-- `auth.Roles` stays as the built-in map; lookups go through `auth.RolePerms(name)`, which consults built-ins then an
-  in-memory copy of `roles`, swapped atomically after each committed change (`tx.AfterCommit`).
-- `Principal.Can`, `CanAny`, `Sees` and `RolesOn` switch from `Roles[b.Role]` to `RolePerms`. `ValidRole` accepts
-  custom names. Binding validation, OIDC `group_bindings` and the UI pick them up through the same function.
-- API: `GET/POST/PATCH/DELETE /v1/roles` (`admin` on `principals`; changing a role that grants `admin` or `sign` needs
-  `owner`). Deleting a role that is bound answers 409 with the bindings. Names must match `nameRe` and not equal a
-  built-in. Perms are a subset of the seven perms. Audit `role.create|update|delete` with the old and new perms.
-- Suggested presets shipped as docs, not rows: `gigi-runtime` (read, reveal, use), `workflow-publisher` (read,
-  sign), `audit-agent` (read, write on its collection), `vault-writer` (read, write, use).
+As built (PR 11, migration `0015_roles.sql`):
+
+- `auth.Roles` stays as the built-in map and always wins: a `roles` row can never shadow a built-in name, even one
+  written by hand. A custom role is a row `roles(name, description, perms, created_by/at, updated_by/at)` whose
+  `perms` is a non-empty JSON list of the seven perms in canonical order. `role_bindings.role` names either kind,
+  so existing bindings are unchanged.
+- **No cache.** The plan was an in-memory copy swapped after each commit. Instead, `loadPrincipal` resolves the
+  custom roles among the principal's bindings in the same read as the bindings, with one indexed query, and only
+  when there is a non-built-in name. A change therefore applies from the next request, across restores and
+  without a coherence problem. Principals with only built-in roles run exactly the old code path.
+- `Principal.RolePerms(role)` is the single lookup: built-ins first, then the loaded custom perms. An unknown role,
+  an unknown stored perm or a broken list grants nothing (fail closed). `Can`, `CanAny`, `Sees`, `RolesOn`,
+  `GrantScopes` (JWT narrowing) and the capability extension (`capabilitiesOf`) all use it. `RolesOn` leaves out
+  roles that grant nothing.
+- Binding validation (`setBindings`, also used for OIDC `group_bindings` at sign-in) accepts a built-in name or a
+  row that exists in the same transaction; anything else is `unknown role`.
+- API (`admin` on `principals`, like managing principals):
+  - `GET /v1/roles` → `{roles: [...], perms: [...]}`: built-ins first in a fixed order (`builtin: true`), then
+    custom roles by name, each with the number of stored bindings.
+  - `POST /v1/roles {name, description?, perms}`. Names match `^[a-z][a-z0-9_-]{1,31}$`; a name equal to a
+    built-in in any case is 409, as is an existing name. Perms are de-duplicated and put in canonical order.
+    Descriptions are one line of at most 200 characters.
+  - `PATCH /v1/roles/{name} {description?, perms?}`. Built-ins cannot be changed (400) and roles cannot be renamed.
+  - `DELETE /v1/roles/{name}`. A role that is still bound, or that `auth.oidc.group_bindings` in the config file
+    names, answers 409 `urn:ceci:problem:role-in-use` with `bindings` and `group_bindings`.
+  - Creating, changing or deleting a role that grants `admin` or `sign` **before or after** the change needs an
+    owner of `*`; the refusal is audited as `authz.owner`. Granting such a role in a binding follows the existing
+    rule (only `owner` itself is owner-only), the same as the built-in `admin`.
+  - Audit `role.create|update|delete` in the same transaction, with the old and new perms and description.
+- Fleet containment (section 9.6) judges roles by perms, not names: a fleet service may not hold any role that
+  grants `admin`, and outside its project only a read-only role on `trust`. A role may not start granting `admin`
+  while a service with an active fleet token or host holds it (409 naming the services). Enrollment re-checks
+  inside its transaction, so a role changed some other way still stops new hosts.
+- Capability certificates and JWTs record the perms at issue time. A role change reaches them at their next
+  renewal (hours for the short profiles); there is no trust event for role changes.
+- Suggested presets, shipped as docs and not rows:
+
+  | Name | Perms | Typical binding |
+  |---|---|---|
+  | `gigi-runtime` | read, reveal, use | `proj/<p>/env/<e>/**` plus `feature/<a>/<b>` |
+  | `workflow-publisher` | read, sign | `proj/<p>/signing` (owner creates it, since it grants sign) |
+  | `audit-agent` | read, write | `proj/<p>/env/<e>/kv/<collection>` |
+  | `vault-writer` | read, write, use | `proj/<p>/env/<e>/**` |
 
 ### 10.3 Shamir: offline backup splitting only (locked decision C13)
 
