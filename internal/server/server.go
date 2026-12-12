@@ -27,6 +27,7 @@ import (
 	"ceci/internal/license"
 	"ceci/internal/pki"
 	"ceci/internal/store"
+	"ceci/internal/tokens"
 	"ceci/internal/webui"
 )
 
@@ -41,6 +42,7 @@ type Server struct {
 	certs   *certs.Manager
 	backups *backup.Manager
 	license *license.Controller
+	keys    *tokens.Keys
 	log     *slog.Logger
 	trusted []netip.Prefix
 	version string
@@ -73,6 +75,8 @@ func New(d Deps) (*Server, error) {
 	if d.License != nil {
 		d.License.SetTrustSink(s)
 	}
+	s.keys = tokens.NewKeys(d.Store, d.Keyring, d.Audit, d.Config.Auth.JWT.RotateEvery.D())
+	s.keys.SetTrustSink(s)
 	for _, c := range d.Config.TrustedProxies {
 		p, err := netip.ParsePrefix(c)
 		if err != nil {
@@ -95,6 +99,7 @@ func (s *Server) Run(ctx context.Context) {
 	if s.license != nil {
 		go s.license.Run(ctx)
 	}
+	s.tickJWTKeys(ctx)
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {
@@ -104,7 +109,15 @@ func (s *Server) Run(ctx context.Context) {
 		case <-t.C:
 			s.auth.CleanupSessions(ctx)
 			s.pruneTrustEvents(ctx)
+			s.tickJWTKeys(ctx)
 		}
+	}
+}
+
+// tickJWTKeys moves the JWT signing keys along their schedule.
+func (s *Server) tickJWTKeys(ctx context.Context) {
+	if err := s.keys.Tick(ctx); err != nil && ctx.Err() == nil {
+		s.log.Error("JWT key rotation failed", "err", err)
 	}
 }
 
@@ -179,6 +192,7 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/pki/chain.pem", s.handlePKIFile("chain"))
 	r.Get("/pki/crl.pem", s.handlePKIFile("crl"))
 	r.Get("/pki/crl/{file}", s.handleIssuerCRL)
+	r.Get("/.well-known/jwks.json", s.handleJWKS)
 
 	r.Route("/v1", func(r chi.Router) {
 		r.Post("/auth/login", s.handleLogin)
@@ -199,6 +213,13 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/auth/password", s.handleChangePassword)
 			r.Get("/info", s.handleInfo)
 			r.Get("/trust/events", s.handleTrustEvents)
+			r.Post("/auth/token", s.handleMintToken)
+			r.Get("/auth/jwt-keys", s.handleListJWTKeys)
+			r.Post("/auth/jwt-keys/rotate", s.handleRotateJWTKeys)
+			r.Get("/audiences", s.handleListAudiences)
+			r.Post("/audiences", s.handleSaveAudience)
+			r.Patch("/audiences/{name}", s.handleSaveAudience)
+			r.Delete("/audiences/{name}", s.handleDeleteAudience)
 			r.Get("/stats", s.handleStats)
 
 			r.Get("/projects", s.handleListProjects)

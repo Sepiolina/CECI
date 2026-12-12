@@ -18,7 +18,8 @@ func TestExampleConfigLoads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.DataDir != dir || len(cfg.TrustedProxies) != 2 || cfg.Audit.Retention.Events.D() != 365*24*time.Hour {
+	if cfg.DataDir != dir || len(cfg.TrustedProxies) != 2 || cfg.Audit.Retention.Events.D() != 365*24*time.Hour ||
+		cfg.Auth.JWT.RotateEvery.D() != 7*24*time.Hour {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 }
@@ -60,5 +61,21 @@ func TestContainerEnv(t *testing.T) {
 	t.Setenv("CECI_METRICS_ALLOW_CIDRS", "nonsense")
 	if _, _, err := Load(""); err == nil {
 		t.Fatal("a bad CIDR from the environment was accepted")
+	}
+}
+
+func TestJWTRotateEvery(t *testing.T) {
+	c := Default()
+	c.Auth.JWT.RotateEvery = 0
+	if err := c.Validate(); err != nil || c.Auth.JWT.RotateEvery.D() != 7*24*time.Hour {
+		t.Fatalf("default: %v %v", err, c.Auth.JWT.RotateEvery)
+	}
+	c.Auth.JWT.RotateEvery = Duration(24 * time.Hour)
+	if err := c.Validate(); err == nil {
+		t.Fatal("rotate_every below 2d must be refused: the next key is published 24h ahead")
+	}
+	c.Auth.JWT.RotateEvery = Duration(48 * time.Hour)
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -8,8 +8,8 @@ import "encoding/asn1"
 // The root arc is the IANA Private Enterprise Number registered for CECI.
 // Until it is assigned, PEN is the RFC 5612 documentation number 32473, a
 // placeholder (RFC-005, decision C9). Builds with the "release" tag (the
-// GoReleaser builds) refuse to compile while it is set; see
-// oids_release.go. Nothing issues certificates carrying these OIDs yet.
+// GoReleaser builds of final, non-pre-release tags) refuse to compile while
+// it is set; see oids_release.go. Pre-release builds may carry it.
 const (
 	PEN            = 32473
 	placeholderPEN = 32473 // RFC 5612: reserved for documentation and examples

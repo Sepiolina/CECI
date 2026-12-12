@@ -12,9 +12,10 @@ id-ceci  OBJECT IDENTIFIER ::= { iso(1) org(3) dod(6) internet(1) private(4) ent
          -- PEN: an IANA Private Enterprise Number registered for CECI (pending; see below)
 ```
 
-**Status: blocked on an IANA Private Enterprise Number.** Registration is free
+**Status: waiting for an IANA Private Enterprise Number.** Registration is free
 (<https://www.iana.org/assignments/enterprise-numbers/>) and must be done by the project owner. Nothing in
-`id-ceci` may appear in a released certificate until the number is filled in here.
+`id-ceci` may appear in a *final* release until the number is filled in here. Development and pre-release builds
+use the placeholder below (amended 2026-12-12).
 
 Alternatives that were checked and rejected:
 
@@ -29,9 +30,11 @@ Until the PEN is assigned (locked decision C9), code and tests use the **RFC 561
 - Every OID is defined once, in `internal/pki/oids.go`; nothing else spells an OID.
 - A unit test checks that every sub-identifier fits in `int32` and that a test certificate carrying every extension,
   EKU and policy OID round-trips through `x509.ParseCertificate`.
-- A release guard (a test that runs in the release workflow) fails while the root arc is still `1.3.6.1.4.1.32473`,
-  so no release can ship with the placeholder. The assigned PEN replaces it before PR 6, the first PR that puts these
-  OIDs into real certificates.
+- A release guard (`internal/pki/oids_release.go`, compiled with `-tags release` in the release workflow and in
+  GoReleaser) fails while the root arc is still `1.3.6.1.4.1.32473`, so no final release can ship with the
+  placeholder. Pre-release tags (`v1.2.0-rc1`) build without that tag and may carry it (Mai, 2026-12-12), so PR 6,
+  the first PR that puts these OIDs into real certificates, can be built and tried before the number arrives.
+  Certificates issued with the placeholder must be reissued after the swap.
 
 Throughout this document `id-ceci` stands for the root arc above.
 

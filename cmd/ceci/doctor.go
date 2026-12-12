@@ -23,6 +23,7 @@ import (
 	"ceci/internal/certs"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
+	"ceci/internal/pki"
 	"ceci/internal/store"
 )
 
@@ -258,6 +259,7 @@ func (d *doctor) checkDatabase(ctx context.Context, cfg *config.Config) {
 	}
 
 	d.checkLicense(ctx, a)
+	d.checkTokens(ctx, cfg, a)
 
 	if res, err := a.Audit.Verify(ctx); err != nil {
 		d.fail("Audit log", err.Error(), "")
@@ -323,6 +325,26 @@ func (d *doctor) checkDatabase(ctx context.Context, cfg *config.Config) {
 		d.warn("Certificates", fmt.Sprintf("%d expire soon: %s", len(soon), short(soon)), "renew them on the Certificates page")
 	default:
 		d.ok("Certificates", fmt.Sprintf("%d tracked, none expiring soon", len(list)))
+	}
+}
+
+// checkTokens: POST /v1/auth/token needs public_url as the token issuer
+// (RFC-005 section 6.4), and the build may still carry the placeholder
+// enterprise number for CECI's certificate OIDs (decision C9).
+func (d *doctor) checkTokens(ctx context.Context, cfg *config.Config, a *app.App) {
+	var audiences int
+	_ = a.Store.R.QueryRowContext(ctx, "SELECT COUNT(*) FROM token_audiences").Scan(&audiences)
+	switch {
+	case cfg.PublicURL == "" && audiences > 0:
+		d.warn("Service tokens", plural(audiences, "audience")+" set up, but public_url is empty: minting is refused (503)",
+			"set public_url in ceci.yaml to the address services use, e.g. https://ceci.example.com")
+	case cfg.PublicURL == "":
+		d.info("Service tokens", "off until public_url is set in ceci.yaml (it is the token issuer)")
+	default:
+		d.ok("Service tokens", "issuer "+cfg.PublicURL+", keys at "+strings.TrimRight(cfg.PublicURL, "/")+"/.well-known/jwks.json")
+	}
+	if pki.PENIsPlaceholder() {
+		d.info("Certificate OIDs", fmt.Sprintf("pre-release build: placeholder enterprise number %d (RFC 5612)", pki.PEN))
 	}
 }
 

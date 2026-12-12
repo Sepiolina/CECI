@@ -197,8 +197,8 @@ func (s *Server) writeMetrics(r *http.Request, w *metricWriter) {
 		w.val("ceci_http_request_duration_seconds_sum", h.sum, "route", rt)
 		w.val("ceci_http_request_duration_seconds_count", h.n, "route", rt)
 	}
-	w.head("ceci_denied_total", "counter", "Refused requests by reason: login, permission, ip, row, metrics, license.")
-	for _, why := range []string{"login", "permission", "ip", "row", "metrics", "license"} {
+	w.head("ceci_denied_total", "counter", "Refused requests by reason: login, permission, ip, row, metrics, license, token.")
+	for _, why := range []string{"login", "permission", "ip", "row", "metrics", "license", "token"} {
 		w.val("ceci_denied_total", s.metrics.denied[why], "reason", why)
 	}
 	w.head("ceci_kv_expired_total", "counter", "Expired keys removed by the sweeper.")

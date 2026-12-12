@@ -160,6 +160,15 @@ type AuthConfig struct {
 	// must set it up right after signing in). OIDC users use their provider's.
 	TOTP string     `yaml:"totp"`
 	OIDC OIDCConfig `yaml:"oidc"`
+	// JWT is the signing of short-lived tokens for downstream services
+	// (POST /v1/auth/token, RFC-005 section 6).
+	JWT JWTConfig `yaml:"jwt"`
+}
+
+// JWTConfig controls the JWT signing keys. A new key is published in the
+// JWKS 24 hours before it signs, so rotate_every must be at least 2 days.
+type JWTConfig struct {
+	RotateEvery Duration `yaml:"rotate_every"`
 }
 
 // LocalLoginEnabled reports whether every user may sign in with a password.
@@ -246,7 +255,7 @@ func Default() *Config {
 		Backup:         BackupConfig{Schedule: "0 3 * * *", Keep: 14},
 		Metrics:        MetricsConfig{Enabled: true, AllowCIDRs: []string{"127.0.0.1/32", "::1/128"}},
 		TrustedProxies: []string{"127.0.0.1/32", "::1/128"},
-		Auth:           AuthConfig{SessionTTL: Duration(7 * 24 * time.Hour)},
+		Auth:           AuthConfig{SessionTTL: Duration(7 * 24 * time.Hour), JWT: JWTConfig{RotateEvery: Duration(7 * 24 * time.Hour)}},
 		Audit: AuditConfig{
 			Reads:            "sampled",
 			ReadSampleWindow: Duration(10 * time.Minute),
@@ -385,6 +394,12 @@ func (c *Config) Validate() error {
 	default:
 		return errors.New("auth.totp must be optional or required")
 	}
+	if c.Auth.JWT.RotateEvery.D() == 0 {
+		c.Auth.JWT.RotateEvery = Duration(7 * 24 * time.Hour)
+	}
+	if c.Auth.JWT.RotateEvery.D() < 48*time.Hour {
+		return errors.New("auth.jwt.rotate_every must be at least 2d (a new key is published 24h before it signs)")
+	}
 	if !c.Auth.LocalLoginEnabled() && !c.Auth.OIDC.Enabled {
 		return errors.New("auth.local_login: false needs auth.oidc.enabled: true, or nobody but owners could sign in")
 	}
@@ -481,6 +496,8 @@ auth:
     group_bindings:             # provider group -> CECI roles, refreshed at every sign-in
       # ceci-admins: [{role: admin, scope: "**"}]
       # devs:        [{role: editor, scope: "proj/shop/env/dev/**"}]
+  jwt:
+    rotate_every: 7d            # signing key for POST /v1/auth/token; published in /.well-known/jwks.json 24h ahead
 
 audit:
   reads: sampled                # sampled | all | none

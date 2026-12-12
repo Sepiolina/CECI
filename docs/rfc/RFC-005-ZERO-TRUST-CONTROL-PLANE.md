@@ -188,6 +188,12 @@ CREATE TABLE cert_profiles (
 
 Issued JWTs are **not** stored (stateless, short TTL). Revocation is by subject (section 6.6).
 
+*(As built in PR 5.)* PR 5 created `0010_tokens.sql` with `signing_keys` and `token_audiences` only. `cert_profiles`
+comes with capability certificates (PR 6) in its own migration, so every later migration number in this section
+is one higher than written here (see `M5-PROGRESS.md`). Two partial unique indexes allow at most one `active` and one
+`next` key per `(purpose, alg)`. A retired key keeps its row (public key, dates) for the record, but its
+`private_enc` and `dek` are overwritten with empty blobs.
+
 ### 3.4 `0011_codesign.sql` (M5C)
 
 ```sql
@@ -684,6 +690,33 @@ Response: `{"access_token": "…", "token_type": "Bearer", "expires_in": 600, "s
 Tokens minted here are **for downstream services only**. CECI's own API keeps accepting only `ceci_pat_` tokens,
 sessions and mTLS; a JWT sent to CECI is answered 401 as today (section 12, C16).
 
+*(As built in PR 5.)* `internal/server/h_token.go` with `tokens.Decide`:
+- Containment is `auth.Contains`. It is computed over segment positions, so runs of `**` stay polynomial, and it
+  errs towards "not contained". A whole glob `*` means everything, as in `auth.Match`. An exhaustive test checks
+  that it is sound against `Match` for every glob of up to three segments, and a fuzz test does the same for any
+  input.
+- `auth.Narrow(candidates, limits...)` keeps a candidate only when every limit set covers it, then drops
+  candidates that another kept candidate covers. The limit sets are: the caller's role-binding globs per
+  permission (legacy `env/…` normalized), the API token's scopes when it has any, the audience ceiling, and the
+  **place**, which is `proj/<p>/**`, or `proj/<p>/env/<e>/**` when `env` is given. The place limit is an addition
+  to step 3, so a token never reaches past the project and environment it names. When the scopes are omitted,
+  the candidates are every entry of every limit set. Token scopes can carry `read`, `reveal`, `write` and `admin`.
+  Audience ceilings accept only those four.
+- Network policies (not in the original text): an `env` whose policy refuses the caller's address (or requires
+  mTLS) is refused with 403 and audited like `ip_denied`. Without `env`, a granted scope is dropped when it reaches
+  an environment of the project whose policy refuses the caller. A caller cannot carry access it could not use
+  itself.
+- Statuses: `kind != service` 403; unknown audience 404; a project or environment the caller cannot see 404;
+  audience limited to another project 403; `require_mtls` without mTLS 403; empty result 403; malformed scope,
+  entitlement or `ttl` 400. Every 403 and 404 is written with `audit.Log` (`token.mint`, outcome deny) and
+  counted in `ceci_denied_total{reason="token"}`. `public_url` unset gives 503.
+- `ttl` above the audience maximum or 1 h is capped, not refused, and `expires_in` reports what was granted. Over
+  mTLS, a client certificate that ends in under a second gives 403.
+- Audiences: `GET /v1/audiences` (read on `audiences`), `POST /v1/audiences`, `PATCH`/`DELETE
+  /v1/audiences/{name}` (admin on `audiences`). Each change is audited in the same transaction. Names are
+  `^[a-z0-9][a-z0-9._-]{0,62}$` and cannot change (a name is the `aud` claim). `max_ttl` is 1 min–1 h, and
+  `require_mtls` defaults to true. Deleting an audience does not invalidate tokens already minted for it.
+
 ### 6.3 New permissions
 
 `auth.Perm` gains two values, both checked only on new resources, so built-in role semantics for M1–M4 resources
@@ -696,6 +729,10 @@ do not change:
 
 A service still needs a **binding** on `feature/gigi/**` (for example `service @ feature/gigi/**`) to carry GIGI
 entitlements; the role grant alone matches nothing.
+
+*(As built in PR 5.)* `auth.PermUse` and `auth.PermSign`; `ParseScope` accepts both, so an API token can be limited
+to `feature/gigi/**:use`. A scoped API token carries an entitlement only with such a scope. The 402 on *adding* a
+`feature/…` binding while unlicensed (section 5.5) is not enforced yet: gating starts in PR 7 (section 13).
 
 ### 6.4 JWT format
 
@@ -723,6 +760,14 @@ import): fetch JWKS, check `alg = EdDSA`, `typ = ceci+jwt`, `iss`, `aud`, time c
 `cnf` is present require the TLS peer certificate hash to match.
 
 Signing uses `go-jose/v4` (already in `go.mod`), which supports `EdDSA` and JWKS (`jose.JSONWebKeySet`).
+
+*(As built in PR 5.)* The verifier is `pkg/verify` (`Verifier.Verify(token, jwks, peerCert)`, `FetchJWKS`,
+`CertThumbprint`). It accepts only compact JWS with exactly one EdDSA signature, `typ` `ceci+jwt`, a `kid` in the
+set, and `ver` 1, `iss`, `aud`, a `ceci://` subject, and time claims within 60 s. When `cnf` is present, it
+requires the TLS peer certificate's SHA-256 thumbprint, compared in constant time. `RequireCnf` refuses unbound
+tokens. The claims struct is shared with the minter (`tokens.Claims = verify.Claims`). The module path is `ceci`,
+so another repository imports it with a `replace` directive, or copies the one file. `lic_exp` is in seconds.
+`jti` is 128 random bits, base64url. `sid` is the cert serial (mTLS) or the API token id.
 
 ### 6.5 Short-lived certificate profiles
 
@@ -755,6 +800,22 @@ for fleet-enrolled agents). Polling stays as the fallback.
 - **Revocation of tokens** is by subject: disabling a service, revoking its certificate or revoking a host emits a
   trust event (`principal.disabled`, `cert.revoked`, `host.revoked`); downstream services drop cached
   authorizations for that `sub`/`cnf`/`host`. Maximum exposure without the stream is the token TTL.
+
+*(As built in PR 5.)* `internal/tokens.Keys`. Ed25519 seeds are sealed with the keyring (AAD
+`signing_keys/<kid>`). `kid` is base64url(SHA-256(public key))[:22]. `Tick` runs when the server starts and then
+hourly:
+- It creates the first key directly as `active`.
+- It publishes `next` 24 h before the active key reaches `rotate_every`.
+- It promotes `next` 24 h after it was published. The old key becomes `retiring`, with `expires_at` set to
+  promotion + 2 h (`MaxTTL` + 1 h).
+- It retires and wipes retiring keys whose `expires_at` has passed.
+
+`auth.jwt.rotate_every` is at least 2 days (config error otherwise), default 7 days. The JWKS is served as
+`application/jwk-set+json`. **Emergency rotation** retires every published key at once, including a `next` key that
+was already published: they may share the cause. A fresh key then signs right away, so earlier tokens stop
+verifying as soon as verifiers refetch. `GET /v1/auth/jwt-keys` (admin on `jwt-keys`) lists kids, states and dates,
+never key material. Every change is audited (`jwt.key.rotate`; actor `system` for scheduled steps; owner and
+reason for emergencies). A server that is not running does not rotate, and `Signer` creates the first key on demand.
 
 ---
 
@@ -885,7 +946,7 @@ project, reason required) → CRL rebuild, trust events `cert.revoked` (`purpose
 | `cert.revoked` | `{serial, issuer_kid, purpose, reason, at, sub, host}` | `revokeTx`, host revoke, signer revoke |
 | `crl.updated` | `{issuer_kid, url}`, plus `legacy: true` for `/pki/crl.pem` (CRLs are rebuilt lazily, so no number yet) | revocation |
 | `ca.rotated` | `{purpose, old_kid, new_kid}` | intermediate rotation |
-| `jwks.rotated` | `{kids}` | key rotation / emergency rotation |
+| `jwks.rotated` | `{kids, active, retired, reason}` | key rotation / emergency rotation (as built in PR 5: `kids` = the published set after the change, `reason` = `scheduled` or `emergency`, never the owner's free-text reason) |
 | `principal.disabled` | `{sub, kind, name, why}`; `sub` is `ceci://svc/<name>` for services, `user:<name>` for users; `why` is `disabled` or `deleted` | principal disabled or deleted |
 | `host.revoked` | `{host, serial}` | fleet revoke (also emits `cert.revoked`) |
 | `artifact.revoked` | `{digest_alg, digest, receipt}` | artifact revoke |
@@ -1038,7 +1099,7 @@ Each item: what conflicts, then the resolution this RFC adopts. Items marked **l
 | C6 | "Code-signing certs … ML-DSA" implied by the PQ goal: Go's `crypto/x509` cannot create ML-DSA certificates, and Windows/OpenSSL verifiers would not accept them | X.509 signer certs stay ECDSA P-256; post-quantum protection for releases will come from an ML-DSA-65 signature in the release attestation envelope (path B), added with Go 1.27 (C7). Revisit when `crypto/x509` supports ML-DSA |
 | C7 **locked** | ML-DSA source: `go.mod` is `go 1.26.0`; stdlib `crypto/mldsa` exists from Go 1.27 ([pkg.go.dev](https://pkg.go.dev/crypto/mldsa@go1.27.0)); the brief names `circl` | **No circl; stdlib only; do not wait for Go 1.27.** The envelope is algorithm-agile and multi-signature from day one (`signatures: [{alg, key_id, sig}]` behind `Signer`/`Verifier`, section 4). M5 ships on the current Go with `crypto/ed25519` only. ML-DSA-65 via `crypto/mldsa` is a backward-compatible addition later: first `optional`, then `required` (section 4.3 migration table) |
 | C8 | The repository is MIT-licensed: anyone can rebuild without the check | State it openly: licensing is a transparent, contractual control for official builds, not DRM. Community builds run `UNLICENSED` with every M1–M4 and platform M5 feature (section 5.5) |
-| C9 **locked** | "1.3.6.1.4.1.[YOUR_PEN_OR_TEMP_OID]": there is no temporary PEN, and borrowing someone else's arc is squatting. The registration-free UUID arc `2.25.<uuid>` was tried and **does not work**: Go's `x509.ParseCertificate` rejects certificates whose extension OID has a 128-bit component (`malformed extension OID field`) | Mai registers an IANA PEN. Until it is assigned, every OID lives in **one file, `internal/pki/oids.go`**, under the RFC 5612 documentation PEN `1.3.6.1.4.1.32473` as a compile-time placeholder for PRs 1–5. A release guard refuses to build or tag a release while the placeholder is set, and the assigned PEN is swapped in before PR 6. A unit test checks that every sub-identifier fits in `int32` and that a test certificate using every OID round-trips through `x509.ParseCertificate` |
+| C9 **locked** | "1.3.6.1.4.1.[YOUR_PEN_OR_TEMP_OID]": there is no temporary PEN, and borrowing someone else's arc is squatting. The registration-free UUID arc `2.25.<uuid>` was tried and **does not work**: Go's `x509.ParseCertificate` rejects certificates whose extension OID has a 128-bit component (`malformed extension OID field`) | Mai registers an IANA PEN. Until it is assigned, every OID lives in **one file, `internal/pki/oids.go`**, under the RFC 5612 documentation PEN `1.3.6.1.4.1.32473` as a compile-time placeholder for PRs 1–5. A release guard refuses to build or tag a release while the placeholder is set, and the assigned PEN is swapped in before PR 6. A unit test checks that every sub-identifier fits in `int32` and that a test certificate using every OID round-trips through `x509.ParseCertificate`. **Amended 2026-12-12 (Mai):** PR 6 may start on the placeholder. The release guard blocks only final tags (`v1.2.0`). Pre-release tags (`v1.2.0-rc1`) build with `-tags prerelease` and may ship the placeholder. Certificates they issue carrying CECI OIDs must be reissued after the swap |
 | C10 **locked** | Existing bug: `/pki/crl.pem` is signed by the **current** intermediate but lists serials issued by **previous** intermediates; RFC 5280 verifiers ignore those entries | Per-issuer CRLs (section 7.4), `issuer_fp` on `cert_serials`, scoped to PR 4. CECI's own deny-list is unaffected |
 | C11 | `buildRequest` refuses TTLs under 1 h; code-signing needs 15 min | Separate code-signing issue path with its own 15 min–24 h bounds; the M1–M4 minimum is unchanged |
 | C12 | Four-eyes `change_requests` has `env_id NOT NULL` and an action CHECK; signing requests don't fit | New `signing_requests` table, same decision rules |
@@ -1096,7 +1157,8 @@ first takes effect in PR 7 and PR 10, where the gated features themselves arrive
 
 ## 15. Open questions
 
-1. The IANA PEN number (C9), needed before PR 6.
+1. The IANA PEN number (C9). No longer blocks PR 6 (Mai, 2026-12-12): PR 6 builds on the placeholder, pre-release
+   tags may ship it, final releases stay blocked until it is set.
 2. Should `max_agents` also count single-use-enrolled services, or only fleet hosts (this RFC: fleet hosts only)?
 3. Default JWT rotation period (7 d proposed) and default audience TTL (15 min proposed).
 4. Is `instance` binding (license bound to the root CA fingerprint) wanted, given that a CA rebuild then needs a new
