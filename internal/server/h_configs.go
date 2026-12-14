@@ -33,6 +33,7 @@ type ConfigFile struct {
 	Name        string   `json:"name"`
 	Format      string   `json:"format"`
 	SecretKeys  []string `json:"secret_keys"`
+	Interpolate bool     `json:"interpolate"`
 	HeadVersion int      `json:"head_version"`
 	Size        int      `json:"size"`
 	SHA256      string   `json:"sha256"`
@@ -50,7 +51,7 @@ type ConfigVersion struct {
 	CreatedAt int64  `json:"created_at"`
 }
 
-const configSelect = `SELECT f.id, p.name, e.name, f.name, f.format, f.secret_keys, f.head_version, f.created_at, f.updated_at,
+const configSelect = `SELECT f.id, p.name, e.name, f.name, f.format, f.secret_keys, f.interpolate, f.head_version, f.created_at, f.updated_at,
 	COALESCE(v.size, 0), COALESCE(v.sha256, ''), COALESCE(v.author, '')
 	FROM config_files f JOIN environments e ON e.id = f.env_id JOIN projects p ON p.id = e.project_id
 	LEFT JOIN config_versions v ON v.file_id = f.id AND v.version = f.head_version`
@@ -58,7 +59,7 @@ const configSelect = `SELECT f.id, p.name, e.name, f.name, f.format, f.secret_ke
 func scanConfig(sc interface{ Scan(...any) error }) (*ConfigFile, error) {
 	c := &ConfigFile{}
 	var sk string
-	if err := sc.Scan(&c.ID, &c.Project, &c.Env, &c.Name, &c.Format, &sk, &c.HeadVersion, &c.CreatedAt, &c.UpdatedAt,
+	if err := sc.Scan(&c.ID, &c.Project, &c.Env, &c.Name, &c.Format, &sk, &c.Interpolate, &c.HeadVersion, &c.CreatedAt, &c.UpdatedAt,
 		&c.Size, &c.SHA256, &c.UpdatedBy); err != nil {
 		return nil, err
 	}
@@ -192,25 +193,61 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// render=0 returns the template, render=1 the rendered content. Only files
+	// with interpolation on are rendered, by default except for meta=1 (the
+	// editor's view, which must always be the template).
+	meta := q.Get("meta") == "1"
+	render := c.Interpolate && !meta
+	switch q.Get("render") {
+	case "":
+	case "0":
+		render = false
+	case "1":
+		render = c.Interpolate
+	default:
+		problem(w, 400, "render must be 0 or 1")
+		return
+	}
 	content, ver, err := s.loadVersion(r.Context(), s.st.R, c.ID, version)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.logReveal(r, "config.read", res, env, map[string]any{"version": version})
+	out := content
+	detail := map[string]any{"version": version}
+	if render {
+		var n int
+		if out, n, err = s.renderConfig(r, c, content); err != nil {
+			s.failRender(w, r, err)
+			return
+		}
+		detail["rendered"], detail["kv_reads"] = true, n
+	}
+	s.logReveal(r, "config.read", res, env, detail)
 	w.Header().Set("ETag", strconv.Quote(strconv.Itoa(c.HeadVersion)))
-	if q.Get("meta") == "1" {
-		writeJSON(w, 200, map[string]any{"config": c, "version": ver, "content": string(content)})
+	if meta {
+		body := map[string]any{"config": c, "version": ver, "content": string(content)}
+		if render {
+			body["rendered"] = string(out)
+		}
+		writeJSON(w, 200, body)
 		return
 	}
-	out, ctype, err := configs.Render(c.Format, q.Get("format"), content)
+	out, ctype, err := configs.Render(c.Format, q.Get("format"), out)
 	if err != nil {
-		problem(w, 400, err.Error())
+		status := 400
+		if render { // the template parsed on save; the values broke it
+			status = 422
+		}
+		problem(w, status, err.Error())
 		return
 	}
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Ceci-Version", strconv.Itoa(version))
+	if render {
+		w.Header().Set("X-Ceci-Rendered", "1")
+	}
 	w.Write(out)
 }
 
@@ -220,6 +257,7 @@ type putConfigInput struct {
 	Message     string    `json:"message"`
 	Reason      string    `json:"reason"`
 	SecretKeys  *[]string `json:"secret_keys"`
+	Interpolate *bool     `json:"interpolate"`
 	BaseVersion *int      `json:"base_version"`
 }
 
@@ -242,7 +280,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var result *ConfigFile
-	unchanged := false
+	unchanged, created := false, false
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
 		env, err := getEnv(r.Context(), tx, pj, envName)
 		if err != nil {
@@ -290,15 +328,30 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 				b, _ := json.Marshal(*in.SecretKeys)
 				sk = string(b)
 			}
-			if _, err := tx.ExecContext(r.Context(), `INSERT INTO config_files(env_id, name, format, secret_keys, created_at, updated_at)
-				VALUES(?,?,?,?,?,?)`, env.ID, name, format, sk, now, now); err != nil {
+			interpolate := in.Interpolate != nil && *in.Interpolate
+			if _, err := tx.ExecContext(r.Context(), `INSERT INTO config_files(env_id, name, format, secret_keys, interpolate, created_at, updated_at)
+				VALUES(?,?,?,?,?,?,?)`, env.ID, name, format, sk, interpolate, now, now); err != nil {
 				return err
 			}
 			if cur, err = getConfig(r.Context(), tx, pj, envName, name); err != nil {
 				return err
 			}
+			created = true
 		}
 		detail := map[string]any{}
+		// A new file was inserted with its flag; an existing one changes here.
+		interpChanged := in.Interpolate != nil && *in.Interpolate != cur.Interpolate
+		if interpChanged {
+			if _, err := tx.ExecContext(r.Context(), "UPDATE config_files SET interpolate = ?, updated_at = ? WHERE id = ?",
+				*in.Interpolate, now, cur.ID); err != nil {
+				return err
+			}
+			cur.Interpolate = *in.Interpolate
+			detail["interpolate"] = cur.Interpolate
+		}
+		if cur.HeadVersion == 0 && cur.Interpolate {
+			detail["interpolate"] = true
+		}
 		if format != cur.Format || in.SecretKeys != nil {
 			sk := cur.SecretKeys
 			if in.SecretKeys != nil {
@@ -316,8 +369,8 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			if len(content) > maxConfigSize {
 				return errStatus(413, "config is larger than %d bytes", maxConfigSize)
 			}
-			if _, err := configs.Parse(format, content); err != nil {
-				return errStatus(400, "%s", err.Error())
+			if err := checkConfigContent(format, content, cur.Interpolate); err != nil {
+				return err
 			}
 			sum := crypto.SHA256Hex(content)
 			if sum == cur.SHA256 && cur.HeadVersion > 0 {
@@ -347,6 +400,15 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if interpChanged && cur.Interpolate && in.Content == nil && cur.HeadVersion > 0 {
+			head, _, err := s.loadVersion(r.Context(), tx, cur.ID, cur.HeadVersion)
+			if err != nil {
+				return err
+			}
+			if err := checkConfigContent(format, head, true); err != nil {
+				return err
+			}
+		}
 		if len(detail) > 0 {
 			action := "config.update"
 			if cur.HeadVersion == 0 {
@@ -363,6 +425,8 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			}
 			if v, ok := detail["version"].(int); ok {
 				s.publishAfter(tx, change{Kind: "config", Op: "put", Project: pj, Env: envName, Name: name, Rev: int64(v)})
+			} else if interpChanged { // same template, different output
+				s.publishAfter(tx, change{Kind: "config", Op: "put", Project: pj, Env: envName, Name: name, Rev: int64(cur.HeadVersion)})
 			}
 		}
 		result, err = getConfig(r.Context(), tx, pj, envName, name)
@@ -373,10 +437,22 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := 200
-	if result.HeadVersion == 1 && !unchanged {
+	if created {
 		status = 201
 	}
 	writeJSON(w, status, map[string]any{"config": result, "unchanged": unchanged})
+}
+
+// checkConfigContent validates content on write: a template when
+// interpolation is on, the file itself otherwise.
+func checkConfigContent(format string, content []byte, interpolate bool) error {
+	if interpolate {
+		return validateTemplate(format, content)
+	}
+	if _, err := configs.Parse(format, content); err != nil {
+		return errStatus(400, "%s", err.Error())
+	}
+	return nil
 }
 
 // keyChanges summarises which keys were added/removed/changed, never values.

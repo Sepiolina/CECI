@@ -143,10 +143,11 @@ func (s *Server) fourEyes(w http.ResponseWriter, r *http.Request, action string)
 		return true
 	}
 	var in struct {
-		Content *string `json:"content"`
-		Format  string  `json:"format"`
-		Reason  string  `json:"reason"`
-		Message string  `json:"message"`
+		Content     *string `json:"content"`
+		Format      string  `json:"format"`
+		Reason      string  `json:"reason"`
+		Message     string  `json:"message"`
+		Interpolate *bool   `json:"interpolate"`
 	}
 	if action != "delete" {
 		if err := json.Unmarshal(body, &in); err != nil {
@@ -194,6 +195,9 @@ func (s *Server) fourEyes(w http.ResponseWriter, r *http.Request, action string)
 		if ch := keyChanges(format, old, []byte(*in.Content)); ch != nil {
 			summary = ch
 		}
+	}
+	if action == "put" && in.Interpolate != nil && (cur == nil || cur.Interpolate != *in.Interpolate) {
+		summary["interpolation"] = []string{map[bool]string{true: "on", false: "off"}[*in.Interpolate]}
 	}
 	p := principal(r)
 	pl, _ := json.Marshal(changePayload{Method: r.Method, Query: r.URL.RawQuery, Body: body})

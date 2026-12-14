@@ -21,11 +21,13 @@ import (
 	"ceci/internal/audit"
 	"ceci/internal/auth"
 	"ceci/internal/config"
+	"ceci/internal/interp"
 	"ceci/internal/policy"
 	"ceci/internal/store"
 )
 
-var collNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+// collNameRe is shared with ${kv:…} references in configs.
+var collNameRe = interp.CollectionRe
 var labelKeyRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 
 func collResource(pj, env, coll string) string { return envResource(pj, env) + "/kv/" + coll }
