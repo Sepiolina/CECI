@@ -338,6 +338,8 @@ CREATE TABLE roles (
 ALTER TABLE config_files ADD COLUMN interpolate INTEGER NOT NULL DEFAULT 0;
 ```
 
+*(As built in PR 12.)* The file is `0016_interpolation.sql`, with exactly this column.
+
 The offline Shamir utility (section 10.3) needs no schema: it never touches the database.
 
 ### 3.8 Migration safety
@@ -1361,6 +1363,36 @@ empty and every heartbeat answers 202.
 - Value encoding: `string` values verbatim; `json` values as compact JSON; `bytes` values refused (422).
 - `ceci run` and `?format=dotenv|json|yaml|export` render before parsing.
 
+As built (PR 12, migration `0016_interpolation.sql`, package `internal/interp`, `internal/server/interp.go`):
+
+- `internal/interp` is storage-free: `Render(template, resolver, limits)`, `Validate` and `Refs`. The server's
+  resolver does the per-reference checks; `collNameRe` is `interp.CollectionRe`, so both always agree.
+- `PUT …/configs/{name}` takes `interpolate: true|false` (alone or with `content`); the flag is in `ConfigFile`
+  and audited in `config.create`/`config.update` detail. Turning it on validates the stored template. With the
+  flag on, a save validates the reference grammar and the 256-reference limit (400), then the format with every
+  reference replaced by `0`, so a bare `"port": ${kv:db/port}` in JSON/TOML/YAML is accepted. Four-eyes
+  environments queue a toggle like any other change; its summary shows `interpolation: on|off`. A toggle
+  without a new version still publishes a `config` change event (same `rev`), because the output changed.
+- `GET`: `render` must be `0` or `1` (400 otherwise). `meta=1` (the editor) always returns the template in
+  `content`; `meta=1&render=1` adds `rendered`. Rendered responses carry `X-Ceci-Rendered: 1`; `ETag` and
+  `X-Ceci-Version` stay the template version. `?version=N` renders that template against current KV values.
+  A format conversion that fails only because of the values (e.g. a `"` inside a JSON string) answers 422.
+  `reveal` (single key) and `compare` work on templates.
+- Refusals: a missing `read` on the key answers **403** naming the reference (audited `authz.read` deny with
+  `via`). A row hidden by private access or RLS answers **422 `key not found`**, the same as a key that does not
+  exist, exactly as KV `GET` answers 404 for both; the row refusal is still audited (`kv.get` deny). Missing
+  collection, `bytes` values, syntax errors, limits and cycles are 422. The network policy is the config's own
+  environment, already enforced by the route guard.
+- Reads are audited only after the whole render succeeded, once per distinct key, as `kv.get` (the existing KV
+  read action, so audit filters stay uniform) with `via: config/<name>`, through the collection's `audit_reads`.
+  The `config.read` event gets `rendered: true` and `kv_reads`.
+- Each distinct reference is resolved once per render; the 256 limit counts every occurrence, nested ones
+  included. JSON values are not rendered again (only `string` values are templates).
+- Known limit: changing a KV value does not emit a `config` change event, although the rendered output changes.
+  Clients that cache rendered configs should also watch the referenced collections (`?watch=1`).
+- UI: a **KV references** card in the config editor (toggle, syntax help, **Preview rendered** of the saved
+  version) and a `kv` badge in the Configs matrix.
+
 ### 10.2 Custom roles
 
 As built (PR 11, migration `0015_roles.sql`):
@@ -1496,7 +1528,7 @@ section's status. No PR changes the behaviour of an M1–M4 route.
 | **9 · M5D-1** inventory + heartbeat | `hosts`, heartbeat batching, inventory API with keyset paging, Certificates paging | 0012 (hosts) | 2,000-host fixture: query time budget, cursor stability under inserts, stale detection |
 | **10 · M5D-2** fleet tokens + bulk revoke + UI | `fleet_tokens`, `ceci_flt_` enrollment, seat cap, bulk revoke, Fleet page | 0012 (tokens) | `max_uses` under concurrent enrollments, CIDR, reinstall dedupe, seat cap 402, bulk revoke emits events and rebuilds CRL once |
 | **11 · M5E-1** custom roles | `roles` table, `RolePerms`, API + Settings UI | 0013 | built-in behaviour identical (existing rbac tests unchanged), delete-in-use 409, owner-only for admin/sign roles |
-| **12 · M5E-2** KV interpolation | renderer, per-file flag, editor toggle | 0014 | cycles, depth/size limits, permission refusal is all-or-nothing, existing `${kv:` content untouched when off |
+| **12 · M5E-2** KV interpolation | renderer, per-file flag, editor toggle | 0016 (as built) | cycles, depth/size limits, permission refusal is all-or-nothing, existing `${kv:` content untouched when off |
 | **13 · M5E-3** offline Shamir backup utility | `internal/shamir`, `ceci kek split`, `ceci kek combine --check` (no server, no network) | — | split/combine every K-subset, fewer than K fails, CRC typo detection, combined key opens a fixture database |
 
 `migrations` numbers are fixed in this RFC; if PR order changes, numbers follow merge order.

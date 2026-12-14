@@ -28,8 +28,10 @@
   let message = $state('');
   let diffVersion = $state<number | null>(null);
   let newSecret = $state('');
+  let preview = $state<string | null>(null); // rendered head version, when shown
   let editorEl: HTMLDivElement | undefined = $state();
   let mergeEl: HTMLDivElement | undefined = $state();
+  let previewEl: HTMLDivElement | undefined = $state();
   let editor: EditorHandle | null = null;
 
   const isNew = $derived(!cfg);
@@ -80,7 +82,7 @@
 
   // (Re)create the editor when the language or theme changes.
   $effect(() => {
-    if (loading || !editorEl || diffVersion !== null) return;
+    if (loading || !editorEl || diffVersion !== null || preview !== null) return;
     const el = editorEl;
     const fmt = format;
     const dark = ui.theme === 'dark';
@@ -114,6 +116,47 @@
       handle?.destroy();
     };
   });
+
+  // Read-only view of the rendered head version (${kv:…} references expanded).
+  $effect(() => {
+    if (preview === null || !previewEl) return;
+    const el = previewEl;
+    const doc = preview;
+    let handle: EditorHandle | null = null;
+    let cancelled = false;
+    createEditor(el, { doc, format: untrack(() => format), dark: ui.theme === 'dark', readOnly: true }).then((h) => {
+      if (cancelled) h.destroy();
+      else handle = h;
+    });
+    return () => {
+      cancelled = true;
+      handle?.destroy();
+    };
+  });
+
+  async function showPreview() {
+    try {
+      const r = await api.get<{ rendered?: string }>(`${base}?meta=1&render=1`);
+      diffVersion = null;
+      preview = r.rendered ?? '';
+    } catch (e) {
+      toastError(e);
+    }
+  }
+
+  async function setInterpolate(on: boolean) {
+    const reason = await reasonFor(env, on ? 'Turn on KV references' : 'Turn off KV references');
+    if (reason === null) return;
+    try {
+      const r = await api.put<{ config: ConfigFile; pending_approval?: boolean; message?: string }>(base, { interpolate: on, reason });
+      if (r.pending_approval) return toast(r.message ?? 'Sent for approval', 'info', { label: 'Approvals', fn: () => navigate('/approvals') });
+      cfg = r.config;
+      if (!on) preview = null;
+      toast(on ? 'KV references are rendered when this file is read' : 'KV references are left as text');
+    } catch (e) {
+      toastError(e);
+    }
+  }
 
   async function save() {
     if (!writable || saving) return;
@@ -240,7 +283,16 @@
 
   <div class="layout">
     <div class="editor-col">
-      {#if diffVersion !== null}
+      {#if preview !== null}
+        <div class="diff-head row">
+          <span class="badge accent">rendered v{cfg?.head_version}</span>
+          <span class="faint small">{dirty ? 'Saved version, not your draft. ' : ''}Read-only: values come from KV in {env}.</span>
+          <span class="grow"></span>
+          <button class="btn sm" onclick={showPreview}><Icon name="refresh" size={14} /> Refresh</button>
+          <button class="btn sm" onclick={() => (preview = null)}>Back to editor</button>
+        </div>
+        <div class="editor" bind:this={previewEl}></div>
+      {:else if diffVersion !== null}
         <div class="diff-head row">
           <span class="badge">v{diffVersion}</span> <Icon name="chevron" size={14} /> <span class="badge accent">current {dirty ? 'draft' : `v${cfg?.head_version}`}</span>
           <span class="grow"></span>
@@ -253,7 +305,7 @@
           {#if loading}<div class="faint" style="padding:14px">Loading…</div>{/if}
         </div>
       {/if}
-      {#if writable && diffVersion === null}
+      {#if writable && diffVersion === null && preview === null}
         <div class="savebar">
           <input class="input grow" placeholder="Describe the change (optional)" bind:value={message}
             onkeydown={(e) => e.key === 'Enter' && save()} />
@@ -280,11 +332,28 @@
                 {#if v.message}<div class="small muted msg">{v.message}</div>{/if}
                 <div class="row" style="margin-top:4px">
                   <span class="faint small mono">{v.sha256.slice(0, 8)} · {bytes(v.size)}</span>
-                  <button class="btn ghost sm right" onclick={() => (diffVersion = v.version)}>Diff</button>
+                  <button class="btn ghost sm right" onclick={() => { preview = null; diffVersion = v.version; }}>Diff</button>
                 </div>
               </div>
             {/each}
           </div>
+        </section>
+
+        <section class="card">
+          <h3>KV references</h3>
+          <label class="row small">
+            <input type="checkbox" checked={cfg.interpolate} disabled={!writable}
+              onchange={(e) => { const on = e.currentTarget.checked; e.currentTarget.checked = cfg!.interpolate; setInterpolate(on); }} />
+            Render <code>{'${kv:collection/key}'}</code> when read
+          </label>
+          <p class="faint small" style="margin:8px 0">
+            Values come from KV in {env}, read with the reader's own permissions; any refusal fails the whole read.
+            Write <code>%7D</code> for <code>{'}'}</code> in a key, and <code>{'$${'}</code> for a literal <code>{'${'}</code>.
+            Versions and diffs stay on the template.
+          </p>
+          {#if cfg.interpolate}
+            <button class="btn sm" onclick={showPreview}><Icon name="eye" size={14} /> Preview rendered</button>
+          {/if}
         </section>
 
         <section class="card">

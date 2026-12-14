@@ -103,6 +103,7 @@
                 {#if c}
                   <a class="cell" href={href(e.name, name)} use:link>
                     <span class="badge accent">v{c.head_version}</span>
+                    {#if c.interpolate}<span class="badge" title={'Renders ${kv:…} references'}>kv</span>{/if}
                     <span class="faint small">{c.format} · {bytes(c.size)} · {ago(c.updated_at)}</span>
                   </a>
                 {:else if can('write')}
