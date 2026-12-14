@@ -40,6 +40,7 @@ Usage:
   ceci health   [--config FILE]                                   exit 0 when the CECI on this machine is ready (Docker HEALTHCHECK)
   ceci ca       show|rotate-intermediate|rotate-codesign [--config FILE]  internal certificate authority
   ceci license  show|apply FILE|verify FILE|reset-clock           the signed license file (see ceci license help)
+  ceci kek      split|combine                                     offline Shamir shares of a cold backup of the master key (see ceci kek help)
 
 Service-side commands (talk to a CECI server):
   ceci enroll   --server URL --token T --ca-fingerprint FP --out DIR    get a certificate for a key made here
@@ -82,6 +83,8 @@ func main() {
 		err = cmdCA(args)
 	case "license":
 		err = cmdLicense(args)
+	case "kek":
+		err = cmdKEK(args)
 	case "doctor", "check":
 		err = cmdDoctor(args)
 	case "service":
