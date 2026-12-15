@@ -128,7 +128,7 @@ export type CertCapabilities = {
   license?: { id: string; state: 'active' | 'grace' | 'expired'; not_after: string; grace_until: string }; host?: string;
 };
 export type CertInfo = { subject: string; common_name: string; issuer: string; serial: string; fingerprint: string; key_type: string; not_before: number; not_after: number; dns: string[]; ips: string[]; uris: string[]; emails: string[]; usages: string[]; is_ca: boolean; self_signed: boolean; short_lived?: boolean; capabilities?: CertCapabilities };
-export type CertProfile = { name: string; base: 'server' | 'client' | 'server+client'; ttl?: string; renew_at?: number; capabilities?: boolean; short_lived?: boolean; builtin: boolean };
+export type CertProfile = { name: string; base: 'server' | 'client' | 'server+client'; ttl?: string; renew_at?: number; capabilities?: boolean; short_lived?: boolean; builtin: boolean; uses?: { certificates: number; enroll_tokens: number; fleet_tokens: number } };
 export type CertParams = { profile?: string; service?: string; common_name?: string; sans?: string[]; ttl?: string; key_type?: string; enrolled?: boolean };
 export type CertStatus = 'ok' | 'warning' | 'critical' | 'expired' | 'revoked';
 export type Cert = {
