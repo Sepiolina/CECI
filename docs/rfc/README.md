@@ -7,5 +7,6 @@ transparency rule, every binary format, OID, JWT schema and license rule CECI us
 |---|---|---|
 | 001–004 | Reserved for milestones M1–M4, which [`DESIGN.md`](../../DESIGN.md) documents | — |
 | [005](RFC-005-ZERO-TRUST-CONTROL-PLANE.md) | On-prem zero-trust control plane (M5) | Draft |
+| [006](RFC-006-MASTER-KEY-SEALING.md) | Sealing the master key to the machine (systemd-creds, DPAPI) | Draft, open questions in §8 |
 | [M5 progress](M5-PROGRESS.md) | PR-by-PR tracker for RFC-005 §13 | Living |
 | [OID registry](OID-REGISTRY.md) | Every object identifier CECI defines | Draft, waiting for an IANA PEN (pre-releases use the placeholder) |
