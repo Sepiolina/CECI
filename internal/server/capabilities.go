@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net/http"
 	"strings"
 	"time"
 
@@ -107,14 +106,4 @@ func commonPlace(scopes []string) (project, env string) {
 		}
 	}
 	return project, env
-}
-
-// GET /v1/cert-profiles: any signed-in principal. Profile definitions
-// hold no secrets; the issue form lists them.
-func (s *Server) handleListCertProfiles(w http.ResponseWriter, r *http.Request) {
-	if s.certs == nil {
-		writeJSON(w, 200, map[string]any{"profiles": []any{}})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"profiles": s.certs.Profiles()})
 }

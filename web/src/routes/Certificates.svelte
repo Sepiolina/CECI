@@ -9,6 +9,7 @@
   import CertIssue from './CertIssue.svelte';
   import CertImport from './CertImport.svelte';
   import CertEnroll from './CertEnroll.svelte';
+  import CertProfiles from '../lib/components/CertProfiles.svelte';
 
   let list = $state<Cert[]>([]);
   let pki = $state<PKIInfo | null>(null);
@@ -167,6 +168,7 @@
             <dt>Public files</dt><dd><a href="/pki/ca.pem">/pki/ca.pem</a> · <a href="/pki/chain.pem">/pki/chain.pem</a> · <a href="/pki/crl.pem">/pki/crl.pem</a> (revocation list)</dd>
           </dl>
           <p class="faint small" style="margin:8px 0 0">Both CA keys are stored on this server, encrypted with the master key, so issuing is one click. Rotate the intermediate with <code>ceci ca rotate-intermediate</code>; existing certificates keep working.</p>
+          <CertProfiles />
         </div>
       {/if}
     </div>

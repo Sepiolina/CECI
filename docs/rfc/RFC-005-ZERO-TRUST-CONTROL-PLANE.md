@@ -837,8 +837,17 @@ for fleet-enrolled agents). Polling stays as the fallback.
   - `capabilities` is only allowed on base `client`;
   - `renew_at` must be below 1.
 
-  Only the built-in rows exist for now; there is no API to add profiles. `GET /v1/cert-profiles` lists them for
-  any signed-in principal (definitions hold no secrets).
+  `GET /v1/cert-profiles` lists them for any signed-in principal (definitions hold no secrets); owners also see
+  `uses` (certificates, pending enrollment tokens, fleet tokens).
+- **Custom profiles** *(post-M5 follow-up)*. `POST /v1/cert-profiles`, `PUT /v1/cert-profiles/{name}` and
+  `DELETE /v1/cert-profiles/{name}` are **owner-only** (like rotating the intermediate) and audited as
+  `cert_profile.create|update|delete` (refusals as `authz.owner`). Built-in rows cannot be changed or deleted.
+  Names are `^[a-z0-9][a-z0-9+._-]{0,63}$`. Besides the checks above, `capabilities` needs `short_lived`: the
+  extension is refreshed only by renewals, so a long-lived certificate would carry stale scopes. While anything
+  uses a profile, only `ttl` and `renew_at` may change (409 otherwise, and a used profile cannot be deleted), so
+  existing certificates never renew into a different kind; changes apply from the next issue or renewal. The
+  certificate manager reloads the profiles after the commit. UI: a profile table with create/edit/delete under
+  **Certificates → CA details**.
 - **Issue, enroll and renew.**
   - `profile` takes a profile name. `certificates.profile` keeps the base profile, so M2 readers and filters are
     unchanged, and `params.profile` keeps the name.
@@ -1388,8 +1397,13 @@ As built (PR 12, migration `0016_interpolation.sql`, package `internal/interp`, 
   The `config.read` event gets `rendered: true` and `kv_reads`.
 - Each distinct reference is resolved once per render; the 256 limit counts every occurrence, nested ones
   included. JSON values are not rendered again (only `string` values are templates).
-- Known limit: changing a KV value does not emit a `config` change event, although the rendered output changes.
-  Clients that cache rendered configs should also watch the referenced collections (`?watch=1`).
+- Change events *(post-M5 follow-up, direct references only)*: a put, delete or expiry of a KV key
+  that an interpolating config's head template names **directly** publishes a `config` event with `op: render`
+  (same `version`) on `/v1/projects/{p}/events`, after the KV event, with the usual config read and network
+  checks for each watcher. Keys reached only through another key's value are **not** tracked (known limit):
+  clients that depend on nested references should also watch those collections (`?watch=1`). The index
+  (`internal/server/interp_index.go`) is in memory, built at start from `config_files.interpolate = 1`, refreshed
+  after every config event, and self-healing for entries made stale outside the handlers; no migration.
 - UI: a **KV references** card in the config editor (toggle, syntax help, **Preview rendered** of the saved
   version) and a `kv` badge in the Configs matrix.
 

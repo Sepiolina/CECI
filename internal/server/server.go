@@ -54,6 +54,7 @@ type Server struct {
 
 	metrics        *metrics
 	bus            *bus
+	refs           *refIndex // KV keys → configs that interpolate them
 	oidc           oidcClient
 	oidcHTTPClient *http.Client // tests: reach a fake provider
 }
@@ -88,6 +89,11 @@ func New(d Deps) (*Server, error) {
 	}
 	s.release = attest.New(d.Store, d.Keyring, d.Audit)
 	s.release.SetTrustSink(s)
+	s.refs = newRefIndex()
+	if err := s.buildRefIndex(context.Background()); err != nil {
+		return nil, fmt.Errorf("index config references: %w", err)
+	}
+	s.bus.derive = s.derive
 	if d.Certs != nil {
 		d.Certs.SetReleaseKeys(s.release)
 	}
@@ -283,6 +289,9 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/pki/release-keys/{kid}/withdraw", s.handleReleaseKeyChange(true))
 			r.Post("/pki/renew", s.handleRenewCSR)
 			r.Get("/cert-profiles", s.handleListCertProfiles)
+			r.Post("/cert-profiles", s.handleCreateCertProfile)
+			r.Put("/cert-profiles/{name}", s.handleUpdateCertProfile)
+			r.Delete("/cert-profiles/{name}", s.handleDeleteCertProfile)
 			r.Get("/certs", s.handleListCerts)
 			r.Post("/certs/issue", s.handleIssueCert)
 			r.Post("/certs/import", s.handleImportCert)

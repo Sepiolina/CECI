@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"ceci/internal/crypto"
 )
@@ -250,3 +252,89 @@ func TestInterpolationFourEyes(t *testing.T) {
 }
 
 func mustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
+
+// TestInterpolationEvents: a change to a KV key that an interpolating
+// config names directly tells config watchers that the output changed.
+func TestInterpolationEvents(t *testing.T) {
+	c, _, env := setupFull(t)
+	base := "/v1/projects/default/envs/dev"
+	c.must(201, "POST", base+"/collections", map[string]any{"name": "db", "mode": "mixed", "value_type": "string"})
+	c.must(201, "PUT", base+"/kv/db/host", map[string]any{"value": "a"})
+	c.must(201, "PUT", base+"/kv/db/inner", map[string]any{"value": "x"})
+	c.must(201, "PUT", base+"/kv/db/outer", map[string]any{"value": "${kv:db/inner}"})
+	c.must(201, "PUT", base+"/configs/app.env", map[string]any{"content": "H=${kv:db/host}\nO=${kv:db/outer}\n", "interpolate": true})
+	c.must(201, "PUT", base+"/configs/plain.env", map[string]any{"content": "H=${kv:db/host}\n"}) // not interpolating
+
+	ev := stream(t, c, "/v1/projects/default/events")
+	renders := func() []string {
+		t.Helper()
+		var got []string
+		for {
+			select {
+			case e := <-ev:
+				if e.name == "config" {
+					got = append(got, e.data["name"].(string)+":"+e.data["op"].(string))
+				}
+			case <-time.After(400 * time.Millisecond):
+				return got
+			}
+		}
+	}
+	want := func(what string, w ...string) {
+		t.Helper()
+		if got := renders(); strings.Join(got, ",") != strings.Join(w, ",") {
+			t.Fatalf("%s: config events %v, want %v", what, got, w)
+		}
+	}
+
+	c.must(200, "PUT", base+"/kv/db/host", map[string]any{"value": "b"})
+	want("direct put", "app.env:render")
+	c.must(200, "PUT", base+"/kv/db/inner", map[string]any{"value": "y"})
+	want("nested (not tracked)")
+	c.must(200, "PUT", base+"/kv/db/outer", map[string]any{"value": "z"})
+	want("direct, value without refs", "app.env:render")
+	c.must(204, "DELETE", base+"/kv/db/host", nil)
+	want("delete", "app.env:render")
+	c.must(201, "PUT", base+"/kv/db/host", map[string]any{"value": "c", "ttl": "1ms"})
+	want("recreate", "app.env:render")
+	time.Sleep(10 * time.Millisecond)
+	if n := env.srv.sweepOnce(context.Background()); n == 0 {
+		t.Fatal("nothing expired")
+	}
+	want("expiry", "app.env:render")
+
+	// A new template version is indexed at once; toggling off stops events.
+	c.must(200, "PUT", base+"/configs/app.env", map[string]any{"content": "O=${kv:db/outer}\n"})
+	want("template change", "app.env:put")
+	c.must(201, "PUT", base+"/kv/db/host", map[string]any{"value": "d"})
+	want("no longer referenced")
+	c.must(200, "PUT", base+"/configs/plain.env", map[string]any{"interpolate": true})
+	want("toggle on", "plain.env:put")
+	c.must(200, "PUT", base+"/kv/db/host", map[string]any{"value": "e"})
+	want("toggled config", "plain.env:render")
+	c.must(204, "DELETE", base+"/configs/plain.env", nil)
+	want("delete config", "plain.env:delete")
+	c.must(200, "PUT", base+"/kv/db/host", map[string]any{"value": "f"})
+	want("deleted config")
+
+	// The index is rebuilt from the database at start.
+	env.srv.refs.reset()
+	if err := env.srv.buildRefIndex(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c.must(200, "PUT", base+"/kv/db/outer", map[string]any{"value": "w"})
+	want("after rebuild", "app.env:render")
+
+	// A stale entry (environment deleted behind the index's back) heals.
+	c.must(201, "POST", "/v1/projects/default/envs", map[string]any{"name": "tmp"})
+	tb := "/v1/projects/default/envs/tmp"
+	c.must(201, "POST", tb+"/collections", map[string]any{"name": "db", "mode": "persistent", "value_type": "string"})
+	c.must(201, "PUT", tb+"/kv/db/host", map[string]any{"value": "t"})
+	c.must(201, "PUT", tb+"/configs/t.env", map[string]any{"content": "H=${kv:db/host}\n", "interpolate": true})
+	renders()
+	if _, err := env.srv.st.W.Exec("DELETE FROM config_files WHERE name = 't.env'"); err != nil {
+		t.Fatal(err)
+	}
+	c.must(200, "PUT", tb+"/kv/db/host", map[string]any{"value": "u"})
+	want("stale entry")
+}
