@@ -1397,8 +1397,13 @@ As built (PR 12, migration `0016_interpolation.sql`, package `internal/interp`, 
   The `config.read` event gets `rendered: true` and `kv_reads`.
 - Each distinct reference is resolved once per render; the 256 limit counts every occurrence, nested ones
   included. JSON values are not rendered again (only `string` values are templates).
-- Known limit: changing a KV value does not emit a `config` change event, although the rendered output changes.
-  Clients that cache rendered configs should also watch the referenced collections (`?watch=1`).
+- Change events *(post-M5 follow-up, direct references only)*: a put, delete or expiry of a KV key
+  that an interpolating config's head template names **directly** publishes a `config` event with `op: render`
+  (same `version`) on `/v1/projects/{p}/events`, after the KV event, with the usual config read and network
+  checks for each watcher. Keys reached only through another key's value are **not** tracked (known limit):
+  clients that depend on nested references should also watch those collections (`?watch=1`). The index
+  (`internal/server/interp_index.go`) is in memory, built at start from `config_files.interpolate = 1`, refreshed
+  after every config event, and self-healing for entries made stale outside the handlers; no migration.
 - UI: a **KV references** card in the config editor (toggle, syntax help, **Preview rendered** of the saved
   version) and a `kv` badge in the Configs matrix.
 

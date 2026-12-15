@@ -54,6 +54,7 @@ type Server struct {
 
 	metrics        *metrics
 	bus            *bus
+	refs           *refIndex // KV keys → configs that interpolate them
 	oidc           oidcClient
 	oidcHTTPClient *http.Client // tests: reach a fake provider
 }
@@ -88,6 +89,11 @@ func New(d Deps) (*Server, error) {
 	}
 	s.release = attest.New(d.Store, d.Keyring, d.Audit)
 	s.release.SetTrustSink(s)
+	s.refs = newRefIndex()
+	if err := s.buildRefIndex(context.Background()); err != nil {
+		return nil, fmt.Errorf("index config references: %w", err)
+	}
+	s.bus.derive = s.derive
 	if d.Certs != nil {
 		d.Certs.SetReleaseKeys(s.release)
 	}

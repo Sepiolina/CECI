@@ -31,6 +31,9 @@ type change struct {
 type bus struct {
 	mu   sync.Mutex
 	subs map[chan change]struct{}
+	// derive returns the changes a published change implies (configs that
+	// render a changed KV key); it runs outside mu, after the change.
+	derive func(change) []change
 }
 
 func newBus() *bus { return &bus{subs: map[chan change]struct{}{}} }
@@ -53,6 +56,15 @@ func (b *bus) publish(c change) {
 	if c.At == 0 {
 		c.At = store.Now()
 	}
+	b.deliver(c)
+	if b.derive != nil {
+		for _, d := range b.derive(c) {
+			b.deliver(d)
+		}
+	}
+}
+
+func (b *bus) deliver(c change) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for ch := range b.subs {

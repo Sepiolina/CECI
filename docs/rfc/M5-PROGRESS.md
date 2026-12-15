@@ -46,4 +46,4 @@ in `0014_fleet.sql`, so PR 10 has no migration and the M5E migrations are `0015`
 |---|---|---|---|
 | `-race` in the Linux CI job | in review | #23 | Windows keeps `go test ./...` (the race detector needs cgo) |
 | Certificate profile write API | in review | #23 | Owner-only `POST/PUT/DELETE /v1/cert-profiles`; a profile in use keeps its kind; `capabilities` needs `short_lived` |
-| Config change events when a referenced KV value changes | todo | — | Closes the known limit of RFC 10.1 |
+| Config change events when a referenced KV value changes | in review | #23 | Direct references only; `op: render` events; in-memory index, no migration; nested references stay a known limit |
