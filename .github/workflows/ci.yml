@@ -56,8 +56,16 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      # The race detector needs cgo, which the Linux runner has; the binaries
+      # themselves are still built with CGO_ENABLED=0 (cross-build job).
       - name: go test
-        run: go test ./...
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            go test -race ./...
+          else
+            go test ./...
+          fi
 
       # Builds release/CECI.zip for this runner's OS and starts it for real:
       # sign in, a config, the audit log and `ceci doctor`.
