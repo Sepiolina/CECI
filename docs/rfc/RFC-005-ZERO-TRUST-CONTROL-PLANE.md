@@ -1457,6 +1457,25 @@ What remains is an offline CLI for cold backup copies of the key:
 - Future option (not in M5): sealing the key file to the machine with TPM 2.0, Windows DPAPI or `systemd-creds`,
   still unattended.
 
+As built (PR 13, no migration):
+
+- `internal/shamir`: `Split`/`Combine` over GF(2^8) with the AES polynomial, constant-time bitwise
+  multiplication (no tables indexed by secret bytes), randomness from `crypto/rand`, threshold 2-255. `SplitKey`,
+  `CombineKey`, `KeyShare.Encode` and `Parse` implement the share format above. `base64url` can contain `-`, so
+  fields are read from the left and the CRC-32 (IEEE, 8 hex digits, over everything before it) from the right.
+- `<kekid>` is the key's public fingerprint (`Keyring.ID`). `combine` refuses mixed key ids, mixed `<k>of<n>`,
+  duplicates and fewer than K shares, and checks that the rebuilt key has the expected id, which also catches
+  shares from two different splits of the same key.
+- `ceci kek split` takes `--key` or, by default, `master_key` from `--config`; it proves the split by
+  recombining before writing, writes `share-<x>.txt` (mode 0400, never overwriting) with recovery instructions
+  above the share line, and leaves the running key file untouched.
+- `ceci kek combine` accepts share files or the share text itself (typed from paper). `--check` opens a
+  database or backup read-only and decrypts its `master_key_check` (`backup.CheckKey`); `--out` writes the key
+  as `ceci init` does (base64, mode 0400, never overwriting). At least one of the two is required, so `--check`
+  alone is a recovery drill that writes nothing.
+- Neither command opens a network connection or the database for writing, and the server never imports
+  `internal/shamir`.
+
 ---
 
 ## 11. How the pillars plug into the existing code (map)

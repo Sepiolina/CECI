@@ -41,6 +41,17 @@ type Keyring struct {
 // LoadKEK loads the master key from a spec: "file:/path", "env:VAR".
 // The key material is 32 random bytes encoded as base64 (or hex).
 func LoadKEK(spec string) (*Keyring, error) {
+	key, err := LoadKEKBytes(spec)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(key)
+	return NewKeyring(key)
+}
+
+// LoadKEKBytes returns the raw master key of a spec. Only offline tools need
+// the bytes themselves (ceci kek split); the server uses LoadKEK.
+func LoadKEKBytes(spec string) ([]byte, error) {
 	var raw string
 	switch {
 	case strings.HasPrefix(spec, "file:"):
@@ -58,11 +69,12 @@ func LoadKEK(spec string) (*Keyring, error) {
 	default:
 		return nil, errors.New("master_key must be file:/path or env:VAR")
 	}
-	key, err := decodeKey(strings.TrimSpace(raw))
-	if err != nil {
-		return nil, err
-	}
-	return NewKeyring(key)
+	return decodeKey(strings.TrimSpace(raw))
+}
+
+// EncodeKEK is the text form of a master key file (as GenerateKEKFile writes it).
+func EncodeKEK(key []byte) []byte {
+	return []byte(base64.StdEncoding.EncodeToString(key) + "\n")
 }
 
 func NewKeyring(key []byte) (*Keyring, error) {
@@ -95,8 +107,7 @@ func GenerateKEKFile(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	key := RandomBytes(KEKSize)
-	return os.WriteFile(path, []byte(base64.StdEncoding.EncodeToString(key)+"\n"), 0o400)
+	return os.WriteFile(path, EncodeKEK(RandomBytes(KEKSize)), 0o400)
 }
 
 // ID returns a short public fingerprint of the master key.
