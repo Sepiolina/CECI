@@ -237,13 +237,23 @@ func TestAgentTrustStream(t *testing.T) {
 		t.Cleanup(func() { cancel(); <-done })
 		return idDir, logs, cancel
 	}
+	// leafIn reads the identity certificate. The agent replaces cert.pem with
+	// a rename while it renews; on Windows a read at that moment fails with a
+	// sharing violation, so a failed read is retried briefly.
 	leafIn := func(dir string) *x509.Certificate {
-		b, _ := os.ReadFile(filepath.Join(dir, "cert.pem"))
-		leaf, err := pki.ParseCert(string(b))
-		if err != nil {
-			t.Fatal(err)
+		var err error
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			var b []byte
+			if b, err = os.ReadFile(filepath.Join(dir, "cert.pem")); err == nil {
+				var leaf *x509.Certificate
+				if leaf, err = pki.ParseCert(string(b)); err == nil {
+					return leaf
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatal(err)
+			}
 		}
-		return leaf
 	}
 	eventually := func(what string, cond func() bool) bool {
 		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
