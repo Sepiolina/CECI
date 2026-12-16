@@ -246,7 +246,7 @@
                     <input type="checkbox" checked={c.auto_renew} disabled={!c.has_key && !c.auto_renew} onchange={(e) => patch({ auto_renew: e.currentTarget.checked }, e.currentTarget.checked ? 'Auto-renew on' : 'Auto-renew off')} /> Auto-renew
                   </label>
                 {/if}
-                {#if c.source !== 'imported' && !c.params.enrolled}
+                {#if c.source === 'issued' && !c.params.enrolled}
                   <label class="check small"><input type="checkbox" checked={c.keep_key} onchange={(e) => patch({ keep_key: e.currentTarget.checked }, e.currentTarget.checked ? 'The key will be kept' : 'The key is dropped when nothing needs it')} /> Keep private key</label>
                 {/if}
               {/if}
@@ -255,7 +255,8 @@
           <div class="life"><span class={statusClass[c.status]} style="width:{used(c) * 100}%"></span></div>
           <div class="row faint small"><span>{date(c.not_before)}</span><span class="right">{date(c.not_after)}</span></div>
           {#if c.params.enrolled}<p class="small faint" style="margin:0">The private key lives on the service host. It renews there with <code>ceci renew</code>.</p>{/if}
-          {#if c.auto_renew}<p class="small faint" style="margin:0"><Icon name="refresh" size={12} /> Renews automatically around {date(c.not_before + (c.not_after - c.not_before) * 2 / 3)}{c.bindings ? ' and rewrites its files' : ''}.</p>{/if}
+          {#if c.source === 'acme'}<p class="small faint" style="margin:0">Ordered from the ACME account <code>{c.params.acme_account}</code>{c.params.acme_profile ? ` (profile ${c.params.acme_profile})` : ''}. Renew it with <code>POST /v1/certs/{c.name}/renew</code>; automatic renewal comes next.</p>{/if}
+          {#if c.auto_renew && c.source === 'issued'}<p class="small faint" style="margin:0"><Icon name="refresh" size={12} /> Renews automatically around {date(c.not_before + (c.not_after - c.not_before) * 2 / 3)}{c.bindings ? ' and rewrites its files' : ''}.</p>{/if}
         </div>
 
         {#if !isCA}

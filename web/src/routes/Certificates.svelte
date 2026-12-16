@@ -214,7 +214,7 @@
               {#if c.service}<div class="faint small" style="margin:2px 0 0 23px">service <b>{c.service}</b></div>{/if}
             </td>
             <td class="nowrap">
-              <span class="badge {c.source === 'issued' ? 'accent' : 'info'}">{c.source === 'issued' ? (c.params.enrolled ? 'enrolled' : 'issued') : 'imported'}</span>
+              <span class="badge {c.source === 'issued' ? 'accent' : 'info'}">{c.source === 'issued' ? (c.params.enrolled ? 'enrolled' : 'issued') : c.source === 'acme' ? 'ACME' : 'imported'}</span>
               <span class="badge">{profileLabel[c.profile] ?? c.profile}</span>
             </td>
             <td class="small ellipsis" style="max-width:280px">{names(c).join(', ') || c.info.uris.join(', ') || c.info.common_name}</td>

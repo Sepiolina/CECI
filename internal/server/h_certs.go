@@ -208,6 +208,15 @@ func (s *Server) handleRenewCert(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if c.Source == "acme" {
+		o, err := s.certs.RenewACME(r.Context(), s.ev(r, "", "", ""), c.Name)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		s.orderReply(w, r, o, 200)
+		return
+	}
 	out, err := s.certs.Renew(r.Context(), s.ev(r, "", "", ""), c.Name)
 	if err != nil {
 		s.fail(w, r, err)
