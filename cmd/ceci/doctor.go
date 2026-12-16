@@ -179,6 +179,9 @@ func (d *doctor) run(ctx context.Context, cfgPath string) {
 	if cfg.MTLSListen != "" && cfg.MTLSListen != "off" && cfg.MTLSListen != cfg.Listen {
 		d.checkPort("App port (mTLS)", "https", cfg.MTLSListen, running)
 	}
+	if cfg.ACME.HTTPListen != "" {
+		d.checkPort("ACME http-01", "http", cfg.ACME.HTTPListen, running)
+	}
 	if scheme == "http" && !loopback(cfg.Listen) && !strings.HasPrefix(cfg.PublicURL, "https://") {
 		d.warn("HTTPS", "off, but CECI listens on the network ("+cfg.Listen+"): passwords would travel unencrypted",
 			"set tls.internal: true in ceci.yaml, or put CECI behind an HTTPS proxy and set public_url")

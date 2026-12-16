@@ -1,0 +1,216 @@
+package server
+
+import (
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"ceci/internal/auth"
+	"ceci/internal/certs"
+)
+
+// ACME client (RFC-007 phase 1). Accounts are owner-only: they hold a key
+// that can order and revoke publicly trusted certificates, and accepting a
+// CA's terms is the owner's decision. Ordering needs admin on cert/<name>,
+// the same permission as issuing from the internal CA.
+
+func (s *Server) acmeRoutes(r chi.Router) {
+	r.Get("/acme/directory", s.handleACMEDirectory)
+	r.Get("/acme/accounts", s.handleListACMEAccounts)
+	r.Post("/acme/accounts", s.handleCreateACMEAccount)
+	r.Delete("/acme/accounts/{name}", s.handleDeleteACMEAccount)
+	r.Post("/certs/acme", s.handleOrderACME)
+	r.Get("/certs/{cert}/acme", s.handleCertACMEOrders)
+	r.Get("/acme/orders/{id}", s.handleGetACMEOrder)
+}
+
+// handleACMEChallenge serves http-01 answers. It needs no authentication:
+// the CA fetches it, and an unknown token is a plain 404.
+func (s *Server) handleACMEChallenge(w http.ResponseWriter, r *http.Request) {
+	if s.certs == nil {
+		http.NotFound(w, r)
+		return
+	}
+	ka, ok := s.certs.ACMEChallenge(chi.URLParam(r, "token"))
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain")
+	w.Write([]byte(ka))
+}
+
+// ACMEChallengeHandler is the whole of the optional acme.http_listen
+// listener: http-01 answers, and a redirect to public_url for anything else.
+func (s *Server) ACMEChallengeHandler() http.Handler {
+	r := chi.NewRouter()
+	r.Use(s.recoverer)
+	r.Get("/.well-known/acme-challenge/{token}", s.handleACMEChallenge)
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		if base := strings.TrimSuffix(s.cfg.PublicURL, "/"); strings.HasPrefix(base, "https://") {
+			http.Redirect(w, r, base+r.URL.RequestURI(), http.StatusMovedPermanently)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	return r
+}
+
+func (s *Server) acmeReady(w http.ResponseWriter) bool {
+	if s.certs == nil {
+		problem(w, 503, "the certificate manager is not available")
+		return false
+	}
+	return true
+}
+
+// GET /v1/acme/directory?url=letsencrypt — what an account would agree to.
+func (s *Server) handleACMEDirectory(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) || !s.ownerOnly(w, r, "acme", "only an owner may manage ACME accounts") {
+		return
+	}
+	info, err := s.certs.ACMEDirectory(r.Context(), r.URL.Query().Get("url"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, info)
+}
+
+// GET /v1/acme/accounts — anyone signed in may see which accounts exist
+// (to pick one when ordering); keys never leave CECI.
+func (s *Server) handleListACMEAccounts(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) {
+		return
+	}
+	list, err := s.certs.ACMEAccounts(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"accounts": list, "presets": certs.ACMEDirectories})
+}
+
+func (s *Server) handleCreateACMEAccount(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) || !s.ownerOnly(w, r, "acme", "only an owner may manage ACME accounts") {
+		return
+	}
+	var in certs.ACMEAccountInput
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	a, err := s.certs.CreateACMEAccount(r.Context(), s.ev(r, "", "", ""), in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 201, a)
+}
+
+func (s *Server) handleDeleteACMEAccount(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) || !s.ownerOnly(w, r, "acme", "only an owner may manage ACME accounts") {
+		return
+	}
+	if err := s.certs.DeleteACMEAccount(r.Context(), s.ev(r, "", "", ""), chi.URLParam(r, "name")); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+// orderReply waits up to ?wait= (at most 45 s) for the order. A new order
+// or renewal answers 201/200 with the certificate when it is done, 202 while
+// it runs and 502 when the CA refused it; reading an order is always 200.
+func (s *Server) orderReply(w http.ResponseWriter, r *http.Request, o *certs.ACMEOrder, done int) {
+	if v := r.URL.Query().Get("wait"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			if n, nerr := strconv.Atoi(v); nerr == nil {
+				d, err = time.Duration(n)*time.Second, nil
+			}
+		}
+		if err == nil && d > 0 {
+			o, err = s.certs.WaitACMEOrder(r.Context(), o.ID, min(d, 45*time.Second))
+			if err != nil {
+				s.fail(w, r, err)
+				return
+			}
+		}
+	}
+	out := map[string]any{"order": o, "warning": certs.CTWarning}
+	code := 202
+	switch o.Status {
+	case "valid":
+		c, err := s.certs.Get(r.Context(), o.CertName)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		out["cert"], code = c, done
+	case "invalid":
+		code = 502
+	}
+	if r.Method == http.MethodGet {
+		code = 200
+	}
+	writeJSON(w, code, out)
+}
+
+// POST /v1/certs/acme[?wait=30s]
+func (s *Server) handleOrderACME(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) {
+		return
+	}
+	var in certs.ACMEOrderInput
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if !s.authorize(w, r, auth.PermAdmin, certRes(in.Name), "") {
+		return
+	}
+	o, err := s.certs.OrderACME(r.Context(), s.ev(r, "", "", ""), in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.orderReply(w, r, o, 201)
+}
+
+// GET /v1/certs/{cert}/acme — the latest orders and why they failed.
+func (s *Server) handleCertACMEOrders(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) {
+		return
+	}
+	name := chi.URLParam(r, "cert")
+	if !s.authorize(w, r, auth.PermRead, certRes(name), "") {
+		return
+	}
+	list, err := s.certs.ACMEOrders(r.Context(), name, 20)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"orders": list})
+}
+
+// GET /v1/acme/orders/{id}[?wait=30s]
+func (s *Server) handleGetACMEOrder(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) {
+		return
+	}
+	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	o, err := s.certs.ACMEOrderByID(r.Context(), id)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if !s.authorize(w, r, auth.PermRead, certRes(o.CertName), "") {
+		return
+	}
+	s.orderReply(w, r, o, 200)
+}

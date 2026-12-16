@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Draft**, for review. Nothing is built until the open questions in section 10 are decided. |
+| Status | **Phase 1 built**. Section 10 decided as recommended (section 11); phases 2 and 3 to come. |
 | Follows | DESIGN.md §1 non-goals ("ACME *client* for public certs is a later option"), §5.4 certificates, §11 roadmap "Later" |
 | Scope | CECI orders, renews and delivers certificates from a public (or private) ACME CA such as Let's Encrypt. CECI does **not** become an ACME server. |
 
@@ -225,6 +225,50 @@ Audit events: `acme.account.create`, `acme.account.deactivate`, `acme.solver.*`,
 4. **CECI's own HTTPS through ACME** (`tls.acme`): in phase 3 as planned (recommended), or earlier?
 5. **Scope of who can order:** anyone with `admin` on the certificate, with owner-managed accounts and solvers (recommended), or
    owner-only for anything public?
+
+## 11. Decisions and as built
+
+Mai chose the recommended answer to every question in section 10: `x/crypto/acme` (ARI `replaces` once Go has
+it), DNS through a hook plus RFC 2136 plus manual, `tlsserver` as the default profile, `tls.acme` in phase 3,
+and ordering for anyone with `admin` on the certificate while owners manage accounts.
+
+### Phase 1 (built)
+
+- Migration 0017: `certificates.source` allows `acme` (table rebuilt, columns unchanged), `acme_accounts`,
+  and `acme_orders` with one pending order per certificate name (a partial unique index).
+  `acme_solvers` is left for phase 2, when there is more than one solver.
+- Accounts (`/v1/acme/accounts`, owner-only; listing is open to anyone signed in so they can pick one):
+  directory presets `letsencrypt` and `letsencrypt-staging` or any `https://` URL; `GET /v1/acme/directory`
+  shows the terms URL, profiles and whether EAB is required. Registration needs `agree_terms` to repeat the
+  CA's terms URL exactly, which is recorded with the account and in the audit event. The ECDSA P-256 account
+  key is envelope-encrypted (AAD `acmeacct/<name>`). The EAB HMAC key is used once and never stored. Deleting an
+  account deactivates it at the CA (best effort, the outcome is audited) and is refused while a certificate
+  renews through it or an order is running.
+- Orders (`POST /v1/certs/acme`, `admin` on `cert/<name>`): DNS names only (wildcards and IPs are refused
+  until dns-01 and the `shortlived` profile arrive), at most 25. The profile is checked against the directory,
+  and `tlsserver` is chosen when the CA offers it and none is given. Orders run in the background, so the
+  request answers `202` with the order, or with `?wait=30s` (at most 45 s) `201` with the certificate, or `502`
+  with the CA's problem. Every answer carries the Certificate Transparency warning.
+- `http-01` is answered at `/.well-known/acme-challenge/{token}` on every listener, and on the optional
+  `acme.http_listen` (for example `:80`), which serves nothing else and redirects other paths to `public_url`.
+  Tokens live in memory only while their authorization is being validated.
+- The result is checked before it is stored: the key matches, every name is covered, and the chain status is
+  recorded as for imports. It is stored as source `acme` with the key kept (bindings need it), and
+  `params.acme_account` / `params.acme_profile` are reused on renewal.
+- Renew on request: `POST /v1/certs/{name}/renew` on an `acme` certificate starts a renewal order (new key,
+  same names) and applies the bindings when it succeeds. **There is no automatic renewal yet**: that needs the
+  backoff and ARI of phase 2, so the auto-renew loop still only picks up internal certificates.
+- Failures go to `acme_orders.problem` (the CA's problem type and detail, including per-name subproblems),
+  shown at `GET /v1/certs/{name}/acme` and `GET /v1/acme/orders/{id}`. Orders left pending by a restart are
+  closed as interrupted when CECI starts.
+- Audit: `acme.account.create`, `acme.account.delete`, `cert.acme.order`, `cert.acme.renew` (requested),
+  `cert.acme.issue`, `cert.acme.renewed` (done), `cert.acme.fail`.
+- Doctor checks the `acme.http_listen` port. The web app labels ACME certificates and explains how to renew them;
+  the order and account screens come in phase 3.
+- Tests: an in-process fake RFC 8555 CA (`internal/server/acme_test.go`) that registers accounts, enforces
+  terms and EAB, issues http-01 challenges that it validates by fetching CECI's answer, and signs the CSR. It
+  covers order, renew, a failed validation, refusals, permissions and account deletion. Pebble in CI and a
+  manual run against Let's Encrypt staging are still to do (phase 2).
 
 ## Sources
 

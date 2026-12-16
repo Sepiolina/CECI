@@ -12,6 +12,7 @@ import (
 // server certificate, auto-renewals, keeping injected files up to date,
 // expiry notifications and dropping keys nobody needs any more.
 func (m *Manager) Run(ctx context.Context) {
+	m.FailInterruptedACMEOrders(ctx)
 	tick := func() {
 		if err := m.EnsureServerCert(ctx); err != nil && ctx.Err() == nil {
 			m.log.Error("server certificate", "err", err)

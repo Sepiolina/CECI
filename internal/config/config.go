@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -93,7 +94,16 @@ type Config struct {
 	Backup         BackupConfig  `yaml:"backup"`
 	Metrics        MetricsConfig `yaml:"metrics"`
 	License        LicenseConfig `yaml:"license"`
+	ACME           ACMEConfig    `yaml:"acme"`
 	LogLevel       string        `yaml:"log_level"`
+}
+
+// ACMEConfig is about ordering public certificates (RFC-007).
+type ACMEConfig struct {
+	// HTTPListen is an optional plain-HTTP listener (usually ":80") that
+	// answers only ACME http-01 challenges and redirects everything else to
+	// public_url. Without it, challenges are answered on listen.
+	HTTPListen string `yaml:"http_listen"`
 }
 
 // LicenseConfig is about signed license files (RFC-005 section 4.5).
@@ -348,6 +358,14 @@ func applyEnv(c *Config) {
 }
 
 func (c *Config) Validate() error {
+	if c.ACME.HTTPListen != "" {
+		if _, _, err := net.SplitHostPort(c.ACME.HTTPListen); err != nil {
+			return fmt.Errorf("acme.http_listen must be host:port (for example :80): %v", err)
+		}
+		if c.ACME.HTTPListen == c.Listen || c.ACME.HTTPListen == c.MTLSListen {
+			return errors.New("acme.http_listen must be a port of its own, not listen or mtls_listen")
+		}
+	}
 	if c.MasterKey != "" {
 		src, rest, _ := strings.Cut(c.MasterKey, ":")
 		switch src {
@@ -482,6 +500,9 @@ pki:
 inject:
   allowed_dirs: []              # where certificate files may be written; default <data_dir>/out
   allow_hooks: true             # allow reload commands (e.g. "pm2 reload api") after writing
+
+acme:
+  http_listen: ""               # e.g. ":80": answers ACME http-01 challenges for public certificates (RFC-007)
 
 notify:
   cert_expiry_days: [30, 7, 1]  # editable in Settings → Notifications

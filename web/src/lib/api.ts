@@ -129,10 +129,10 @@ export type CertCapabilities = {
 };
 export type CertInfo = { subject: string; common_name: string; issuer: string; serial: string; fingerprint: string; key_type: string; not_before: number; not_after: number; dns: string[]; ips: string[]; uris: string[]; emails: string[]; usages: string[]; is_ca: boolean; self_signed: boolean; short_lived?: boolean; capabilities?: CertCapabilities };
 export type CertProfile = { name: string; base: 'server' | 'client' | 'server+client'; ttl?: string; renew_at?: number; capabilities?: boolean; short_lived?: boolean; builtin: boolean; uses?: { certificates: number; enroll_tokens: number; fleet_tokens: number } };
-export type CertParams = { profile?: string; service?: string; common_name?: string; sans?: string[]; ttl?: string; key_type?: string; enrolled?: boolean };
+export type CertParams = { profile?: string; service?: string; common_name?: string; sans?: string[]; ttl?: string; key_type?: string; enrolled?: boolean; acme_account?: string; acme_profile?: string };
 export type CertStatus = 'ok' | 'warning' | 'critical' | 'expired' | 'revoked';
 export type Cert = {
-  id: number; name: string; source: 'issued' | 'imported' | 'ca'; profile: string; service: string; principal_id: number | null; info: CertInfo;
+  id: number; name: string; source: 'issued' | 'imported' | 'ca' | 'acme'; profile: string; service: string; principal_id: number | null; info: CertInfo;
   serial: string; fingerprint: string; not_before: number; not_after: number; has_key: boolean; keep_key: boolean; auto_renew: boolean;
   params: CertParams; chain_status: string; revoked_at: number | null; revoke_reason: string; notes: string; created_by: string;
   created_at: number; updated_at: number; bindings: number; status: CertStatus; cert_pem?: string; chain_pem?: string;

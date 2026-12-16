@@ -132,6 +132,11 @@ func serve(ctx context.Context, o serveOpts) error {
 	if cfg.MTLSListen != "" && cfg.MTLSListen != cfg.Listen {
 		servers = append(servers, newHTTP(cfg.MTLSListen, cm.TLSConfig(nil, cfg.TLS.ClientAuth == "require")))
 	}
+	if cfg.ACME.HTTPListen != "" {
+		servers = append(servers, &http.Server{Addr: cfg.ACME.HTTPListen, Handler: srv.ACMEChallengeHandler(),
+			ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second,
+			IdleTimeout: 30 * time.Second, ErrorLog: slogErrorLog(log)})
+	}
 	// Claim every port first, so a busy port is reported before "CECI is running".
 	listeners := make([]net.Listener, 0, len(servers))
 	for _, hs := range servers {
@@ -167,8 +172,11 @@ func serve(ctx context.Context, o serveOpts) error {
 		scheme = "https"
 	}
 	attrs := []any{"version", version, "listen", scheme + "://" + cfg.Listen}
-	if len(servers) > 1 {
+	if cfg.MTLSListen != "" && cfg.MTLSListen != cfg.Listen {
 		attrs = append(attrs, "mtls", "https://"+cfg.MTLSListen, "client_auth", cfg.TLS.ClientAuth)
+	}
+	if cfg.ACME.HTTPListen != "" {
+		attrs = append(attrs, "acme_http", "http://"+cfg.ACME.HTTPListen)
 	}
 	log.Info("ceci started", append(attrs, "config", used, "data_dir", cfg.DataDir, "master_key_id", a.Keyring.ID(),
 		"ca_fingerprint", cm.CAInfo().Fingerprint)...)

@@ -86,6 +86,8 @@ type Manager struct {
 	capabilities CapabilityResolver  // nil: profiles with capabilities cannot issue
 
 	applyMu sync.Mutex // serialises binding writes
+
+	acme acmeState // RFC-007 ACME client
 }
 
 func New(st *store.Store, kr *ccrypto.Keyring, al *audit.Logger, cfg *config.Config, log *slog.Logger) *Manager {
@@ -115,6 +117,9 @@ type Params struct {
 	Host        string `json:"host,omitempty"`
 	HostProject string `json:"host_project,omitempty"`
 	HostEnv     string `json:"host_env,omitempty"`
+	// ACME (RFC-007): the account and CA profile used on renewal.
+	ACMEAccount string `json:"acme_account,omitempty"`
+	ACMEProfile string `json:"acme_profile,omitempty"`
 }
 
 // Cert is the API view of a stored certificate.
@@ -955,6 +960,9 @@ func (m *Manager) Renew(ctx context.Context, ev audit.Event, ref string) (*Cert,
 	if err != nil {
 		return nil, err
 	}
+	if c.Source == "acme" {
+		return nil, errf(400, "%s comes from an ACME CA: renew it with RenewACME", c.Name)
+	}
 	if c.Source != "issued" {
 		return nil, errf(400, "only certificates issued by CECI can be renewed here; use Replace for imported ones")
 	}
@@ -1394,6 +1402,10 @@ func (m *Manager) Delete(ctx context.Context, ev audit.Event, ref string) error 
 			}
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM certificates WHERE id = ?", c.ID); err != nil {
+			return err
+		}
+		// A later certificate with this name starts with a clean order history.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM acme_orders WHERE cert_name = ? AND status != 'pending'", c.Name); err != nil {
 			return err
 		}
 		ev.Action, ev.Resource = "cert.delete", c.Resource()

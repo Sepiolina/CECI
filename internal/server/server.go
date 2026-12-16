@@ -219,6 +219,7 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/pki/codesign-crl.pem", s.handleCodesignFile("crl"))
 	r.Get("/pki/release-keys.json", s.handleReleaseKeysFile)
 	r.Get("/.well-known/jwks.json", s.handleJWKS)
+	r.Get("/.well-known/acme-challenge/{token}", s.handleACMEChallenge)
 
 	r.Route("/v1", func(r chi.Router) {
 		r.Post("/auth/login", s.handleLogin)
@@ -292,6 +293,7 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/cert-profiles", s.handleCreateCertProfile)
 			r.Put("/cert-profiles/{name}", s.handleUpdateCertProfile)
 			r.Delete("/cert-profiles/{name}", s.handleDeleteCertProfile)
+			s.acmeRoutes(r)
 			r.Get("/certs", s.handleListCerts)
 			r.Post("/certs/issue", s.handleIssueCert)
 			r.Post("/certs/import", s.handleImportCert)
