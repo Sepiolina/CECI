@@ -49,4 +49,4 @@ in `0014_fleet.sql`, so PR 10 has no migration and the M5E migrations are `0015`
 | Config change events when a referenced KV value changes | merged | #23 | Direct references only; `op: render` events; in-memory index, no migration; nested references stay a known limit |
 | Seal the master key ([RFC-006](RFC-006-MASTER-KEY-SEALING.md)) | merged | #24 | `cred:` (systemd-creds, host+tpm2) and `dpapi:` key sources, `ceci kek seal`/`unseal`, doctor and `/v1/info` source |
 | ACME client phase 1 ([RFC-007](RFC-007-ACME-CLIENT.md)) | merged | #26 | Accounts, http-01, order and renew on request, source `acme` |
-| ACME client phase 2 | in review | — | dns-01 (hook, RFC 2136 with TSIG), wildcards, solver dry run, ARI and automatic renewal with backoff and notices, doctor, Pebble in CI |
+| ACME client phase 2 | in review | #27 | dns-01 (hook, RFC 2136 with TSIG), wildcards, solver dry run, ARI and automatic renewal with backoff and notices, doctor, Pebble in CI |
