@@ -348,6 +348,17 @@ func applyEnv(c *Config) {
 }
 
 func (c *Config) Validate() error {
+	if c.MasterKey != "" {
+		src, rest, _ := strings.Cut(c.MasterKey, ":")
+		switch src {
+		case "file", "env", "cred", "dpapi":
+			if rest == "" {
+				return fmt.Errorf("master_key %s: needs a value after the colon", src+":")
+			}
+		default:
+			return errors.New("master_key must be file:PATH, env:VAR, cred:NAME (systemd credential) or dpapi:PATH (Windows)")
+		}
+	}
 	switch c.Audit.Reads {
 	case "sampled", "all", "none":
 	default:
@@ -476,7 +487,7 @@ notify:
   cert_expiry_days: [30, 7, 1]  # editable in Settings → Notifications
   webhooks: []                  # - { url: https://hooks.slack.com/..., format: slack }   (json | slack | discord | ntfy)
 
-master_key: file:%s             # or env:CECI_MASTER_KEY
+master_key: file:%s             # or env:CECI_MASTER_KEY; seal it with: ceci kek seal
 
 auth:
   session_ttl: 7d

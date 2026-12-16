@@ -457,7 +457,7 @@ GET    /healthz  /readyz  /metrics
 
 - **Envelope encryption**: a **KEK** (master key) encrypts per-record **DEKs**; values are AES-256-GCM with the resource path as AAD, so ciphertext cannot be moved between rows.
 - **KEK source** (choose one in config):
-  `env:CECI_MASTER_KEY` · `file:/etc/ceci/master.key` (0400). Built: `env:` and `file:` only, loaded unattended at start. Later: sealing the key file with TPM 2.0 / Windows DPAPI / `systemd-creds`, still unattended. A `passphrase` prompt and a sealed start are **not planned**: RFC-005 (decision C13) keeps start-up unattended, and Shamir splitting exists only as an offline backup tool.
+  `env:CECI_MASTER_KEY` · `file:/etc/ceci/master.key` (0400) · `cred:master.key` (Linux: a `systemd-creds` credential sealed to the TPM and host key, handed to the service by `LoadCredentialEncrypted=`) · `dpapi:C:\ProgramData\CECI\master.dpapi` (Windows: DPAPI, machine or service-account scope). All four load unattended at start ([RFC-006](docs/rfc/RFC-006-MASTER-KEY-SEALING.md)). Sealing is opt-in: `ceci kek seal --to systemd-creds|dpapi --out FILE` proves the sealed copy opens to the same key and the database before writing it, then prints the config line (and unit override); `ceci kek unseal` writes a plain copy for moving to new hardware. A sealed key does not open on other hardware, so keep an offline copy first (`ceci kek split`, Shamir K-of-N). `ceci doctor` names the key source and nudges a plain `file:` key on a host that can seal; `/v1/info` shows instance admins `master_key_source` (never the path). No PCR binding (updates never lock CECI out) and no direct TPM code. A `passphrase` prompt is **not planned**: RFC-005 (decision C13) keeps start-up unattended.
 - **Encrypted**: config versions marked secret (default: all config content), KV values in `encrypted` collections, private keys (CA and leaf), OIDC client secret, webhook secrets.
 - **Not encrypted** (needed for queries): KV keys, labels, expiry, cert metadata.
 - **Key rotation**: `ceci rotate-kek` re-wraps DEKs only, which is fast.
@@ -675,7 +675,7 @@ inject:
   allowed_dirs: [/var/lib/ceci/out]
   allow_hooks: true
 
-master_key: file:/etc/ceci/master.key   # or env:CECI_MASTER_KEY
+master_key: file:/etc/ceci/master.key   # or env:CECI_MASTER_KEY, cred:master.key, dpapi:PATH
 
 auth:
   local: { enabled: true, totp: optional }

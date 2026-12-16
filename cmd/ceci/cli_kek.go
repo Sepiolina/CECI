@@ -29,6 +29,14 @@ const kekUsage = `Usage:
       rebuild the master key from K shares (share files, or the share text itself)
       and check it against a database or backup made with it (--check). At least
       one of --out and --check is required; --check alone is a recovery drill.
+  ceci kek seal --to systemd-creds|dpapi --out FILE [--key SPEC] [--config FILE] [--check DB]
+                [--with-key host+tpm2|tpm2|host] [--name master.key] [--scope machine|service]
+      seal a copy of the master key to this machine (RFC-006): systemd-creds (Linux,
+      TPM) or DPAPI (Windows). Proves the sealed copy opens and matches the database,
+      then prints the config line to switch to. Nothing else is changed.
+  ceci kek unseal --out FILE [--key SPEC] [--config FILE]
+      write a plain copy of the key (for moving to new hardware); only works where
+      the key opens.
 `
 
 func cmdKEK(args []string) error {
@@ -41,6 +49,10 @@ func cmdKEK(args []string) error {
 		return cmdKEKSplit(args[1:])
 	case "combine":
 		return cmdKEKCombine(args[1:])
+	case "seal":
+		return cmdKEKSeal(args[1:])
+	case "unseal":
+		return cmdKEKUnseal(args[1:])
 	case "help", "--help", "-h":
 		fmt.Print(kekUsage)
 		return nil

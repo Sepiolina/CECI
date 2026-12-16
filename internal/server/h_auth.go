@@ -172,6 +172,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		}}
 	if principal(r).Can(auth.PermAdmin, "principals") { // instance admins only
 		out["master_key_id"] = s.kr.ID()
+		out["master_key_source"] = crypto.KeySource(s.cfg.MasterKey) // file, env, cred or dpapi: never the path
 		out["data_dir"] = s.cfg.DataDir
 		if st, err := os.Stat(s.cfg.DBPath()); err == nil {
 			out["db_bytes"] = st.Size()

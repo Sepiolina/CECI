@@ -44,6 +44,7 @@ in `0014_fleet.sql`, so PR 10 has no migration and the M5E migrations are `0015`
 
 | Item | Status | PR | Notes |
 |---|---|---|---|
-| `-race` in the Linux CI job | in review | #23 | Windows keeps `go test ./...` (the race detector needs cgo) |
-| Certificate profile write API | in review | #23 | Owner-only `POST/PUT/DELETE /v1/cert-profiles`; a profile in use keeps its kind; `capabilities` needs `short_lived` |
-| Config change events when a referenced KV value changes | in review | #23 | Direct references only; `op: render` events; in-memory index, no migration; nested references stay a known limit |
+| `-race` in the Linux CI job | merged | #23 | Windows keeps `go test ./...` (the race detector needs cgo) |
+| Certificate profile write API | merged | #23 | Owner-only `POST/PUT/DELETE /v1/cert-profiles`; a profile in use keeps its kind; `capabilities` needs `short_lived` |
+| Config change events when a referenced KV value changes | merged | #23 | Direct references only; `op: render` events; in-memory index, no migration; nested references stay a known limit |
+| Seal the master key ([RFC-006](RFC-006-MASTER-KEY-SEALING.md)) | in review | #24 | `cred:` (systemd-creds, host+tpm2) and `dpapi:` key sources, `ceci kek seal`/`unseal`, doctor and `/v1/info` source |
