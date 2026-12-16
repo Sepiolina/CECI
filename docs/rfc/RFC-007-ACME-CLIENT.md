@@ -1,0 +1,240 @@
+# RFC-007: ACME client for public certificates
+
+| | |
+|---|---|
+| Status | **Draft**, for review. Nothing is built until the open questions in section 10 are decided. |
+| Follows | DESIGN.md §1 non-goals ("ACME *client* for public certs is a later option"), §5.4 certificates, §11 roadmap "Later" |
+| Scope | CECI orders, renews and delivers certificates from a public (or private) ACME CA such as Let's Encrypt. CECI does **not** become an ACME server. |
+
+## 1. Problem
+
+CECI already tracks public certificates (imported, usually without a key) and alerts before they expire. But
+someone still renews them by hand, or runs certbot or acme.sh next to CECI and copies files around. The
+renewal deadline is getting tighter every year:
+
+| When | Public TLS certificate lifetime (Let's Encrypt default) | Source |
+|---|---|---|
+| today | 90 days (`classic`), 45 days opt-in (`tlsserver`), ~6 days (`shortlived`) | LE profiles page |
+| 10 Feb 2027 | 64 days | LE upcoming features |
+| 15 Mar 2027 | CA/Browser Forum ceiling 100 days, authorization reuse 100 days | LE profiles page |
+| 16 Feb 2028 | 45 days | LE upcoming features |
+| 15 Mar 2029 | CA/B ceiling 47 days, authorization reuse 10 days | LE profiles page |
+
+Let's Encrypt also stopped sending expiry e-mails in June 2025. With 45-day certificates, renewing by hand
+stops being realistic. CECI already has what an ACME client needs around it: encrypted key storage, an
+inventory, expiry alerts, file sinks with reload hooks, `ceci run`, `ceci agent`, and an audit log. Only the
+ordering is missing.
+
+## 2. Goals and non-goals
+
+Goals:
+
+- Order, renew and revoke certificates from any RFC 8555 directory: Let's Encrypt (production and staging),
+  ZeroSSL, Google Trust Services, Buypass, or a private `step-ca`. External account binding (EAB) is supported
+  where the CA requires it.
+- Renew **unattended**, following the CA's renewal window (ARI, RFC 9773) when offered, otherwise at 2/3 of the
+  lifetime, with jitter and backoff.
+- Deliver through the **existing** bindings: file sink plus reload hook, `ceci run`, `ceci agent`. A service
+  does not care whether its certificate came from the internal CA or from ACME.
+- Optionally serve CECI's own `listen` HTTPS with an ACME certificate.
+- Pure Go, `CGO_ENABLED=0`, Linux and Windows, **no new module dependency**.
+
+Non-goals:
+
+- Being an ACME server (unchanged non-goal).
+- **Public client certificates.** Let's Encrypt removed the TLS client-auth EKU in 2026 (the `tlsclient`
+  profile ended on 8 July 2026), and other public CAs are doing the same. mTLS identities stay on the internal CA.
+- Built-in API drivers for dozens of DNS providers (see 4.2 and Q2).
+- Wildcards through `http-01`, which the protocol does not allow.
+
+## 3. Constraints that shape the design
+
+1. **On-prem hosts are often not reachable from the internet.** `http-01` and `tls-alpn-01` need the CA to
+   connect to the name being validated. For internal names on a public domain (`git.example.com` that only
+   resolves inside), only `dns-01` works. So `dns-01` is a first-class path, not an extra.
+2. **Certificate Transparency makes every name public.** A publicly trusted certificate puts its names in CT
+   logs, so `jira-legacy.corp.example.com` becomes world-readable. CECI warns on the order form and in the
+   API response. A wildcard (`*.corp.example.com`, `dns-01` only) is the usual answer.
+3. **Rate limits.** Let's Encrypt allows 5 certificates per exact set of names per 7 days, 5 failed
+   authorizations per name per account per hour, and 50 certificates per registered domain per 7 days. ARI
+   renewals that name the certificate they replace are exempt. A broken DNS hook that retries every minute
+   would lock a name out, so retries back off (6.3) and a "test against staging" button exists.
+4. **Authorization reuse shrinks** to 10 days in 2029, so every renewal will need a fresh challenge. The
+   challenge path must be just as unattended as the renewal.
+5. **`dns-persist-01`** (a persistent TXT record naming the account, so no per-order DNS change) is an IETF
+   draft. Let's Encrypt has it in staging, and production is not dated (it was still blocked in June 2026).
+   This RFC leaves room for it (4.2) but does not depend on it.
+
+## 4. Design
+
+### 4.1 The ACME library
+
+`golang.org/x/crypto/acme` is already in `go.mod` (v0.61.0, the same module as `x/crypto`). It covers RFC 8555
+orders, EAB, IP identifiers and ACME profiles (`WithOrderProfile`). It does **not** cover ARI: there is no
+`renewalInfo` call and no `replaces` field on new orders (golang/go#60958).
+
+- ARI *lookup* is an unauthenticated GET of `renewalInfo/<AKI>.<serial>`. CECI does that itself (about 60 lines,
+  reading the `renewalInfo` URL from the directory JSON).
+- ARI *replaces* (needed for the rate-limit exemption) needs a field in the signed new-order request, and the
+  option type in `x/crypto/acme` is sealed. See Q1 for the choice.
+
+### 4.2 Challenges
+
+| Type | How CECI answers it | When to use it |
+|---|---|---|
+| `http-01` | CECI serves `/.well-known/acme-challenge/<token>` on its normal listener **and** on an optional `acme.http_listen` (for example `:80`). That listener serves only challenges and redirects everything else to `public_url`. A reverse proxy in front can forward that one path to CECI instead. | public names that point at CECI or its proxy |
+| `dns-01` via a **hook** | CECI runs an operator-configured command with `CECI_ACME_ACTION=present\|cleanup`, `CECI_ACME_DOMAIN`, `CECI_ACME_FQDN` (`_acme-challenge.…`) and `CECI_ACME_VALUE`. It then waits until the TXT record is visible on the zone's authoritative servers before telling the CA to validate. The same contract as certbot's `--manual-auth-hook` and lego's `exec` provider, so existing scripts (acme.sh `dnsapi`, `lego` and the like) plug in. | internal names, wildcards, any DNS provider |
+| `dns-01` via **RFC 2136** (built in) | dynamic DNS update with TSIG (HMAC-SHA256) to BIND, Knot, PowerDNS or Windows DNS, written against the standard library (no `miekg/dns`). | on-prem DNS servers |
+| `dns-01` **manual** | shows the TXT record in the web app and waits for "I added it". Useful for a first try; never for renewals. | trying it out |
+| `tls-alpn-01` | not offered: it needs port 443 owned by CECI, which is rare on a host that runs other services. | — |
+| `dns-persist-01` | later, once a CA has it in production: one TXT record at setup, then no DNS change per order. | later |
+
+Hooks run under the same switch as reload hooks (`inject.allow_hooks`, owner-only configuration, every run audited
+with its exit code and the first 4 KB of output). A hook's secrets (a DNS API token, for example) come from KV
+through the RFC-005 interpolation (`${kv:…}`) into its environment, so they are encrypted at rest and audited
+when read.
+
+### 4.3 Data model (one migration)
+
+```sql
+CREATE TABLE acme_accounts (
+  id          INTEGER PRIMARY KEY,
+  name        TEXT UNIQUE NOT NULL,         -- "letsencrypt", "letsencrypt-staging", "zerossl"
+  directory   TEXT NOT NULL,                -- directory URL
+  account_url TEXT NOT NULL DEFAULT '',     -- kid, after registration
+  contact     TEXT NOT NULL DEFAULT '',     -- optional mailto:
+  key_enc     BLOB NOT NULL, dek BLOB NOT NULL,   -- account key (ECDSA P-256), envelope-encrypted
+  eab_kid     TEXT NOT NULL DEFAULT '',     -- the HMAC key is used once at registration and not kept
+  tos_agreed  TEXT NOT NULL DEFAULT '',     -- terms URL the owner accepted, and when (audit)
+  created_by  TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE acme_solvers (                 -- how to answer challenges, reusable by many certificates
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('http-01','dns-01-hook','dns-01-rfc2136','dns-01-manual')),
+  config TEXT NOT NULL,                     -- JSON; secrets as ${kv:…} references only
+  created_at INTEGER NOT NULL
+);
+```
+
+`certificates.source` gains `'acme'` (the CHECK constraint is rebuilt in the migration, the SQLite way).
+`params` holds `{account, solver, profile, names, key_type, must_staple:false}` and is reused on renewal, as
+for issued certificates. The last order's state (`pending`, `valid`, `invalid` and the CA's problem document)
+goes into a small `acme_orders` log so the UI can show why a renewal failed. Everything else (key encryption,
+chain, bindings, notices, expiry metrics) is the existing certificate machinery.
+
+### 4.4 Ordering and renewing
+
+1. An owner creates an **ACME account**: picks a directory (Let's Encrypt and its staging are presets), sees the
+   CA's terms URL and accepts them explicitly (recorded with the URL and time), optionally gives an EAB key.
+2. A principal with `admin` on `cert/<name>` (the permission that issues internal certificates today) orders a certificate: names, account, solver, ACME profile (Q3) and key type
+   (ECDSA P-256 by default, RSA 2048/3072 or P-384 on request). CECI generates the key, sends the CSR and
+   stores the result as source `acme`.
+3. The renewal loop (the existing `run.go` ticker) picks up `acme` certificates as well. For each one it asks ARI
+   for the suggested window (cached per the `Retry-After` header) and picks a random time inside it. Without
+   ARI it renews at 2/3 of the lifetime. A new key is generated each time unless `reuse_key` is set.
+4. On success the bindings apply exactly as for internal certificates, so the file sink writes and the reload
+   hook runs. An `op: renew` event goes on the bus.
+5. Revoking an `acme` certificate in CECI also revokes it at the CA (reason `superseded` or the one given).
+6. `ceci agent` can hold the key itself: the agent sends a CSR, CECI orders and returns the chain. This uses the
+   same agent channel as internal certificates (phase 3).
+
+### 4.5 CECI's own HTTPS certificate
+
+`tls.acme: {account: letsencrypt, solver: …, names: [ceci.example.com]}` makes `listen` use an ACME
+certificate. It is mutually exclusive with `tls.internal` and `tls.cert_file`. Until the first certificate
+arrives, CECI serves the internal certificate so it is never down for lack of one. `mtls_listen` keeps the
+internal CA (clients authenticate against it).
+
+### 4.6 Failure handling
+
+- A failed order is retried with backoff: 15 min, 1 h, 4 h, then every 12 h. It never retries faster than the
+  CA's own `Retry-After`. Failed authorizations count against the 5-per-hour limit, so CECI stops a name
+  after 3 failures in an hour.
+- The cert notices (webhook, SMTP, `ceci_cert_expiry_seconds`) already cover "renewal keeps failing". A new
+  notice kind `acme_failed` carries the CA's problem `type` and `detail`.
+- `ceci doctor` reports ACME accounts that cannot reach their directory, solvers whose hook is missing or not
+  executable, `http_listen` not bindable, and any `acme` certificate within 1/3 of its lifetime with a failed
+  last order.
+
+## 5. API and UI
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET/POST/DELETE /v1/acme/accounts` | owner | register (with terms acceptance) or deactivate |
+| `GET/POST/PUT/DELETE /v1/acme/solvers` | owner (hooks run commands) | solver configuration |
+| `POST /v1/acme/solvers/{name}/test` | owner | dry run against the **staging** directory for a given name |
+| `POST /v1/certs` with `"source":"acme"` | `admin` on `cert/<name>` | order; the response lists the CT warning |
+| `POST /v1/certs/{name}/renew` | `admin` on `cert/<name>` | renew now (ARI or not) |
+| `GET /v1/certs/{name}/acme` | `read` on `cert/<name>` | last orders and problems |
+
+Web app: Certificates → New → "Public (ACME)", with the CT warning shown inline. Settings → ACME holds
+accounts and solvers.
+
+Audit events: `acme.account.create`, `acme.account.deactivate`, `acme.solver.*`, `cert.acme.order`,
+`cert.acme.renew`, `cert.acme.fail`, `cert.acme.revoke`, and `acme.hook.run` with its exit code.
+
+## 6. Security
+
+| Risk | Mitigation |
+|---|---|
+| Account key theft lets someone revoke our certificates or order new ones for names whose authorizations are still valid | the key is envelope-encrypted like every CECI key; owner-only access; no export API |
+| DNS API token in a hook | stored in KV (encrypted), injected per run, never logged; the hook output is truncated to 4 KB and the token value is masked in it before it is stored |
+| Hook = command execution | only with `inject.allow_hooks`, owner-only, the command path must be absolute and, on Linux, not group- or world-writable (a new check, also applied to reload hooks) |
+| Internal hostnames leaking via CT | warning at order time; wildcard via `dns-01` recommended in the docs |
+| `http_listen` on :80 exposed | serves only `/.well-known/acme-challenge/*` (and a redirect); no API, no web app |
+| A compromised CECI orders certificates for any name its solver can answer | per-solver allow-list of domain suffixes (`domains: [example.com]`); orders outside it are refused |
+
+## 7. Compatibility
+
+- One migration (new tables, `source` CHECK widened). No change to existing certificates or APIs.
+- Old binaries refuse the newer schema as they do today (`NewerSchemaError`).
+- Imported public certificates stay as they are. "Convert to ACME" re-orders with the same names and switches
+  the bindings once the new certificate is valid.
+
+## 8. Plan (one PR each, same working loop as M5)
+
+1. **Core**: migration, accounts, `http-01` solver (CECI listener plus `acme.http_listen`), order and renew
+   on request, storage as source `acme`, existing bindings, audit, API. Tests against **Pebble**
+   (Let's Encrypt's test CA, run in CI with `go run github.com/letsencrypt/pebble/v2/cmd/pebble@<pinned>`, so
+   `go.mod` is unchanged) plus unit tests with an in-process fake directory.
+2. **Unattended**: ARI lookup, the renewal loop with jitter and backoff, the `acme_failed` notice, doctor
+   checks, the `dns-01` hook and RFC 2136 solvers with the propagation check, and the staging dry run.
+3. **Edges**: `tls.acme` for CECI's own listener, agent CSR orders, revoke at the CA, "convert to ACME", web
+   app screens, docs (operations guide plus DESIGN.md §5.4).
+
+## 9. Testing
+
+- Pebble in the Linux CI job: order, renew, revoke, an invalid challenge, profiles and ARI (Pebble supports
+  both). The Windows job runs the unit tests only.
+- Fake directory (`httptest`): nonce handling, `badNonce` retry, `rateLimited` with `Retry-After`, EAB, terms
+  change.
+- Hook contract: a test hook script records its environment; the propagation check against a fake DNS server.
+- RFC 2136: wire format against known-good packets, TSIG signing against RFC 8945 test vectors.
+- A manual run against Let's Encrypt **staging**, recorded in the PR.
+
+## 10. Open questions for Mai
+
+1. **Library:** use `x/crypto/acme` and add the ARI `replaces` field once Go supports it (recommended: it is
+   maintained by the Go team and needs no new code for JWS or nonces; losing the ARI rate-limit exemption only
+   matters past 5 renewals of one name per week), or write CECI's own small RFC 8555 client on `go-jose`
+   (already a dependency, about 800 lines) to get `replaces` now?
+2. **DNS providers:** hook plus RFC 2136 plus manual only (recommended: covers every provider through existing
+   scripts, no dependencies), or also built-in Cloudflare and Route 53 drivers?
+3. **Default ACME profile:** `tlsserver` (45 days, recommended: matches where the industry lands in 2028, so
+   renewal problems show up now and not later) or `classic` (90 days, today's default)?
+4. **CECI's own HTTPS through ACME** (`tls.acme`): in phase 3 as planned (recommended), or earlier?
+5. **Scope of who can order:** anyone with `admin` on the certificate, with owner-managed accounts and solvers (recommended), or
+   owner-only for anything public?
+
+## Sources
+
+- RFC 8555 (ACME): <https://www.rfc-editor.org/rfc/rfc8555>
+- RFC 9773 (ACME Renewal Information): <https://rfc-editor.org/rfc/rfc9773.html>
+- Let's Encrypt profiles: <https://letsencrypt.org/docs/profiles>
+- Let's Encrypt upcoming features (64 and 45 days): <https://letsencrypt.org/upcoming-features>
+- Let's Encrypt rate limits: <https://letsencrypt.org/docs/rate-limits/>
+- Ending TLS client authentication: <https://letsencrypt.org/2025/05/14/ending-tls-client-authentication/>
+- Expiration e-mails ended: <https://letsencrypt.org/2025/06/26/expiration-notification-service-has-ended.html>
+- dns-persist-01 status: <https://community.letsencrypt.org/t/dns-persist-01-deployment-status-and-timeline/246468>
+- ARI in Go's ACME package: <https://golang.org/issue/60958>
+- `golang.org/x/crypto/acme` v0.61.0 (profiles, EAB, IP identifiers; no ARI): read from the module source
