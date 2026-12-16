@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Phase 1 built**. Section 10 decided as recommended (section 11); phases 2 and 3 to come. |
+| Status | **Phases 1 and 2 built**. Section 10 decided as recommended (section 11); phase 3 to come. |
 | Follows | DESIGN.md §1 non-goals ("ACME *client* for public certs is a later option"), §5.4 certificates, §11 roadmap "Later" |
 | Scope | CECI orders, renews and delivers certificates from a public (or private) ACME CA such as Let's Encrypt. CECI does **not** become an ACME server. |
 
@@ -267,8 +267,51 @@ and ordering for anyone with `admin` on the certificate while owners manage acco
   the order and account screens come in phase 3.
 - Tests: an in-process fake RFC 8555 CA (`internal/server/acme_test.go`) that registers accounts, enforces
   terms and EAB, issues http-01 challenges that it validates by fetching CECI's answer, and signs the CSR. It
-  covers order, renew, a failed validation, refusals, permissions and account deletion. Pebble in CI and a
-  manual run against Let's Encrypt staging are still to do (phase 2).
+  covers order, renew, a failed validation, refusals, permissions and account deletion.
+
+### Phase 2 (built)
+
+- Migration 0018: `acme_solvers`, `acme_renewals`, and `acme_orders.kind` gains `test`.
+- **Solvers** (`/v1/acme/solvers`, owner-only to change; anyone signed in sees names, kinds and domains):
+  `http-01`, `dns-01-hook` and `dns-01-rfc2136`, each with an optional allow-list of domain suffixes that orders
+  must stay inside. Orders name a solver with `solver`; without one CECI answers http-01 itself. Wildcards are
+  accepted with dns-01 solvers.
+  - Secrets (the TSIG key, the hook's environment) are envelope-encrypted per solver (AAD
+    `acmesolver/<name>`) and never returned; a replace that leaves them empty keeps them. **Deviation:** hook
+    secrets are stored in the solver rather than read from KV through `${kv:…}`, so a background renewal needs no
+    project or environment context.
+  - Hook: absolute path, a regular executable file not writable by group or others (Unix), only with
+    `inject.allow_hooks`, 2-minute timeout, environment `CECI_ACME_ACTION` (`present`/`cleanup`),
+    `CECI_ACME_DOMAIN`, `CECI_ACME_FQDN`, `CECI_ACME_VALUE`, `CECI_ACME_SOLVER` plus `PATH` and the solver's
+    variables. Each run is audited (`acme.hook.run`, exit code, first 4 KB of output with secret values masked).
+    The path check applies to solver hooks only; reload hooks stay shell commands as before.
+  - RFC 2136: a new package `internal/dnsupd` writes UPDATE messages and TSIG (HMAC-SHA256 or HMAC-SHA512) with
+    the standard library, sends them over TCP, and checks the signed answer. Its MAC is pinned in a test against
+    an independent implementation (miekg/dns). Updates are only sent signed.
+  - Propagation: before telling the CA to validate, CECI asks every authoritative server of the zone (or the
+    solver's `nameservers`) over TCP until all return the value, polling every 5 s up to
+    `propagation_timeout` (default 3 m, at most 30 m). For an internal zone that public DNS does not know, an
+    RFC 2136 solver falls back to its own primary. The record is removed after validation, whatever the outcome.
+- **Dry run** (`POST /v1/acme/solvers/{name}/test {account, name}`, owner-only): the solver proves control of
+  one name with the account's CA, then the authorizations are deactivated and nothing is issued. Use a staging
+  account to stay clear of production limits.
+- **Automatic renewal** for `acme` certificates with `auto_renew` (now allowed for them): every 5 minutes the
+  loop reads the CA's ARI window (`renewalInfo`, RFC 9773 cert ID from the AKI and serial; re-read after
+  `Retry-After`, clamped to 1–24 h) and picks a random time inside it, or 2/3 of the lifetime plus up to 2 %
+  when the CA has no ARI. A moved window is picked again. Failed automatic renewals back off 15 min, 1 h, 4 h,
+  then 12 h, and each one sends a `cert.acme_failed` notice through the existing webhooks with the CA's
+  problem. Success clears the schedule. The schedule is shown at `GET /v1/certs/{name}/acme` (`renewal`).
+  `replaces` (the ARI rate-limit exemption) still waits for `x/crypto/acme` (Q1).
+- **Doctor**: directory reachable per account, solver problems (hook path, hooks disabled, secrets unreadable),
+  certificates whose automatic renewal is failing, and certificates with auto-renew off.
+- **Tests**: the fake CA gained dns-01, wildcards, ARI and authorization deactivation; tests cover RFC 2136
+  (wildcard order, dry run, records removed, secret not stored in clear), the hook (Unix), automatic renewal
+  inside an ARI window, backoff and the failure notice. `TestACMEPebble` runs against **Pebble** v2.10.3 in the
+  Linux CI job (real JWS, nonces, profiles, chain and ARI; `PEBBLE_VA_ALWAYS_VALID`, so challenge answering is
+  covered by the fake CA tests).
+- **Not done**: a run against Let's Encrypt staging. It needs a public DNS name and an RFC 2136 or hook-capable
+  DNS zone (or port 80 reachable from the internet), which the build environment does not have. The dry run
+  endpoint is the way to do it on a real install.
 
 ## Sources
 

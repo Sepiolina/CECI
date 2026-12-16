@@ -22,6 +22,11 @@ func (s *Server) acmeRoutes(r chi.Router) {
 	r.Get("/acme/accounts", s.handleListACMEAccounts)
 	r.Post("/acme/accounts", s.handleCreateACMEAccount)
 	r.Delete("/acme/accounts/{name}", s.handleDeleteACMEAccount)
+	r.Get("/acme/solvers", s.handleListACMESolvers)
+	r.Post("/acme/solvers", s.handleSaveACMESolver)
+	r.Put("/acme/solvers/{name}", s.handleSaveACMESolver)
+	r.Delete("/acme/solvers/{name}", s.handleDeleteACMESolver)
+	r.Post("/acme/solvers/{name}/test", s.handleTestACMESolver)
 	r.Post("/certs/acme", s.handleOrderACME)
 	r.Get("/certs/{cert}/acme", s.handleCertACMEOrders)
 	r.Get("/acme/orders/{id}", s.handleGetACMEOrder)
@@ -145,6 +150,10 @@ func (s *Server) orderReply(w http.ResponseWriter, r *http.Request, o *certs.ACM
 	code := 202
 	switch o.Status {
 	case "valid":
+		if o.Kind == "test" {
+			code = done
+			break
+		}
 		c, err := s.certs.Get(r.Context(), o.CertName)
 		if err != nil {
 			s.fail(w, r, err)
@@ -195,7 +204,11 @@ func (s *Server) handleCertACMEOrders(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"orders": list})
+	out := map[string]any{"orders": list}
+	if c, err := s.certs.Get(r.Context(), name); err == nil && c.Source == "acme" {
+		out["renewal"] = s.certs.ACMERenewalOf(r.Context(), c)
+	}
+	writeJSON(w, 200, out)
 }
 
 // GET /v1/acme/orders/{id}[?wait=30s]
@@ -209,7 +222,88 @@ func (s *Server) handleGetACMEOrder(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if !s.authorize(w, r, auth.PermRead, certRes(o.CertName), "") {
+	if o.Kind == "test" {
+		if !s.ownerOnly(w, r, "acme", "only an owner may read solver dry runs") {
+			return
+		}
+	} else if !s.authorize(w, r, auth.PermRead, certRes(o.CertName), "") {
+		return
+	}
+	s.orderReply(w, r, o, 200)
+}
+
+// GET /v1/acme/solvers — anyone signed in may see solver names, kinds and
+// domains (to pick one when ordering); owners also see their settings.
+func (s *Server) handleListACMESolvers(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) {
+		return
+	}
+	list, err := s.certs.ACMESolvers(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if !principal(r).IsOwner() {
+		short := make([]map[string]any, 0, len(list))
+		for _, x := range list {
+			short = append(short, map[string]any{"name": x.Name, "kind": x.Kind, "domains": x.Domains})
+		}
+		writeJSON(w, 200, map[string]any{"solvers": short})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"solvers": list})
+}
+
+func (s *Server) handleSaveACMESolver(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) || !s.ownerOnly(w, r, "acme", "only an owner may manage ACME solvers") {
+		return
+	}
+	var in certs.ACMESolverInput
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	old := chi.URLParam(r, "name")
+	sv, err := s.certs.SaveACMESolver(r.Context(), s.ev(r, "", "", ""), old, in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	code := 201
+	if old != "" {
+		code = 200
+	}
+	writeJSON(w, code, sv)
+}
+
+func (s *Server) handleDeleteACMESolver(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) || !s.ownerOnly(w, r, "acme", "only an owner may manage ACME solvers") {
+		return
+	}
+	if err := s.certs.DeleteACMESolver(r.Context(), s.ev(r, "", "", ""), chi.URLParam(r, "name")); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+// POST /v1/acme/solvers/{name}/test {"account": "...", "name": "www.example.com"}[?wait=30s]
+// proves the solver works without issuing a certificate.
+func (s *Server) handleTestACMESolver(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) || !s.ownerOnly(w, r, "acme", "only an owner may test ACME solvers") {
+		return
+	}
+	var in struct {
+		Account string `json:"account"`
+		Name    string `json:"name"`
+	}
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	o, err := s.certs.TestACMESolver(r.Context(), s.ev(r, "", "", ""), chi.URLParam(r, "name"), in.Account, in.Name)
+	if err != nil {
+		s.fail(w, r, err)
 		return
 	}
 	s.orderReply(w, r, o, 200)

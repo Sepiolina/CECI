@@ -18,6 +18,7 @@ func (m *Manager) Run(ctx context.Context) {
 			m.log.Error("server certificate", "err", err)
 		}
 		m.AutoRenew(ctx)
+		m.AutoRenewACME(ctx)
 		m.reconcile(ctx)
 		m.CheckExpiry(ctx)
 		m.sweepKeys(ctx)
