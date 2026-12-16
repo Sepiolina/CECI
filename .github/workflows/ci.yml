@@ -56,6 +56,21 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      # Pebble is Let's Encrypt's test CA. It runs from its own module
+      # (go.mod is unchanged) and TestACMEPebble orders against it.
+      # PEBBLE_VA_ALWAYS_VALID: the test names need not resolve.
+      - name: Start Pebble (ACME test CA)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          GOFLAGS= go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3
+          P="$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@v2.10.3"
+          (cd "$P" && PEBBLE_VA_ALWAYS_VALID=1 PEBBLE_VA_NOSLEEP=1 nohup "$(go env GOPATH)/bin/pebble" \
+            -config test/config/pebble-config.json > "$RUNNER_TEMP/pebble.log" 2>&1 &)
+          for i in $(seq 1 30); do curl -skf https://localhost:14000/dir > /dev/null && break; sleep 1; done
+          echo "CECI_PEBBLE_DIRECTORY=https://localhost:14000/dir" >> "$GITHUB_ENV"
+          echo "CECI_PEBBLE_CA=$P/test/certs/pebble.minica.pem" >> "$GITHUB_ENV"
+
       # The race detector needs cgo, which the Linux runner has; the binaries
       # themselves are still built with CGO_ENABLED=0 (cross-build job).
       - name: go test

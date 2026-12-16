@@ -120,6 +120,7 @@ type Params struct {
 	// ACME (RFC-007): the account and CA profile used on renewal.
 	ACMEAccount string `json:"acme_account,omitempty"`
 	ACMEProfile string `json:"acme_profile,omitempty"`
+	ACMESolver  string `json:"acme_solver,omitempty"`
 }
 
 // Cert is the API view of a stored certificate.
@@ -1181,8 +1182,8 @@ func (m *Manager) Update(ctx context.Context, ev audit.Event, ref string, in Upd
 			}
 		}
 		if in.AutoRenew != nil {
-			if *in.AutoRenew && (c.Source != "issued" || c.Params.Enrolled) {
-				return errf(400, "auto-renew is only available for certificates issued with a key stored on CECI")
+			if *in.AutoRenew && !((c.Source == "issued" && !c.Params.Enrolled) || c.Source == "acme") {
+				return errf(400, "auto-renew is only available for certificates issued with a key stored on CECI, or ordered through ACME")
 			}
 			changes["auto_renew"] = *in.AutoRenew
 			if _, err := tx.ExecContext(ctx, "UPDATE certificates SET auto_renew = ? WHERE id = ?", *in.AutoRenew, c.ID); err != nil {

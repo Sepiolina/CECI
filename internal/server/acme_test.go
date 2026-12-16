@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -44,11 +45,18 @@ type fakeACME struct {
 	fail     map[string]bool // names whose challenge answer is ignored (validation fails)
 	nonce    int
 	profiles []string // profile of each order, in order
+
+	dns       func(name string) []string // TXT lookup for dns-01 validation
+	ariStart  time.Time                  // renewal window served by ARI (zero: no window yet)
+	ariEnd    time.Time
+	ariIDs    []string
+	revokedAZ int // authorizations given back (solver dry runs)
 }
 
 type fakeOrder struct {
 	acct     string
 	names    []string
+	chal     []string // challenge type used per name
 	status   string
 	authz    []string // per name: pending | valid | invalid
 	token    []string
@@ -113,11 +121,22 @@ func (f *fakeACME) serve(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/dir" {
 		f.reply(w, 200, map[string]any{"newNonce": f.url("/nonce"), "newAccount": f.url("/new-account"),
 			"newOrder": f.url("/new-order"), "revokeCert": f.url("/revoke"), "keyChange": f.url("/key-change"),
-			"meta": map[string]any{"termsOfService": f.terms, "externalAccountRequired": f.eabReq, "profiles": f.profile}})
+			"renewalInfo": f.url("/renewal-info"),
+			"meta":        map[string]any{"termsOfService": f.terms, "externalAccountRequired": f.eabReq, "profiles": f.profile}})
 		return
 	}
 	if r.URL.Path == "/nonce" {
 		w.WriteHeader(200)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/renewal-info/") {
+		f.ariIDs = append(f.ariIDs, strings.TrimPrefix(r.URL.Path, "/renewal-info/"))
+		start, end := f.ariStart, f.ariEnd
+		if start.IsZero() {
+			start, end = time.Now().Add(30*24*time.Hour), time.Now().Add(31*24*time.Hour)
+		}
+		w.Header().Set("Retry-After", "21600")
+		f.reply(w, 200, map[string]any{"suggestedWindow": map[string]string{"start": start.Format(time.RFC3339), "end": end.Format(time.RFC3339)}})
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -185,6 +204,7 @@ func (f *fakeACME) serve(w http.ResponseWriter, r *http.Request) {
 		o := &fakeOrder{acct: hdr.KID, status: "pending"}
 		for _, x := range req.Identifiers {
 			o.names = append(o.names, x.Value)
+			o.chal = append(o.chal, "")
 			o.authz = append(o.authz, "pending")
 			b := make([]byte, 16)
 			rand.Read(b)
@@ -199,18 +219,29 @@ func (f *fakeACME) serve(w http.ResponseWriter, r *http.Request) {
 		f.reply(w, 200, f.orderJSON(id))
 	case scan(r.URL.Path, "/authz/%d/%d", &id, &i):
 		o := f.orders[id]
-		f.reply(w, 200, map[string]any{"status": o.authz[i], "identifier": map[string]string{"type": "dns", "value": o.names[i]},
-			"challenges": []map[string]any{{"type": "http-01", "status": o.authz[i], "token": o.token[i],
-				"url": f.url(fmt.Sprintf("/chal/%d/%d", id, i))}}})
-	case scan(r.URL.Path, "/chal/%d/%d", &id, &i):
+		if len(payload) > 0 { // {"status":"deactivated"}
+			o.authz[i] = "deactivated"
+			f.revokedAZ++
+		}
+		base, wild := strings.CutPrefix(o.names[i], "*.")
+		chals := []map[string]any{{"type": "dns-01", "status": o.authz[i], "token": o.token[i],
+			"url": f.url(fmt.Sprintf("/chal-dns/%d/%d", id, i))}}
+		if !wild {
+			chals = append(chals, map[string]any{"type": "http-01", "status": o.authz[i], "token": o.token[i],
+				"url": f.url(fmt.Sprintf("/chal-http/%d/%d", id, i))})
+		}
+		f.reply(w, 200, map[string]any{"status": o.authz[i], "identifier": map[string]string{"type": "dns", "value": base},
+			"wildcard": wild, "challenges": chals})
+	case scan(r.URL.Path, "/chal-http/%d/%d", &id, &i), scan(r.URL.Path, "/chal-dns/%d/%d", &id, &i):
 		o := f.orders[id]
+		o.chal[i] = map[bool]string{true: "dns-01", false: "http-01"}[strings.HasPrefix(r.URL.Path, "/chal-dns/")]
 		o.authz[i] = f.validate(o, i)
 		if o.authz[i] == "invalid" {
 			o.status = "invalid"
 		} else if !strings.Contains(strings.Join(o.authz, ","), "pending") {
 			o.status = "ready"
 		}
-		f.reply(w, 200, map[string]any{"type": "http-01", "status": o.authz[i], "token": o.token[i],
+		f.reply(w, 200, map[string]any{"type": o.chal[i], "status": o.authz[i], "token": o.token[i],
 			"url": f.url(r.URL.Path)})
 	case scan(r.URL.Path, "/finalize/%d", &id):
 		o := f.orders[id]
@@ -250,8 +281,27 @@ func scan(path, format string, a ...any) bool {
 	return err == nil && n == len(a)
 }
 
-// validate fetches the http-01 answer from CECI, as a CA would from the name.
+// validate checks the answer as a CA would: http-01 by fetching it from CECI
+// (every name resolves to CECI), dns-01 by reading the TXT record.
 func (f *fakeACME) validate(o *fakeOrder, i int) string {
+	want := o.token[i] + "." + f.thumbs[o.acct]
+	if o.chal[i] == "dns-01" {
+		sum := sha256.Sum256([]byte(want))
+		rec := base64.RawURLEncoding.EncodeToString(sum[:])
+		name := "_acme-challenge." + strings.TrimPrefix(o.names[i], "*.") + "."
+		if f.dns != nil && !f.fail[o.names[i]] {
+			f.mu.Unlock() // the lookup may take a moment; nothing else runs meanwhile in these tests
+			vals := f.dns(name)
+			f.mu.Lock()
+			for _, v := range vals {
+				if v == rec {
+					return "valid"
+				}
+			}
+		}
+		o.problems = append(o.problems, fmt.Sprintf("%s: no TXT record %s", o.names[i], rec))
+		return "invalid"
+	}
 	resp, err := http.Get(f.ceci + "/.well-known/acme-challenge/" + o.token[i])
 	if err != nil {
 		o.problems = append(o.problems, err.Error())
@@ -259,7 +309,6 @@ func (f *fakeACME) validate(o *fakeOrder, i int) string {
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
-	want := o.token[i] + "." + f.thumbs[o.acct]
 	if f.fail[o.names[i]] || resp.StatusCode != 200 || string(b) != want {
 		o.problems = append(o.problems, fmt.Sprintf("%s: got %d %q", o.names[i], resp.StatusCode, b))
 		return "invalid"
