@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Draft**, for review. Nothing is built until the open questions in section 8 are decided. |
+| Status | **Built** (PR #24). Section 8 decided as recommended; see section 9 for what was built and where it differs. |
 | Follows | RFC-005 section 10.3 and locked decision C13 ("TPM 2.0 / Windows DPAPI / `systemd-creds` sealing is a future option, still unattended") |
 | Scope | How `ceci serve` (and the offline `ceci kek …` commands) load the 256-bit master key (KEK). The envelope format, the database and every API stay unchanged. |
 
@@ -152,6 +152,46 @@ running `ceci kek split` first.
 3. **Defaults:** should `ceci init` seal automatically when it detects support? Recommend **no** for now:
    opt-in through `ceci kek seal`, with a doctor warning to nudge.
 4. **Direct TPM** (`go-tpm`) for non-systemd Linux: recommend **not now**.
+
+## 9. As built
+
+Mai chose the recommended answer to every question in section 8:
+
+| Question | Decision |
+|---|---|
+| Q1 Linux binding | `--with-key=host+tpm2` by default (`tpm2` and `host` allowed), **no PCR binding** |
+| Q2 Windows scope | `--scope machine` by default, `--scope service` for a dedicated service account |
+| Q3 Defaults | opt-in through `ceci kek seal`; `ceci doctor` warns on a plain `file:` key where sealing is available |
+| Q4 Direct TPM | not built |
+
+What landed (one PR instead of three, since the pieces are small and share their tests):
+
+- `crypto.LoadKEKBytes` reads `cred:NAME` (`$CREDENTIALS_DIRECTORY/NAME`; the name must be a plain file name)
+  and `dpapi:PATH`. The DPAPI file is text, `ceci-dpapi-v1:<scope>:<base64 blob>`, so the scope is readable
+  without unsealing. The blob uses `CRYPTPROTECT_UI_FORBIDDEN` (plus `LOCAL_MACHINE` for machine scope) and the
+  fixed entropy `ceci master key v1`; plaintext buffers are cleared and `LocalFree`d.
+- Config validation accepts only `file:`, `env:`, `cred:` and `dpapi:` with a value. Off Windows, `dpapi:`
+  fails at load with a message pointing to `cred:`.
+- `ceci kek seal --to systemd-creds|dpapi --out FILE [--key SPEC] [--config] [--check DB] [--with-key]
+  [--name] [--scope]`. The key goes to `systemd-creds encrypt` on stdin (no plain temp file); the sealed copy
+  is decrypted again, its key id compared and `backup.CheckKey` run against the database (default: the
+  config's, when present) before the file is written (0400, never overwriting). It prints the unit override
+  and config line and never edits either.
+- `ceci kek unseal --out FILE [--key SPEC]` writes a plain 0400 copy.
+- `ceci doctor` names the source. Differences from 3.4:
+  - Run from a shell, `cred:` cannot open (systemd gives the credential to the unit only), so doctor
+    **warns** and skips the database check, with a `systemd-run -p LoadCredentialEncrypted=… ceci doctor`
+    command that runs the check inside a transient unit.
+  - A `dpapi:` blob in service scope that does not open for the current user is a **warning** (run doctor
+    as the service account), not a failure; machine scope failing is a failure.
+  - The "sealing available" nudge needs Windows, or Linux with `/dev/tpmrm0` and `systemd-creds` on `PATH`,
+    and only fires once a database exists.
+- `/v1/info` (instance admins) has `master_key_source`: `file`, `env`, `cred`, `dpapi` or `unknown`.
+- Tests: `cred:` loading and name checks, the DPAPI file format, `kek seal`/`unseal` with a fake
+  `systemd-creds` (argument check, round trip, refusal on a wrong key or another installation's database, no
+  output on refusal), doctor inside and outside the unit, config validation, and on the Windows CI job a real
+  DPAPI round trip in both scopes plus tamper refusal and an end-to-end `kek seal --to dpapi`.
+- Not yet: a manual check on a TPM VM, and an operations guide page beyond DESIGN.md.
 
 ## Sources
 

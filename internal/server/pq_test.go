@@ -70,4 +70,8 @@ func TestEncryptedAtRest(t *testing.T) {
 	if cr == nil || !strings.Contains(cr["at_rest"].(string), "AES-256-GCM") || cr["tls_post_quantum"] != "prefer" {
 		t.Fatalf("info crypto: %v", info)
 	}
+	// Owners see where the key comes from, never its path.
+	if info["master_key_source"] != "file" {
+		t.Fatalf("master_key_source: %v", info["master_key_source"])
+	}
 }

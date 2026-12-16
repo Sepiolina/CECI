@@ -79,3 +79,17 @@ func TestJWTRotateEvery(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMasterKeySpec(t *testing.T) {
+	for spec, ok := range map[string]bool{
+		"file:/etc/ceci/master.key": true, "env:CECI_MASTER_KEY": true, "cred:master.key": true,
+		`dpapi:C:\ProgramData\CECI\master.dpapi`: true, "": true,
+		"/etc/ceci/master.key": false, "tpm:0x81000001": false, "cred:": false, "dpapi:": false,
+	} {
+		cfg := Default()
+		cfg.MasterKey = spec
+		if err := cfg.Validate(); (err == nil) != ok {
+			t.Errorf("%q: %v", spec, err)
+		}
+	}
+}

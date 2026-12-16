@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -190,26 +191,13 @@ func (d *doctor) run(ctx context.Context, cfgPath string) {
 
 func (d *doctor) checkKey(cfg *config.Config, haveDB bool) bool {
 	spec := cfg.MasterKey
-	if p, ok := strings.CutPrefix(spec, "file:"); ok {
-		st, err := os.Stat(p)
-		if err != nil {
-			if haveDB {
-				d.fail("Master key", p+" is missing", "put master.key back from your backup: without it the data cannot be read")
-			} else {
-				d.info("Master key", "not created yet (first start creates "+p+")")
-			}
-			return false
-		}
-		if _, err := crypto.LoadKEK(spec); err != nil {
-			d.fail("Master key", err.Error(), "this file is damaged: put master.key back from your backup")
-			return false
-		}
-		if runtime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
-			d.warn("Master key", fmt.Sprintf("%s can be read by other users (%v)", p, st.Mode().Perm()), "chmod 600 "+p)
-			return true
-		}
-		d.ok("Master key", p)
-		return true
+	switch crypto.KeySource(spec) {
+	case "file":
+		return d.checkFileKey(spec, haveDB)
+	case "cred":
+		return d.checkCredKey(spec)
+	case "dpapi":
+		return d.checkDPAPIKey(spec)
 	}
 	if _, err := crypto.LoadKEK(spec); err != nil {
 		d.fail("Master key", err.Error(), "set the variable named in master_key before starting CECI")
@@ -217,6 +205,97 @@ func (d *doctor) checkKey(cfg *config.Config, haveDB bool) bool {
 	}
 	d.ok("Master key", "from "+spec)
 	return true
+}
+
+func (d *doctor) checkFileKey(spec string, haveDB bool) bool {
+	p := strings.TrimPrefix(spec, "file:")
+	st, err := os.Stat(p)
+	if err != nil {
+		if haveDB {
+			d.fail("Master key", p+" is missing", "put master.key back from your backup: without it the data cannot be read")
+		} else {
+			d.info("Master key", "not created yet (first start creates "+p+")")
+		}
+		return false
+	}
+	if _, err := crypto.LoadKEK(spec); err != nil {
+		d.fail("Master key", err.Error(), "this file is damaged: put master.key back from your backup")
+		return false
+	}
+	if runtime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
+		d.warn("Master key", fmt.Sprintf("%s can be read by other users (%v)", p, st.Mode().Perm()), "chmod 600 "+p)
+		return true
+	}
+	if to := sealingAvailable(); to != "" && haveDB {
+		d.warn("Master key", p+" is a plain file: a copy of this disk opens every secret",
+			"seal it to this machine: ceci kek split first (offline copy), then ceci kek seal --to "+to+" --out "+sealedName(p, to))
+		return true
+	}
+	d.ok("Master key", p)
+	return true
+}
+
+func (d *doctor) checkCredKey(spec string) bool {
+	name := strings.TrimPrefix(spec, "cred:")
+	if os.Getenv("CREDENTIALS_DIRECTORY") == "" {
+		// Normal from a shell: systemd hands the credential to the service only.
+		d.warn("Master key", "sealed systemd credential "+name+": only the CECI service can open it, so the database was not checked",
+			"run the check inside the unit: sudo systemd-run -P --wait -p LoadCredentialEncrypted="+name+":/etc/ceci/master.cred -p User=ceci ceci doctor --config /etc/ceci/ceci.yaml")
+		return false
+	}
+	if _, err := crypto.LoadKEK(spec); err != nil {
+		d.fail("Master key", err.Error(), "check LoadCredentialEncrypted= in the unit (systemctl cat ceci); if the TPM was reset, restore the key with ceci kek combine and seal it again")
+		return false
+	}
+	d.ok("Master key", "sealed systemd credential "+name)
+	return true
+}
+
+func (d *doctor) checkDPAPIKey(spec string) bool {
+	p := strings.TrimPrefix(spec, "dpapi:")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		d.fail("Master key", err.Error(), "put the sealed key back, or restore the key with ceci kek combine and seal it again")
+		return false
+	}
+	scope, err := crypto.DPAPIScope(b)
+	if err != nil {
+		d.fail("Master key", p+": "+err.Error(), "this file is not a sealed CECI key: restore it, or seal again with ceci kek seal --to dpapi")
+		return false
+	}
+	if _, err := crypto.LoadKEK(spec); err != nil {
+		if scope == crypto.DPAPIService {
+			d.warn("Master key", p+" is sealed to the service account and does not open for this user",
+				"run ceci doctor as the account the CECI service runs as; if it fails there too, restore with ceci kek combine and seal again")
+			return false
+		}
+		d.fail("Master key", err.Error(), "the key was sealed on another machine: restore it with ceci kek combine, then ceci kek seal --to dpapi")
+		return false
+	}
+	d.ok("Master key", "sealed with DPAPI ("+scope+" scope): "+p)
+	return true
+}
+
+// sealingAvailable names the kek seal target this host supports, or "".
+func sealingAvailable() string {
+	if crypto.DPAPIAvailable {
+		return "dpapi"
+	}
+	if runtime.GOOS != "linux" || !fileExists("/dev/tpmrm0") {
+		return ""
+	}
+	if _, err := exec.LookPath("systemd-creds"); err != nil {
+		return ""
+	}
+	return "systemd-creds"
+}
+
+func sealedName(plain, to string) string {
+	ext := ".cred"
+	if to == "dpapi" {
+		ext = ".dpapi"
+	}
+	return strings.TrimSuffix(plain, filepath.Ext(plain)) + ext
 }
 
 func (d *doctor) checkDatabase(ctx context.Context, cfg *config.Config) {

@@ -51,6 +51,14 @@ func LoadKEK(spec string) (*Keyring, error) {
 
 // LoadKEKBytes returns the raw master key of a spec. Only offline tools need
 // the bytes themselves (ceci kek split); the server uses LoadKEK.
+//
+// Specs (RFC-006 section 3.1):
+//
+//	file:PATH   a key file (base64 or hex)
+//	env:VAR     an environment variable
+//	cred:NAME   a systemd credential: $CREDENTIALS_DIRECTORY/NAME, which
+//	            systemd decrypted (TPM and/or host key) when it started CECI
+//	dpapi:PATH  a key sealed with Windows DPAPI (ceci kek seal --to dpapi)
 func LoadKEKBytes(spec string) ([]byte, error) {
 	var raw string
 	switch {
@@ -66,10 +74,54 @@ func LoadKEKBytes(spec string) ([]byte, error) {
 		if raw == "" {
 			return nil, fmt.Errorf("master key env var %s is empty", strings.TrimPrefix(spec, "env:"))
 		}
+	case strings.HasPrefix(spec, "cred:"):
+		p, err := CredentialPath(strings.TrimPrefix(spec, "cred:"))
+		if err != nil {
+			return nil, err
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("read master key credential: %w", err)
+		}
+		raw = string(b)
+	case strings.HasPrefix(spec, "dpapi:"):
+		b, err := os.ReadFile(strings.TrimPrefix(spec, "dpapi:"))
+		if err != nil {
+			return nil, fmt.Errorf("read sealed master key: %w", err)
+		}
+		pt, err := UnsealDPAPI(b)
+		if err != nil {
+			return nil, err
+		}
+		raw = string(pt)
+		clear(pt)
 	default:
-		return nil, errors.New("master_key must be file:/path or env:VAR")
+		return nil, errors.New("master_key must be file:PATH, env:VAR, cred:NAME (systemd) or dpapi:PATH (Windows)")
 	}
 	return decodeKey(strings.TrimSpace(raw))
+}
+
+// KeySource names where a spec keeps the key: file, env, cred or dpapi.
+func KeySource(spec string) string {
+	src, _, _ := strings.Cut(spec, ":")
+	switch src {
+	case "file", "env", "cred", "dpapi":
+		return src
+	}
+	return "unknown"
+}
+
+// CredentialPath is where systemd put the credential NAME for this service.
+func CredentialPath(name string) (string, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return "", fmt.Errorf("cred:%s: the credential name must be a plain file name", name)
+	}
+	dir := os.Getenv("CREDENTIALS_DIRECTORY")
+	if dir == "" {
+		return "", fmt.Errorf("master_key is cred:%s but $CREDENTIALS_DIRECTORY is not set: CECI must run under its systemd unit "+
+			"with LoadCredentialEncrypted=%s:/etc/ceci/master.cred", name, name)
+	}
+	return filepath.Join(dir, name), nil
 }
 
 // EncodeKEK is the text form of a master key file (as GenerateKEKFile writes it).
@@ -87,6 +139,11 @@ func NewKeyring(key []byte) (*Keyring, error) {
 	}
 	sum := sha256.Sum256(append([]byte("ceci-kek-id:"), key...))
 	return &Keyring{kek: aead, id: hex.EncodeToString(sum[:4])}, nil
+}
+
+// DecodeKey parses key text as written by EncodeKEK (base64 or hex, surrounding space ignored).
+func DecodeKey(text []byte) ([]byte, error) {
+	return decodeKey(strings.TrimSpace(string(text)))
 }
 
 func decodeKey(s string) ([]byte, error) {
