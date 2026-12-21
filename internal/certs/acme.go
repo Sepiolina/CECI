@@ -697,6 +697,9 @@ func (m *Manager) TestACMESolver(ctx context.Context, ev audit.Event, solverName
 // TestOrderName is the cert_name under which a solver's dry runs are kept.
 func TestOrderName(solver string) string { return "~test/" + solver }
 
+// orderInterrupted is the problem recorded on an order that a restart cut off.
+const orderInterrupted = "interrupted: CECI stopped while the order was running"
+
 // FailInterruptedACMEOrders closes orders a previous run left pending.
 // First orders for a key that lives on a host go back to waiting: the admin's
 // definition stays good and the host sends a new CSR.
@@ -706,7 +709,7 @@ func (m *Manager) FailInterruptedACMEOrders(ctx context.Context) {
 		m.log.Warn("acme: reopen interrupted orders", "err", err)
 	}
 	if _, err := m.st.W.ExecContext(ctx, `UPDATE acme_orders SET status = 'invalid', finished_at = ?, csr = NULL,
-		problem = 'interrupted: CECI stopped while the order was running' WHERE status = 'pending'`, store.Now()); err != nil && ctx.Err() == nil {
+		problem = ? WHERE status = 'pending'`, store.Now(), orderInterrupted); err != nil && ctx.Err() == nil {
 		m.log.Warn("acme: close interrupted orders", "err", err)
 	}
 }
@@ -938,6 +941,12 @@ func (m *Manager) fulfil(ctx context.Context, o *ACMEOrder, p acmeOrderParams, e
 			if err := m.replaceLeaf(ctx, tx, c, leaf, chain, key, keyMode, status, false); err != nil {
 				return err
 			}
+			if c.Name == ServerACMEName { // its parameters follow ceci.yaml
+				pj, _ := json.Marshal(params)
+				if _, err := tx.ExecContext(ctx, "UPDATE certificates SET params = ?, auto_renew = 1 WHERE id = ?", string(pj), c.ID); err != nil {
+					return err
+				}
+			}
 			ev.Detail = merge(ev.Detail, map[string]any{"old_serial": c.Serial})
 		case "convert":
 			action = "cert.acme.converted"
@@ -966,6 +975,13 @@ func (m *Manager) fulfil(ctx context.Context, o *ACMEOrder, p acmeOrderParams, e
 			"not_after": leaf.NotAfter.UTC().Format(time.RFC3339)})
 		if err := m.audit.LogTx(ctx, tx, ev); err != nil {
 			return err
+		}
+		if o.CertName == ServerACMEName {
+			tx.AfterCommit(func() {
+				if err := m.LoadACMEServerCert(context.Background()); err != nil {
+					m.log.Error("tls.acme: load the new certificate", "err", err)
+				}
+			})
 		}
 		if o.Kind != "order" {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM acme_renewals WHERE cert_id = ?", certID); err != nil {

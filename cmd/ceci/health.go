@@ -32,7 +32,7 @@ func cmdHealth(args []string) error {
 		host = "127.0.0.1"
 	}
 	scheme := "http"
-	if cfg.TLS.Internal || cfg.TLS.CertFile != "" {
+	if cfg.TLS.Enabled() {
 		scheme = "https"
 	}
 	// Only this machine is asked, so the certificate name is not checked.

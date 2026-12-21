@@ -148,6 +148,18 @@ export type FleetToken = { id: string; name: string; project: string; service: s
 export type FleetTokenCreated = { token: string; info: FleetToken; server: string; ca_fingerprint: string; commands: { linux: string; windows: string } };
 export type HostFilter = { q?: string; ip?: string; serial?: string; expires_before?: string; seen_before?: string; state?: string };
 export type PKIInfo = { ca: { root: CertInfo; intermediate: CertInfo; fingerprint: string }; service_url: string; mtls_listen: string; client_auth: string; allowed_dirs: string[]; allow_hooks: boolean; default_ttl: string; server_cert?: { names: string[]; not_after: number; serial: string } };
+export type AcmeAccount = { id: number; name: string; directory: string; contact: string; terms_url: string; created_by: string; created_at: number; certs: number };
+export type AcmeDirectory = { url: string; terms: string; website: string; profiles: Record<string, string>; external_account_required: boolean };
+export type AcmeSolver = {
+  id: number; name: string; kind: 'http-01' | 'dns-01-hook' | 'dns-01-rfc2136'; domains: string[]; nameservers?: string[]; propagation_timeout?: string;
+  command?: string; args?: string[]; server?: string; zone?: string; tsig_name?: string; tsig_algorithm?: string; ttl?: number;
+  env_keys?: string[]; has_tsig_secret?: boolean; certs: number;
+};
+export type AcmeOrder = {
+  id: number; cert_name: string; account: string; kind: 'order' | 'renew' | 'convert' | 'test'; status: 'awaiting_csr' | 'pending' | 'valid' | 'invalid';
+  names: string[]; profile: string; serial: string; problem: string; created_by: string; created_at: number; finished_at: number | null;
+};
+export type AcmeRenewal = { auto_renew: boolean; ari_start?: number; ari_end?: number; renew_at?: number; failures: number; next_try_at?: number; last_error?: string };
 export type Webhook = { url: string; format: 'json' | 'slack' | 'discord' | 'ntfy' };
 export type NotifySettings = { expiry_days: number[]; webhooks: Webhook[] };
 export type SigningPolicy = { enabled: boolean; four_eyes?: boolean; max_ttl?: string };

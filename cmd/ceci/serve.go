@@ -127,6 +127,12 @@ func serve(ctx context.Context, o serveOpts) error {
 		mainTLS = cm.TLSConfig(&kp, false)
 	case cfg.TLS.Internal:
 		mainTLS = cm.TLSConfig(nil, false)
+	case cfg.TLS.ACME.Enabled():
+		// The order itself starts once the listeners are up (Manager.Run).
+		if err := cm.LoadACMEServerCert(ctx); err != nil {
+			log.Error("tls.acme: the stored certificate is not usable; serving CECI's internal one", "err", err)
+		}
+		mainTLS = cm.ACMETLSConfig()
 	}
 	servers := []*http.Server{newHTTP(cfg.Listen, mainTLS)}
 	if cfg.MTLSListen != "" && cfg.MTLSListen != cfg.Listen {
@@ -184,7 +190,7 @@ func serve(ctx context.Context, o serveOpts) error {
 		fmt.Fprint(os.Stderr, banner(cfg, scheme, len(servers) > 1, created, firstPW))
 	}
 	if mainTLS == nil && !strings.HasPrefix(cfg.Listen, "127.") && !strings.HasPrefix(cfg.Listen, "localhost") && !strings.HasPrefix(cfg.Listen, "[::1]") {
-		log.Warn("serving plain HTTP on a non-loopback address; set tls.internal: true, tls.cert_file/key_file or use a TLS reverse proxy")
+		log.Warn("serving plain HTTP on a non-loopback address; set tls.internal: true, tls.acme, tls.cert_file/key_file or use a TLS reverse proxy")
 	}
 
 	select {

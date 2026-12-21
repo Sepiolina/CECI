@@ -32,6 +32,7 @@ func (s *Server) acmeRoutes(r chi.Router) {
 	r.Get("/certs/{cert}/acme", s.handleCertACMEOrders)
 	r.Post("/certs/{cert}/convert-acme", s.handleConvertACME)
 	r.Delete("/acme/orders/{id}", s.handleCancelACMEOrder)
+	r.Get("/acme/orders", s.handleListOpenACMEOrders)
 	r.Get("/acme/orders/{id}", s.handleGetACMEOrder)
 }
 
@@ -212,6 +213,27 @@ func (s *Server) handleCertACMEOrders(w http.ResponseWriter, r *http.Request) {
 		out["renewal"] = s.certs.ACMERenewalOf(r.Context(), c)
 	}
 	writeJSON(w, 200, out)
+}
+
+// GET /v1/acme/orders lists orders for certificates that do not exist yet:
+// running, waiting for a host's CSR, or failed in the last week. Only names
+// the caller may read are shown.
+func (s *Server) handleListOpenACMEOrders(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) {
+		return
+	}
+	list, err := s.certs.OpenACMEOrders(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	out := []*certs.ACMEOrder{}
+	for _, o := range list {
+		if principal(r).Can(auth.PermRead, certRes(o.CertName)) {
+			out = append(out, o)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"orders": out})
 }
 
 // GET /v1/acme/orders/{id}[?wait=30s]

@@ -71,6 +71,8 @@ type Manager struct {
 	revoked map[string]struct{}
 
 	server atomic.Pointer[tls.Certificate]
+	// serverACME is the public certificate for listen (tls.acme), nil until there is one.
+	serverACME atomic.Pointer[tls.Certificate]
 
 	crlMu sync.Mutex
 	crls  map[string]cachedCRL // by issuer kid; "" is /pki/crl.pem
@@ -1185,6 +1187,9 @@ func (m *Manager) Update(ctx context.Context, ev audit.Event, ref string, in Upd
 			if *in.AutoRenew && !((c.Source == "issued" && !c.Params.Enrolled) || c.Source == "acme") {
 				return errf(400, "auto-renew is only available for certificates issued with a key stored on CECI, or ordered through ACME")
 			}
+			if !*in.AutoRenew && m.isACMEServerCert(c.Name) {
+				return errf(400, "%s is CECI's own HTTPS certificate (tls.acme) and always renews", c.Name)
+			}
 			changes["auto_renew"] = *in.AutoRenew
 			if _, err := tx.ExecContext(ctx, "UPDATE certificates SET auto_renew = ? WHERE id = ?", *in.AutoRenew, c.ID); err != nil {
 				return err
@@ -1257,6 +1262,9 @@ func (m *Manager) RevokeWith(ctx context.Context, ev audit.Event, ref, reason st
 		return m.audit.LogTx(ctx, tx, ev)
 	}); err != nil {
 		return nil, err
+	}
+	if c.Name == ServerACMEName {
+		m.serverACME.Store(nil) // the internal certificate takes over until a new one is ordered
 	}
 	return m.Get(ctx, fmt.Sprint(c.ID))
 }
@@ -1423,6 +1431,9 @@ func (m *Manager) DeleteWith(ctx context.Context, ev audit.Event, ref string, lo
 	}
 	if c.Source == "ca" || c.Name == ServerName {
 		return errf(400, "%s is managed by CECI and cannot be deleted", c.Name)
+	}
+	if m.isACMEServerCert(c.Name) {
+		return errf(400, "%s is CECI's own HTTPS certificate: remove tls.acme from ceci.yaml first", c.Name)
 	}
 	detail := map[string]any{"serial": c.Serial, "source": c.Source}
 	if c.Source == "acme" && c.RevokedAt == nil {

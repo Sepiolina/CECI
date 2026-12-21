@@ -172,7 +172,7 @@ func (d *doctor) run(ctx context.Context, cfgPath string) {
 
 	// Ports.
 	scheme := "http"
-	if cfg.TLS.Internal || cfg.TLS.CertFile != "" {
+	if cfg.TLS.Enabled() {
 		scheme = "https"
 	}
 	running := d.checkPort("Web address", scheme, cfg.Listen, false)
@@ -427,6 +427,14 @@ func (d *doctor) checkDatabase(ctx context.Context, cfg *config.Config) {
 // checkACME reports ACME accounts, solvers and automatic renewals (RFC-007).
 func (d *doctor) checkACME(ctx context.Context, cm *certs.Manager) {
 	h, err := cm.CheckACME(ctx)
+	if err == nil && h.OwnHTTPS != "" {
+		const fix = "until then CECI serves its internal certificate; see docs/guides/acme.md"
+		if h.OwnHTTPSOK {
+			d.ok("HTTPS certificate", h.OwnHTTPS)
+		} else {
+			d.warn("HTTPS certificate", "tls.acme: "+h.OwnHTTPS, fix)
+		}
+	}
 	switch {
 	case err != nil:
 		d.fail("ACME", err.Error(), "")

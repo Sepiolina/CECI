@@ -75,7 +75,7 @@ func (m *Manager) ServiceURL() string {
 		return strings.TrimRight(m.cfg.PublicURL, "/")
 	}
 	scheme := "http"
-	if m.cfg.TLS.CertFile != "" || m.cfg.TLS.Internal {
+	if m.cfg.TLS.Enabled() {
 		scheme = "https"
 	}
 	return scheme + "://" + m.cfg.Listen

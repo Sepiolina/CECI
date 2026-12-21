@@ -17,6 +17,9 @@ func (m *Manager) Run(ctx context.Context) {
 		if err := m.EnsureServerCert(ctx); err != nil && ctx.Err() == nil {
 			m.log.Error("server certificate", "err", err)
 		}
+		if err := m.EnsureACMEServerCert(ctx); err != nil && ctx.Err() == nil {
+			m.log.Warn("tls.acme", "err", err)
+		}
 		m.AutoRenew(ctx)
 		m.AutoRenewACME(ctx)
 		m.reconcile(ctx)

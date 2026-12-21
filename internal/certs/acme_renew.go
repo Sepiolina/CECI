@@ -344,6 +344,8 @@ type ACMEHealth struct {
 	SolverIssue []string // solver: problem
 	Failing     []string // certificates whose automatic renewal failed
 	Manual      []string // ACME certificates without auto-renew
+	OwnHTTPS    string   // tls.acme: state of CECI's own certificate; "" when not configured
+	OwnHTTPSOK  bool
 	HostLate    []string // key on the host, due for more than a day: is its agent running?
 }
 
@@ -356,6 +358,7 @@ func (m *Manager) CheckACME(ctx context.Context) (ACMEHealth, error) {
 		return h, err
 	}
 	h.Accounts = len(accts)
+	h.OwnHTTPS, h.OwnHTTPSOK = m.acmeServerState(ctx)
 	for _, a := range accts {
 		dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		if _, err := m.discover(dctx, a.Directory); err != nil {

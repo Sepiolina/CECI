@@ -121,6 +121,8 @@ type TLSConfig struct {
 	Internal bool `yaml:"internal"`
 	// Hosts are extra DNS names / IPs for CECI's own server certificate.
 	Hosts []string `yaml:"hosts"`
+	// ACME serves `listen` over HTTPS with a certificate from a public CA.
+	ACME TLSACMEConfig `yaml:"acme"`
 	// ClientAuth for the mTLS listener: optional (tokens still work) or require.
 	ClientAuth string `yaml:"client_auth"`
 	// PostQuantum is the key exchange policy of CECI's HTTPS listeners:
@@ -128,6 +130,20 @@ type TLSConfig struct {
 	// accepts classical clients; "require" accepts only TLS 1.3 with hybrid ML-KEM.
 	PostQuantum string `yaml:"post_quantum"`
 }
+
+// TLSACMEConfig orders CECI's own certificate for `listen` (RFC-007 section 4.5).
+type TLSACMEConfig struct {
+	Account string   `yaml:"account"` // an ACME account made in CECI
+	Names   []string `yaml:"names"`   // DNS names people use to reach CECI
+	Solver  string   `yaml:"solver"`  // "" = http-01, answered by CECI
+	Profile string   `yaml:"profile"` // CA profile; "" = tlsserver when offered
+}
+
+// Enabled reports whether tls.acme is set.
+func (a TLSACMEConfig) Enabled() bool { return a.Account != "" || len(a.Names) > 0 }
+
+// Enabled reports whether `listen` is served over HTTPS.
+func (t TLSConfig) Enabled() bool { return t.Internal || t.CertFile != "" || t.ACME.Enabled() }
 
 type PKIConfig struct {
 	DefaultTTL Duration `yaml:"default_ttl"` // leaf certificates
@@ -321,6 +337,18 @@ func applyEnv(c *Config) {
 	set("CECI_PUBLIC_URL", &c.PublicURL)
 	set("CECI_TLS_CERT_FILE", &c.TLS.CertFile)
 	set("CECI_TLS_POST_QUANTUM", &c.TLS.PostQuantum)
+	set("CECI_TLS_ACME_ACCOUNT", &c.TLS.ACME.Account)
+	set("CECI_TLS_ACME_SOLVER", &c.TLS.ACME.Solver)
+	set("CECI_TLS_ACME_PROFILE", &c.TLS.ACME.Profile)
+	set("CECI_ACME_HTTP_LISTEN", &c.ACME.HTTPListen)
+	if v := os.Getenv("CECI_TLS_ACME_NAMES"); v != "" {
+		c.TLS.ACME.Names = nil
+		for _, h := range strings.Split(v, ",") {
+			if h = strings.TrimSpace(h); h != "" {
+				c.TLS.ACME.Names = append(c.TLS.ACME.Names, h)
+			}
+		}
+	}
 	set("CECI_AUTH_OIDC_ISSUER", &c.Auth.OIDC.Issuer)
 	set("CECI_AUTH_OIDC_CLIENT_ID", &c.Auth.OIDC.ClientID)
 	set("CECI_AUTH_OIDC_CLIENT_SECRET", &c.Auth.OIDC.ClientSecret)
@@ -435,6 +463,16 @@ func (c *Config) Validate() error {
 	if c.TLS.Internal && c.TLS.CertFile != "" {
 		return errors.New("set either tls.internal or tls.cert_file, not both")
 	}
+	a := &c.TLS.ACME // trimmed: compared with the stored certificate later
+	a.Account, a.Solver, a.Profile = strings.TrimSpace(a.Account), strings.TrimSpace(a.Solver), strings.TrimSpace(a.Profile)
+	if a.Enabled() || a.Solver != "" || a.Profile != "" {
+		if a.Account == "" || len(a.Names) == 0 {
+			return errors.New("tls.acme needs account (an ACME account made in CECI) and names")
+		}
+		if c.TLS.Internal || c.TLS.CertFile != "" {
+			return errors.New("set only one of tls.internal, tls.cert_file and tls.acme")
+		}
+	}
 	if c.PKI.DefaultTTL.D() <= 0 {
 		c.PKI.DefaultTTL = Duration(90 * 24 * time.Hour)
 	}
@@ -488,6 +526,10 @@ tls:
   internal: false               # true: serve listen over HTTPS with a certificate from CECI's own CA
   cert_file: ""                 # or your own certificate for listen
   key_file: ""
+  # acme:                       # or a certificate from a public CA such as Let's Encrypt (docs/guides/acme.md)
+  #   account: letsencrypt      # an ACME account made in Settings -> ACME
+  #   names: [ceci.example.com]
+  #   solver: ""                # a dns-01 solver; empty: http-01, which needs acme.http_listen ":80"
   hosts: []                     # extra names/IPs for CECI's server certificate, e.g. [ceci.internal, 10.0.0.5]
   client_auth: optional         # mTLS listener: optional (tokens also accepted) | require
   post_quantum: prefer          # prefer: hybrid ML-KEM key exchange first, classical still accepted | require: TLS 1.3 + ML-KEM only
