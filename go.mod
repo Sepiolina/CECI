@@ -1,6 +1,6 @@
 module ceci
 
-go 1.26.0
+go 1.27.5
 
 require (
 	cel.dev/cel-go v0.33.4
