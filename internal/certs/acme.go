@@ -48,6 +48,7 @@ type acmeState struct {
 	hc     *http.Client
 	tokens map[string]string // http-01 token -> key authorization
 	wg     sync.WaitGroup    // running orders (tests wait for them)
+	ari    ariCache
 }
 
 func (m *Manager) acmeHTTP() *http.Client {
@@ -347,6 +348,7 @@ type ACMEOrderInput struct {
 	Name      string   `json:"name"`
 	Account   string   `json:"account"`
 	Names     []string `json:"names"`    // DNS names; the first is the subject
+	Solver    string   `json:"solver"`   // "" = CECI answers http-01 itself
 	Profile   string   `json:"profile"`  // CA profile; "" = tlsserver when offered
 	KeyType   string   `json:"key_type"` // default ecdsa-p256
 	Service   string   `json:"service"`
@@ -373,6 +375,7 @@ type ACMEOrder struct {
 
 type acmeOrderParams struct {
 	Names     []string `json:"names"`
+	Solver    string   `json:"solver,omitempty"`
 	Profile   string   `json:"profile"`
 	KeyType   string   `json:"key_type"`
 	Service   string   `json:"service,omitempty"`
@@ -383,9 +386,9 @@ type acmeOrderParams struct {
 // CTWarning is returned with every order: public certificates are logged.
 const CTWarning = "Publicly trusted certificates are published in Certificate Transparency logs: every name in this order becomes public."
 
-// cleanACMENames lower-cases, de-duplicates and checks DNS names. http-01
-// cannot prove wildcards and phase 1 orders DNS names only.
-func cleanACMENames(in []string) ([]string, error) {
+// cleanACMENames lower-cases, de-duplicates and checks DNS names. Only
+// dns-01 can prove a wildcard; IP addresses are not ordered yet.
+func cleanACMENames(in []string, wildcards bool) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}
 	for _, n := range in {
@@ -393,13 +396,17 @@ func cleanACMENames(in []string) ([]string, error) {
 		if n == "" || seen[n] {
 			continue
 		}
+		base := n
 		switch {
 		case strings.HasPrefix(n, "*."):
-			return nil, errf(400, "%s: wildcards need the dns-01 challenge, which is not available yet", n)
+			if !wildcards {
+				return nil, errf(400, "%s: wildcards need a dns-01 solver", n)
+			}
+			base = n[2:]
 		case net.ParseIP(n) != nil:
 			return nil, errf(400, "%s: IP addresses are not supported for ACME orders yet", n)
 		}
-		if dns, _, err := pki.SplitSANs([]string{n}); err != nil || len(dns) != 1 || !strings.Contains(n, ".") {
+		if dns, _, err := pki.SplitSANs([]string{base}); err != nil || len(dns) != 1 || !strings.Contains(base, ".") || strings.Contains(base, "*") {
 			return nil, errf(400, "%s is not a valid public DNS name", n)
 		}
 		seen[n] = true
@@ -447,9 +454,23 @@ func (m *Manager) OrderACME(ctx context.Context, ev audit.Event, in ACMEOrderInp
 	if _, err := m.Get(ctx, in.Name); err == nil {
 		return nil, errf(409, "a certificate named %q already exists", in.Name)
 	}
-	names, err := cleanACMENames(in.Names)
+	var solver *ACMESolver
+	if in.Solver = strings.TrimSpace(in.Solver); in.Solver != "" {
+		var err error
+		if solver, err = m.acmeSolver(ctx, m.st.R, in.Solver); err != nil {
+			return nil, err
+		}
+	}
+	names, err := cleanACMENames(in.Names, solver.challengeType() == "dns-01")
 	if err != nil {
 		return nil, err
+	}
+	if solver != nil {
+		for _, n := range names {
+			if !solver.covers(n) {
+				return nil, errf(400, "the solver %s may only answer for %s, not %s", solver.Name, strings.Join(solver.Domains, ", "), n)
+			}
+		}
 	}
 	if in.KeyType == "" {
 		in.KeyType = pki.KeyECDSAP256
@@ -472,8 +493,8 @@ func (m *Manager) OrderACME(ctx context.Context, ev audit.Event, in ACMEOrderInp
 	if err != nil {
 		return nil, err
 	}
-	p := acmeOrderParams{Names: names, Profile: profile, KeyType: in.KeyType, Service: in.Service, AutoRenew: in.AutoRenew,
-		Notes: in.Notes}
+	p := acmeOrderParams{Names: names, Solver: in.Solver, Profile: profile, KeyType: in.KeyType, Service: in.Service,
+		AutoRenew: in.AutoRenew, Notes: in.Notes}
 	return m.startOrder(ctx, ev, a, in.Name, "order", p)
 }
 
@@ -490,7 +511,7 @@ func (m *Manager) RenewACME(ctx context.Context, ev audit.Event, ref string) (*A
 	if err != nil {
 		return nil, err
 	}
-	p := acmeOrderParams{Names: c.Params.SANs, Profile: c.Params.ACMEProfile, KeyType: c.Params.KeyType}
+	p := acmeOrderParams{Names: c.Params.SANs, Solver: c.Params.ACMESolver, Profile: c.Params.ACMEProfile, KeyType: c.Params.KeyType}
 	if p.KeyType == "" {
 		p.KeyType = pki.KeyECDSAP256
 	}
@@ -511,6 +532,9 @@ func (m *Manager) startOrder(ctx context.Context, ev audit.Event, a *ACMEAccount
 		}
 		id, _ = res.LastInsertId()
 		ev.Action, ev.Resource = "cert.acme."+kind, "cert/"+certName
+		if kind == "test" {
+			ev.Action, ev.Resource = "acme.solver.test", "acme-solver/"+p.Solver
+		}
 		ev.Detail = merge(ev.Detail, map[string]any{"order_id": id, "account": a.Name, "names": p.Names, "profile": p.Profile})
 		if err := m.audit.LogTx(ctx, tx, ev); err != nil {
 			return err
@@ -595,6 +619,31 @@ func (m *Manager) WaitACMEOrder(ctx context.Context, id int64, d time.Duration) 
 	}
 }
 
+// TestACMESolver starts a dry run: the solver proves control of name with the
+// account's CA, and the order stops before a certificate is issued. Use a
+// staging account to stay clear of production rate limits.
+func (m *Manager) TestACMESolver(ctx context.Context, ev audit.Event, solverName, account, name string) (*ACMEOrder, error) {
+	s, err := m.acmeSolver(ctx, m.st.R, solverName)
+	if err != nil {
+		return nil, err
+	}
+	names, err := cleanACMENames([]string{name}, s.challengeType() == "dns-01")
+	if err != nil {
+		return nil, err
+	}
+	if !s.covers(names[0]) {
+		return nil, errf(400, "the solver %s may only answer for %s", s.Name, strings.Join(s.Domains, ", "))
+	}
+	a, err := m.acmeAccount(ctx, m.st.R, strings.TrimSpace(account))
+	if err != nil {
+		return nil, err
+	}
+	return m.startOrder(ctx, ev, a, TestOrderName(s.Name), "test", acmeOrderParams{Names: names, Solver: s.Name, KeyType: pki.KeyECDSAP256})
+}
+
+// TestOrderName is the cert_name under which a solver's dry runs are kept.
+func TestOrderName(solver string) string { return "~test/" + solver }
+
 // FailInterruptedACMEOrders closes orders a previous run left pending.
 func (m *Manager) FailInterruptedACMEOrders(ctx context.Context) {
 	if _, err := m.st.W.ExecContext(ctx, `UPDATE acme_orders SET status = 'invalid', finished_at = ?,
@@ -655,9 +704,19 @@ func (m *Manager) runOrder(id int64, ev audit.Event) {
 		WHERE id = ?`, problem, store.Now(), id); uerr != nil {
 		m.log.Error("acme: record failure", "order", id, "err", uerr)
 	}
+	auto := ev.Reason == "auto-renew"
 	ev.Action, ev.Outcome, ev.Reason = "cert.acme.fail", audit.OutcomeError, problem
 	if o != nil {
 		ev.Resource = "cert/" + o.CertName
+		if o.Kind == "test" {
+			ev.Resource = "acme-solver/" + p.Solver
+		}
+		if auto && o.Kind == "renew" {
+			if isRateLimited(err) {
+				problem += " (the CA's rate limit: CECI backs off)"
+			}
+			defer m.acmeRenewFailed(context.Background(), o.CertName, problem)
+		}
 	}
 	ev.Detail = merge(ev.Detail, map[string]any{"order_id": id})
 	m.audit.Log(context.Background(), ev)
@@ -671,6 +730,12 @@ func (m *Manager) fulfil(ctx context.Context, o *ACMEOrder, p acmeOrderParams, e
 	cl, err := m.acmeClient(a)
 	if err != nil {
 		return err
+	}
+	var solver *ACMESolver
+	if p.Solver != "" {
+		if solver, err = m.acmeSolver(ctx, m.st.R, p.Solver); err != nil {
+			return err
+		}
 	}
 	var opts []acme.OrderOption
 	if p.Profile != "" {
@@ -689,20 +754,37 @@ func (m *Manager) fulfil(ctx context.Context, o *ACMEOrder, p acmeOrderParams, e
 		if z.Status == acme.StatusValid {
 			continue // still valid from an earlier order
 		}
+		want := solver.challengeType()
 		var chal *acme.Challenge
 		for _, c := range z.Challenges {
-			if c.Type == "http-01" {
+			if c.Type == want {
 				chal = c
 			}
 		}
 		if chal == nil {
-			return fmt.Errorf("%s: the CA offers no http-01 challenge (the only one CECI answers so far)", z.Identifier.Value)
+			return fmt.Errorf("%s: the CA offers no %s challenge for this name", z.Identifier.Value, want)
 		}
-		ka, err := cl.HTTP01ChallengeResponse(chal.Token)
-		if err != nil {
-			return err
+		var done func()
+		if want == "http-01" {
+			ka, err := cl.HTTP01ChallengeResponse(chal.Token)
+			if err != nil {
+				return err
+			}
+			done = m.setChallenge(chal.Token, ka)
+		} else {
+			value, err := cl.DNS01ChallengeRecord(chal.Token)
+			if err != nil {
+				return err
+			}
+			fqdn := "_acme-challenge." + strings.TrimSuffix(z.Identifier.Value, ".") + "."
+			if done, err = m.presentDNS(ctx, solver, ev, z.Identifier.Value, fqdn, value); err != nil {
+				return fmt.Errorf("%s: publishing the TXT record: %w", z.Identifier.Value, err)
+			}
+			if err := m.waitTXT(ctx, solver, fqdn, value); err != nil {
+				done()
+				return err
+			}
 		}
-		done := m.setChallenge(chal.Token, ka)
 		if _, err = cl.Accept(ctx, chal); err == nil {
 			_, err = cl.WaitAuthorization(ctx, z.URI)
 		}
@@ -710,6 +792,15 @@ func (m *Manager) fulfil(ctx context.Context, o *ACMEOrder, p acmeOrderParams, e
 		if err != nil {
 			return err
 		}
+	}
+	if o.Kind == "test" {
+		// A dry run stops here: the solver works. Give the authorizations
+		// back so they cannot be reused for an order nobody asked for.
+		for _, u := range order.AuthzURLs {
+			_ = cl.RevokeAuthorization(ctx, u)
+		}
+		_, err := m.st.W.ExecContext(ctx, "UPDATE acme_orders SET status = 'valid', finished_at = ? WHERE id = ?", store.Now(), o.ID)
+		return err
 	}
 	if order, err = cl.WaitOrder(ctx, order.URI); err != nil {
 		return err
@@ -741,8 +832,12 @@ func (m *Manager) fulfil(ctx context.Context, o *ACMEOrder, p acmeOrderParams, e
 	if !pki.KeyMatches(leaf, key) {
 		return errors.New("the CA returned a certificate for another key")
 	}
+	have := map[string]bool{}
+	for _, n := range leaf.DNSNames {
+		have[strings.ToLower(n)] = true
+	}
 	for _, n := range p.Names {
-		if err := leaf.VerifyHostname(n); err != nil {
+		if !have[n] {
 			return fmt.Errorf("the CA returned a certificate without %s", n)
 		}
 	}
@@ -752,7 +847,7 @@ func (m *Manager) fulfil(ctx context.Context, o *ACMEOrder, p acmeOrderParams, e
 	status := pki.VerifyChain(leaf, chain, extra)
 	serial := pki.SerialHex(leaf.SerialNumber)
 	params := Params{SANs: p.Names, KeyType: p.KeyType, Service: p.Service, CommonName: p.Names[0],
-		ACMEAccount: a.Name, ACMEProfile: p.Profile}
+		ACMEAccount: a.Name, ACMEProfile: p.Profile, ACMESolver: p.Solver}
 	return m.st.Tx(ctx, func(tx *store.Tx) error {
 		var certID int64
 		action := "cert.acme.issue"
@@ -789,6 +884,9 @@ func (m *Manager) fulfil(ctx context.Context, o *ACMEOrder, p acmeOrderParams, e
 			return err
 		}
 		if o.Kind == "renew" {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM acme_renewals WHERE cert_id = ?", certID); err != nil {
+				return err
+			}
 			tx.AfterCommit(func() { go m.ApplyCert(context.Background(), certID) })
 		}
 		return nil

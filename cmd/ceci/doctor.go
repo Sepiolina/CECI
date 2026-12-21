@@ -421,6 +421,33 @@ func (d *doctor) checkDatabase(ctx context.Context, cfg *config.Config) {
 	default:
 		d.ok("Certificates", fmt.Sprintf("%d tracked, none expiring soon", len(list)))
 	}
+	d.checkACME(ctx, cm)
+}
+
+// checkACME reports ACME accounts, solvers and automatic renewals (RFC-007).
+func (d *doctor) checkACME(ctx context.Context, cm *certs.Manager) {
+	h, err := cm.CheckACME(ctx)
+	switch {
+	case err != nil:
+		d.fail("ACME", err.Error(), "")
+		return
+	case h.Accounts == 0:
+		return // not used
+	case len(h.Unreachable) > 0:
+		d.warn("ACME", "directory not reachable: "+strings.Join(h.Unreachable, "; "),
+			"check the network or proxy to the CA; renewals fail until it answers")
+	default:
+		d.ok("ACME", plural(h.Accounts, "account")+", directory reachable")
+	}
+	for _, p := range h.SolverIssue {
+		d.fail("ACME solver", p, "fix the solver in Settings, or PUT /v1/acme/solvers/NAME")
+	}
+	if len(h.Failing) > 0 {
+		d.warn("ACME renewals", short(h.Failing), "see GET /v1/certs/NAME/acme for the CA's answer, then test the solver: POST /v1/acme/solvers/NAME/test")
+	}
+	if len(h.Manual) > 0 {
+		d.info("ACME renewals", "auto-renew is off for "+short(h.Manual))
+	}
 }
 
 // checkTokens: POST /v1/auth/token needs public_url as the token issuer
