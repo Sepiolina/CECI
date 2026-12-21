@@ -161,7 +161,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"version": s.version, "uptime_s": int64(time.Since(s.started).Seconds()),
-		"go": runtime.Version(), "tls": s.cfg.TLS.CertFile != "" || s.cfg.TLS.Internal, "mtls_listen": s.cfg.MTLSListen,
+		"go": runtime.Version(), "tls": s.cfg.TLS.Enabled(), "mtls_listen": s.cfg.MTLSListen,
 		"kv_allow_unencrypted": s.cfg.KV.AllowUnencrypted,
 		"crypto": map[string]string{
 			"at_rest":          crypto.AtRest,

@@ -162,6 +162,33 @@ func expireAwaitingTx(ctx context.Context, tx *store.Tx, certName string) error 
 	return err
 }
 
+// OpenACMEOrders lists the latest order of every name that has no
+// certificate yet, when it is running, waiting for a CSR or failed in the
+// last week.
+func (m *Manager) OpenACMEOrders(ctx context.Context) ([]*ACMEOrder, error) {
+	rows, err := m.st.R.QueryContext(ctx, "SELECT "+acmeOrderCols+` FROM acme_orders o JOIN acme_accounts a ON a.id = o.account_id
+		WHERE o.kind = 'order' AND o.id IN (SELECT MAX(id) FROM acme_orders GROUP BY cert_name)
+		AND NOT EXISTS (SELECT 1 FROM certificates c WHERE c.name = o.cert_name)
+		AND (o.status IN ('pending','awaiting_csr') OR (o.status = 'invalid' AND o.problem != ? AND o.finished_at > ?))
+		ORDER BY o.id DESC LIMIT 100`, orderCancelled, store.Now()-awaitingCSRFor.Milliseconds())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*ACMEOrder{}
+	for rows.Next() {
+		o, _, err := scanACMEOrder(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+// orderCancelled is the problem recorded on an order an admin withdrew.
+const orderCancelled = "cancelled"
+
 // CancelACMEOrder withdraws an order that still waits for a host's CSR.
 func (m *Manager) CancelACMEOrder(ctx context.Context, ev audit.Event, id int64) error {
 	o, err := m.ACMEOrderByID(ctx, id)
@@ -169,8 +196,8 @@ func (m *Manager) CancelACMEOrder(ctx context.Context, ev audit.Event, id int64)
 		return err
 	}
 	return m.st.Tx(ctx, func(tx *store.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE acme_orders SET status = 'invalid', finished_at = ?, problem = 'cancelled'
-			WHERE id = ? AND status = 'awaiting_csr'`, store.Now(), id)
+		res, err := tx.ExecContext(ctx, `UPDATE acme_orders SET status = 'invalid', finished_at = ?, problem = ?
+			WHERE id = ? AND status = 'awaiting_csr'`, store.Now(), orderCancelled, id)
 		if err != nil {
 			return err
 		}
@@ -280,17 +307,8 @@ func checkHostCSR(csrPEM string, names []string) (*x509.CertificateRequest, erro
 	if kt := pki.KeyType(csr.PublicKey); !pki.ValidKeyType(kt) {
 		return nil, errf(400, "the CSR's key is %s; use ecdsa-p256, ecdsa-p384, rsa-2048 or rsa-4096", kt)
 	}
-	norm := func(in []string) []string {
-		out := make([]string, 0, len(in))
-		for _, n := range in {
-			out = append(out, strings.ToLower(n))
-		}
-		slices.Sort(out)
-		return slices.Compact(out)
-	}
-	want := norm(names)
-	if len(csr.IPAddresses)+len(csr.EmailAddresses)+len(csr.URIs) > 0 || !slices.Equal(norm(csr.DNSNames), want) ||
-		(csr.Subject.CommonName != "" && !slices.Contains(want, strings.ToLower(csr.Subject.CommonName))) {
+	if len(csr.IPAddresses)+len(csr.EmailAddresses)+len(csr.URIs) > 0 || !sameNames(csr.DNSNames, names) ||
+		(csr.Subject.CommonName != "" && !slices.Contains(names, strings.ToLower(csr.Subject.CommonName))) {
 		return nil, errf(400, "the CSR must ask for exactly these names: %s", strings.Join(names, ", "))
 	}
 	return csr, nil

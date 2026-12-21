@@ -110,6 +110,9 @@ Give a service its own identity (certificate SAN `ceci://svc/billing`) in one of
 - **Download**: *Issue certificate* → one-time link to a zip with `cert.pem`, `key.pem`, chain,
   `bundle.p12`, README and connection examples (curl, Node, Python, Go, nginx).
 
+For certificates that browsers trust, *Certificates → Order public* orders and renews them at Let's Encrypt or
+another ACME CA: [docs/guides/acme.md](docs/guides/acme.md).
+
 Then call CECI with the certificate instead of a token:
 
 ```bash
@@ -378,12 +381,14 @@ Useful alerts: `ceci_cert_expiry_seconds < 7*86400`, `ceci_backup_last_ok == 0`,
   `docker cp ceci:/data/initial-admin-password . && cat initial-admin-password` (the image has no shell); delete the copy after signing in. Everything lives in the `/data` volume; keep a copy
   of `/data/master.key` elsewhere. It runs as a non-root user on a distroless base, with a health check
   (`ceci health`). Settings come from `CECI_*` variables (`CECI_TLS_INTERNAL`, `CECI_TLS_HOSTS`,
+  `CECI_TLS_ACME_ACCOUNT`, `CECI_TLS_ACME_NAMES`, `CECI_ACME_HTTP_LISTEN`,
   `CECI_PUBLIC_URL`, `CECI_BACKUP_DIR`, `CECI_METRICS_ALLOW_CIDRS`, …) or a mounted `ceci.yaml`
   (`--config`). `deploy/docker-compose.yml` is a starting point.
 - **Release binaries**: download them from a GitHub release, or `make dist` / `make snapshot` locally.
 
 Plain HTTP is meant for localhost. To expose CECI, set `tls.internal: true` (a certificate from
-CECI's own CA; add names in `tls.hosts`), set `tls.cert_file`/`tls.key_file`, or put it behind a TLS
+CECI's own CA; add names in `tls.hosts`), set `tls.acme` (a certificate from Let's Encrypt or another
+public CA, see [the ACME guide](docs/guides/acme.md)), set `tls.cert_file`/`tls.key_file`, or put it behind a TLS
 reverse proxy and list the proxy in `trusted_proxies`. If the mTLS listener should be reachable from
 other hosts, set `mtls_listen: 0.0.0.0:8443`; set it to `off` to disable it.
 

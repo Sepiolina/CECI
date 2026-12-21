@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, enc, type AuditEvent, type CertBinding, type CertDetail, type DownloadLink, type PKIInfo, scoped } from '../lib/api';
+  import { api, ApiError, enc, type AcmeOrder, type AcmeRenewal, type AuditEvent, type CertBinding, type CertDetail, type DownloadLink, type PKIInfo, scoped } from '../lib/api';
   import { link, navigate } from '../lib/router.svelte';
   import { ask, can, toast, toastError } from '../lib/state.svelte';
   import { ago, copy, download, stamp } from '../lib/util';
@@ -9,6 +9,8 @@
   import Modal from '../lib/components/Modal.svelte';
   import DownloadPanel from '../lib/components/DownloadPanel.svelte';
   import CertImport from './CertImport.svelte';
+  import CertOrder from './CertOrder.svelte';
+  import { followOrder, orderKind, orderStatus, type OrderResult } from '../lib/acme';
 
   let { name }: { name: string } = $props();
 
@@ -17,6 +19,9 @@
   let events = $state<AuditEvent[]>([]);
   let fresh = $state<{ link: DownloadLink; title: string } | null>(null);
   let replacing = $state(false);
+  let converting = $state(false);
+  let renewing = $state(false);
+  let acme = $state<{ orders: AcmeOrder[]; renewal?: AcmeRenewal } | null>(null);
   let showPem = $state(false);
   let notes = $state('');
   let editingNotes = $state(false);
@@ -33,6 +38,7 @@
     try {
       c = await api.get<CertDetail>(`/v1/certs/${enc(name)}`);
       notes = c.notes;
+      if (c.source === 'acme' || c.source === 'imported') api.get(`/v1/certs/${enc(name)}/acme`).then((r) => (acme = r), () => {});
     } catch (e) {
       toastError(e);
       navigate('/certificates', true);
@@ -49,7 +55,8 @@
   });
 
   const isCA = $derived(c?.source === 'ca');
-  const renewable = $derived(!!c && c.source === 'issued' && !c.params.enrolled);
+  const renewable = $derived(!!c && (c.source === 'issued' || c.source === 'acme') && !c.params.enrolled);
+  const atCA = $derived(!!c && c.source === 'acme' && !c.revoked_at && c.not_after > Date.now());
   const leftDays = $derived(c ? Math.floor((c.not_after - Date.now()) / 86_400_000) : 0);
 
   async function getBundle() {
@@ -71,6 +78,7 @@
         ? 'A new key and certificate are issued. Download the new bundle afterwards.'
         : 'A new key and certificate are issued; you get a one-time download link.';
     if ((await ask({ title: `Renew ${c.name}?`, message: msg + ' The current certificate stays valid until it expires.', confirm: 'Renew' })) === null) return;
+    if (c.source === 'acme') return renewACME();
     try {
       const r = await api.post<CertDetail & { download?: DownloadLink }>(`/v1/certs/${enc(name)}/renew`);
       if (r.download) fresh = { link: r.download, title: `Renewed ${c.name}` };
@@ -81,11 +89,46 @@
     }
   }
 
+  async function renewACME() {
+    renewing = true;
+    try {
+      const r = await followOrder(() => api.post<OrderResult>(`/v1/certs/${enc(name)}/renew?wait=30s`));
+      if (r.cert) toast(`Renewed; valid until ${date(r.cert.not_after)}`);
+      else toast(`The renewal failed: ${r.order.problem}`, 'err');
+      load();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      renewing = false;
+    }
+  }
+
+  /** Runs fn; when the public CA does not revoke, offers to go on in CECI only. */
+  async function withCA(fn: (localOnly: boolean) => Promise<unknown>, what: string): Promise<boolean> {
+    try {
+      await fn(false);
+      return true;
+    } catch (e) {
+      if (!atCA || !(e instanceof ApiError) || e.status !== 502) throw e;
+      const go = await ask({
+        title: 'The CA did not revoke it',
+        message: `${e.message.replace(/^the CA did not revoke [^:]*: /, '').replace(/\. Nothing was changed.*$/, '')}. Nothing was changed. Going on without the CA means browsers keep trusting the certificate until it expires.`,
+        danger: true,
+        confirm: `${what} in CECI only`,
+      });
+      if (go === null) return false;
+      await fn(true);
+      return true;
+    }
+  }
+
   async function revoke() {
     const reason = await ask({
       title: `Revoke ${name}?`,
       message: c?.source === 'issued'
         ? 'CECI rejects it for mTLS immediately and lists it in the CRL. This cannot be undone; renewing issues a new certificate.'
+        : c?.source === 'acme'
+        ? 'The CA that issued it revokes it, and CECI stops renewing it. This cannot be undone.'
         : 'Marks the imported certificate as revoked in CECI (tracking only).',
       danger: true,
       confirm: 'Revoke',
@@ -93,7 +136,7 @@
     });
     if (reason === null) return;
     try {
-      await api.post(`/v1/certs/${enc(name)}/revoke`, { reason });
+      if (!(await withCA((local_only) => api.post(`/v1/certs/${enc(name)}/revoke`, { reason, local_only }), 'Revoke'))) return;
       toast('Certificate revoked');
       load();
     } catch (e) {
@@ -104,14 +147,14 @@
   async function del() {
     const ok = await ask({
       title: `Delete ${name}?`,
-      message: (c?.source === 'issued' && !c.revoked_at ? 'It is revoked first, so it stops working against CECI. ' : '') + 'Files already written by bindings stay on disk. Type the name to confirm.',
+      message: (c?.source === 'issued' && !c.revoked_at ? 'It is revoked first, so it stops working against CECI. ' : atCA ? 'It is revoked at its CA first. ' : '') + 'Files already written by bindings stay on disk. Type the name to confirm.',
       danger: true,
       confirm: 'Delete',
       input: { label: 'Certificate name', match: name },
     });
     if (ok === null) return;
     try {
-      await api.del(`/v1/certs/${enc(name)}?confirm=${enc(name)}`);
+      if (!(await withCA((local) => api.del(`/v1/certs/${enc(name)}?confirm=${enc(name)}${local ? '&local_only=true' : ''}`), 'Delete'))) return;
       toast(`Deleted ${name}`);
       navigate('/certificates');
     } catch (e) {
@@ -213,13 +256,14 @@
       <Icon name={c.profile === 'client' ? 'bot' : 'cert'} size={20} />
       <h1 class="mono">{c.name}</h1>
       <span class="badge {statusClass[c.status]}">{statusLabel[c.status]}</span>
-      <span class="badge {c.source === 'issued' ? 'accent' : 'info'}">{c.source === 'ca' ? 'CA' : c.params.enrolled ? 'enrolled' : c.source}</span>
+      <span class="badge {c.source === 'issued' ? 'accent' : 'info'}">{c.source === 'ca' ? 'CA' : c.source === 'acme' ? 'ACME' : c.params.enrolled ? 'enrolled' : c.source}</span>
       <span class="badge">{profileLabel[c.profile] ?? c.profile}</span>
       {#if admin && !isCA}
         <div class="right row">
           {#if c.has_key}<button class="btn" onclick={getBundle}><Icon name="download" /> Bundle</button>{/if}
+          {#if c.source === 'imported' && c.info.dns.length && !c.info.ips.length}<button class="btn" onclick={() => (converting = true)}><Icon name="refresh" /> Convert to ACME</button>{/if}
           {#if c.source === 'imported'}<button class="btn" onclick={() => (replacing = true)}><Icon name="upload" /> Replace</button>{/if}
-          {#if renewable}<button class="btn primary" onclick={renew}><Icon name="refresh" /> Renew</button>{/if}
+          {#if renewable}<button class="btn primary" onclick={renew} disabled={renewing}><Icon name="refresh" /> {renewing ? 'Renewing…' : 'Renew'}</button>{/if}
         </div>
       {/if}
     </div>
@@ -227,7 +271,7 @@
     {#if c.revoked_at}
       <div class="card banner err"><Icon name="ban" /> Revoked {ago(c.revoked_at)} · {c.revoke_reason}{renewable ? ' · Renew to issue a new certificate under this name.' : ''}</div>
     {:else if c.chain_status && c.chain_status !== 'self-signed'}
-      <div class="card banner warn"><Icon name="alert" /> Chain: {c.chain_status}. Upload the intermediate certificate(s) with Replace so clients can verify it.</div>
+      <div class="card banner warn"><Icon name="alert" /> Chain: {c.chain_status}. {c.source === 'imported' ? 'Upload the intermediate certificate(s) with Replace so clients can verify it.' : 'This is normal for a staging or private CA; browsers will not trust it unless they know that CA.'}</div>
     {/if}
 
     <div class="grid2">
@@ -254,8 +298,8 @@
           </div>
           <div class="life"><span class={statusClass[c.status]} style="width:{used(c) * 100}%"></span></div>
           <div class="row faint small"><span>{date(c.not_before)}</span><span class="right">{date(c.not_after)}</span></div>
-          {#if c.params.enrolled}<p class="small faint" style="margin:0">The private key lives on the service host. It renews there with <code>ceci renew</code>.</p>{/if}
-          {#if c.source === 'acme'}<p class="small faint" style="margin:0">Ordered from the ACME account <code>{c.params.acme_account}</code>{c.params.acme_profile ? ` (profile ${c.params.acme_profile})` : ''}{c.params.acme_solver ? `, answered by the solver ${c.params.acme_solver}` : ', answered over http-01'}. {c.params.enrolled ? 'Its key stays on the service host, where ceci agent renews it' : c.auto_renew ? 'It renews automatically inside the CA\'s renewal window (ARI) or at 2/3 of its lifetime' : 'Renew it with POST /v1/certs/' + c.name + '/renew, or turn on auto-renew'}.</p>{/if}
+          {#if c.params.enrolled && c.source !== 'acme'}<p class="small faint" style="margin:0">The private key lives on the service host. It renews there with <code>ceci renew</code>.</p>{/if}
+          {#if c.source === 'acme'}<p class="small faint" style="margin:0">Ordered from the ACME account <code>{c.params.acme_account}</code>{c.params.acme_profile ? ` (profile ${c.params.acme_profile})` : ''}{c.params.acme_solver ? `, answered by the solver ${c.params.acme_solver}` : ', answered over http-01'}. {c.params.enrolled ? 'Its key stays on the service host, where ceci agent renews it' : c.auto_renew ? 'It renews automatically inside the CA\'s renewal window (ARI) or at 2/3 of its lifetime' : 'Renew it yourself, or turn on auto-renew'}.</p>{/if}
           {#if c.auto_renew && c.source === 'issued'}<p class="small faint" style="margin:0"><Icon name="refresh" size={12} /> Renews automatically around {date(c.not_before + (c.not_after - c.not_before) * 2 / 3)}{c.bindings ? ' and rewrites its files' : ''}.</p>{/if}
         </div>
 
@@ -373,6 +417,28 @@
           {/if}
         </div>
 
+        {#if acme?.orders.length}
+          <div class="card flush">
+            <div class="row" style="padding:12px 14px 4px"><h3 style="margin:0">Orders at the CA</h3></div>
+            {#if acme.renewal?.failures}
+              <p class="small err-text sched">The last {acme.renewal.failures === 1 ? 'renewal' : `${acme.renewal.failures} renewals`} failed{acme.renewal.next_try_at ? `; next try ${stamp(acme.renewal.next_try_at)}` : ''}.</p>
+            {:else if acme.renewal?.renew_at && c.auto_renew}
+              <p class="small faint sched">Next renewal {stamp(acme.renewal.renew_at)}{acme.renewal.ari_start && acme.renewal.ari_end ? `, inside the CA's window of ${date(acme.renewal.ari_start)} to ${date(acme.renewal.ari_end)}` : ''}.</p>
+            {/if}
+            <table class="t">
+              <tbody>
+                {#each acme.orders as o (o.id)}
+                  <tr>
+                    <td class="nowrap faint small" title={stamp(o.created_at)}>{ago(o.created_at)}</td>
+                    <td class="small">{orderKind[o.kind]}{#if o.problem}<div class="err-text problem">{o.problem}</div>{/if}</td>
+                    <td style="text-align:right"><span class="badge {orderStatus[o.status].cls}">{orderStatus[o.status].label}</span></td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+
         {#if events.length}
           <div class="card flush">
             <div class="row" style="padding:12px 14px 4px"><h3 style="margin:0">History</h3><a class="right small" href="/audit?resource={enc(res)}" use:link>All →</a></div>
@@ -404,6 +470,10 @@
 
 {#if replacing}
   <CertImport replace={name} onclose={() => (replacing = false)} ondone={() => { replacing = false; toast('Certificate replaced'); load(); }} />
+{/if}
+
+{#if converting && c}
+  <CertOrder convert={c} onclose={() => { converting = false; load(); }} ondone={() => { converting = false; toast('Converted. CECI renews it from now on.'); load(); }} />
 {/if}
 
 {#if bf}
@@ -452,6 +522,8 @@
   .binding:first-of-type { border-top: 0; padding-top: 0; }
   .out { margin: 4px 0 0; font-size: 11.5px; max-height: 120px; overflow: auto; }
   .err-text { color: var(--err); }
+  .sched { margin: 0; padding: 2px 14px 8px; }
+  .problem { overflow-wrap: anywhere; }
   .snip, .pem { margin: 0; font-size: 12px; white-space: pre; overflow: auto; max-height: 320px; }
   .danger-ghost { color: var(--err); }
   @media (max-width: 1100px) { .grid2 { grid-template-columns: 1fr; } }

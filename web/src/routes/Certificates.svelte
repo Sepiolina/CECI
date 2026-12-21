@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, enc, nextCursor, type Cert, type PKIInfo, type PrincipalInfo, type EnrollToken } from '../lib/api';
+  import { api, enc, nextCursor, type Cert, type PKIInfo, type PrincipalInfo, type EnrollToken, type AcmeOrder } from '../lib/api';
   import { link, navigate, query, route, setQuery } from '../lib/router.svelte';
   import { can, toast, toastError } from '../lib/state.svelte';
   import { copy } from '../lib/util';
@@ -9,17 +9,20 @@
   import CertIssue from './CertIssue.svelte';
   import CertImport from './CertImport.svelte';
   import CertEnroll from './CertEnroll.svelte';
+  import CertOrder from './CertOrder.svelte';
+  import { orderStatus } from '../lib/acme';
   import CertProfiles from '../lib/components/CertProfiles.svelte';
 
   let list = $state<Cert[]>([]);
   let pki = $state<PKIInfo | null>(null);
   let services = $state<string[]>([]);
   let tokens = $state<EnrollToken[]>([]);
+  let orders = $state<AcmeOrder[]>([]);
   let loaded = $state(false);
   let filter = $state(query().get('filter') ?? 'all');
   let search = $state('');
   let showCA = $state(false);
-  let modal = $state<'' | 'issue' | 'import' | 'enroll'>('');
+  let modal = $state<'' | 'issue' | 'import' | 'enroll' | 'order'>('');
   let preset = $state<{ service?: string; profile?: string }>({});
   const admin = $derived(can('admin'));
 
@@ -46,6 +49,7 @@
       list = l;
       next = nextCursor(l);
       pki = p;
+      api.get<{ orders: AcmeOrder[] }>('/v1/acme/orders').then((r) => (orders = r.orders), () => {});
       if (admin) {
         const [pr, tk] = await Promise.all([api.get<PrincipalInfo[]>('/v1/principals').catch(() => []), api.get<EnrollToken[]>('/v1/enroll-tokens').catch(() => [])]);
         services = pr.filter((x) => x.kind === 'service' && !x.disabled).map((x) => x.name);
@@ -60,12 +64,13 @@
 
   onMount(load);
 
-  // ?issue[=service], ?enroll[=service], ?import open the matching dialog (links from Settings and ⌘K).
+  // ?issue[=service], ?enroll[=service], ?import, ?order open the matching dialog (links from Settings and ⌘K).
   $effect(() => {
     const q = new URLSearchParams(route.search);
     if (q.get('issue') !== null) open('issue', { service: q.get('issue') || undefined, profile: q.get('issue') ? 'client' : undefined });
     else if (q.get('enroll') !== null) open('enroll', { service: q.get('enroll') || undefined });
     else if (q.get('import') !== null) open('import');
+    else if (q.get('order') !== null) open('order');
   });
 
   function open(m: typeof modal, p: typeof preset = {}) {
@@ -74,7 +79,7 @@
   }
   function closeModal() {
     modal = '';
-    setQuery({ issue: null, enroll: null, import: null });
+    setQuery({ issue: null, enroll: null, import: null, order: null });
   }
 
   const leafs = $derived(list.filter((c) => c.source !== 'ca'));
@@ -82,6 +87,7 @@
     all: leafs.length,
     attention: leafs.filter((c) => c.status === 'warning' || c.status === 'critical' || c.status === 'expired').length,
     issued: leafs.filter((c) => c.source === 'issued').length,
+    acme: leafs.filter((c) => c.source === 'acme').length,
     imported: leafs.filter((c) => c.source === 'imported').length,
     revoked: leafs.filter((c) => c.status === 'revoked').length,
   });
@@ -89,6 +95,7 @@
     { id: 'all', label: 'All' },
     { id: 'attention', label: 'Needs attention' },
     { id: 'issued', label: 'Issued by CECI' },
+    { id: 'acme', label: 'Public (ACME)' },
     { id: 'imported', label: 'Imported' },
     { id: 'revoked', label: 'Revoked' },
   ] as const;
@@ -97,6 +104,7 @@
     leafs.filter((c) => {
       if (filter === 'attention' && !['warning', 'critical', 'expired'].includes(c.status)) return false;
       if (filter === 'issued' && c.source !== 'issued') return false;
+      if (filter === 'acme' && c.source !== 'acme') return false;
       if (filter === 'imported' && c.source !== 'imported') return false;
       if (filter === 'revoked' && c.status !== 'revoked') return false;
       if (filter !== 'revoked' && filter !== 'all' && c.status === 'revoked') return false;
@@ -118,6 +126,22 @@
     navigate(`/certificates/${enc(c.name)}?fresh=1`);
   }
 
+  async function onOrdered(c: Cert | null) {
+    if (c) return onIssued(c);
+    closeModal();
+    load();
+  }
+
+  async function cancelOrder(o: AcmeOrder) {
+    try {
+      await api.del(`/v1/acme/orders/${o.id}`);
+      orders = orders.filter((x) => x.id !== o.id);
+      toast('Order cancelled');
+    } catch (e) {
+      toastError(e);
+    }
+  }
+
   async function revokeToken(t: EnrollToken) {
     try {
       await api.del(`/v1/enroll-tokens/${enc(t.id)}`);
@@ -136,6 +160,7 @@
     {#if admin}
       <div class="right row">
         <button class="btn" onclick={() => open('import')}><Icon name="upload" /> Import</button>
+        <button class="btn" onclick={() => open('order')}><Icon name="link" /> Order public</button>
         <button class="btn" onclick={() => open('enroll')}><Icon name="terminal" /> Enroll a service</button>
         <button class="btn primary" onclick={() => open('issue')}><Icon name="plus" /> Issue certificate</button>
       </div>
@@ -187,6 +212,19 @@
     </div>
   {/if}
 
+  {#if orders.length}
+    <div class="card tokens">
+      <div class="row small"><Icon name="link" size={14} /> <b>Orders at public CAs</b><span class="faint">no certificate yet</span></div>
+      {#each orders as o (o.id)}
+        <div class="row small tok">
+          <code class="nowrap">{o.cert_name}</code><span class="badge {orderStatus[o.status].cls}">{orderStatus[o.status].label}</span>
+          <span class="faint order-text">{o.problem || o.names.join(', ')}</span>
+          {#if admin && o.status === 'awaiting_csr'}<button class="btn ghost sm right" onclick={() => cancelOrder(o)}><Icon name="x" size={13} /> Cancel</button>{/if}
+        </div>
+      {/each}
+    </div>
+  {/if}
+
   <div class="row wrap" style="margin:16px 0 12px">
     {#each filters as f}
       <button class="chip" class:on={filter === f.id} onclick={() => setFilter(f.id)}>
@@ -209,7 +247,7 @@
               <div class="row" style="gap:8px">
                 <Icon name={c.profile === 'client' ? 'bot' : 'cert'} size={15} />
                 <a class="mono" href="/certificates/{enc(c.name)}" use:link onclick={(e) => e.stopPropagation()}><b>{c.name}</b></a>
-                {#if c.name === 'ceci-server'}<span class="badge accent">CECI</span>{/if}
+                {#if c.name === 'ceci-server' || c.name === 'ceci-acme'}<span class="badge accent">CECI</span>{/if}
               </div>
               {#if c.service}<div class="faint small" style="margin:2px 0 0 23px">service <b>{c.service}</b></div>{/if}
             </td>
@@ -242,7 +280,8 @@
                 <div class="steps">
                   <div><b>Issue</b> a certificate from CECI's own CA. Server certificates are for your services; client certificates let a service call CECI over mTLS.</div>
                   <div><b>Enroll</b> a service when its private key should never leave its host: it runs <code>ceci enroll</code> with a one-time token.</div>
-                  <div><b>Import</b> certificates you already have (e.g. Let's Encrypt) to track their expiry and write them to disk for local services.</div>
+                  <div><b>Order public</b> certificates that browsers trust, for example from Let's Encrypt. CECI renews them.</div>
+                  <div><b>Import</b> certificates you already have to track their expiry and write them to disk for local services.</div>
                 </div>
                 {#if admin}<button class="btn primary" onclick={() => open('issue')}><Icon name="plus" /> Issue your first certificate</button>{/if}
               </div>
@@ -266,6 +305,8 @@
   <CertIssue {services} {preset} defaultTTL={pki?.default_ttl ?? ''} onclose={closeModal} ondone={onIssued} />
 {:else if modal === 'import'}
   <CertImport {services} onclose={closeModal} ondone={onIssued} />
+{:else if modal === 'order'}
+  <CertOrder {services} onclose={() => { closeModal(); load(); }} ondone={onOrdered} />
 {:else if modal === 'enroll' && pki}
   <CertEnroll {services} {preset} onclose={closeModal} ondone={() => load()} />
 {/if}
@@ -281,6 +322,7 @@
   .ca-more { padding: 10px 0 0 44px; border-top: 1px solid var(--line); }
   .tokens { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
   .tok { padding: 6px 0 0 22px; }
+  .order-text { min-width: 0; overflow-wrap: anywhere; }
   .searchbox { height: 32px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--text-3); }
   .searchbox input { border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; width: 200px; }
   .life { height: 3px; border-radius: 2px; background: var(--bg-3); margin-top: 6px; overflow: hidden; max-width: 220px; }
@@ -288,7 +330,7 @@
   .life span.warn { background: var(--warn); }
   .life span.err { background: var(--err); }
   .life span:not(.ok):not(.warn):not(.err) { background: var(--text-3); }
-  .steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; text-align: left; max-width: 860px; margin: 14px auto 18px; font-size: 13px; color: var(--text-2); }
+  .steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; text-align: left; max-width: 860px; margin: 14px auto 18px; font-size: 13px; color: var(--text-2); }
   .steps > div { padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); }
   :global(dl.kv) { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; margin: 0; font-size: 13px; }
   :global(dl.kv dt) { color: var(--text-3); }

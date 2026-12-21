@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Phases 1, 2 and 3a built**. Section 10 decided as recommended (section 11); phase 3b (CECI's own HTTPS, web screens, operations guide) to come. |
+| Status | **Built**. Section 10 decided as recommended (section 11). Operations guide: [docs/guides/acme.md](../guides/acme.md). |
 | Follows | DESIGN.md §1 non-goals ("ACME *client* for public certs is a later option"), §5.4 certificates, §11 roadmap "Later" |
 | Scope | CECI orders, renews and delivers certificates from a public (or private) ACME CA such as Let's Encrypt. CECI does **not** become an ACME server. |
 
@@ -346,6 +346,27 @@ Phase 3 is split in two. 3a is the server side and the agent; 3b is `tls.acme`, 
 - **Tests**: the fake CA gained revocation; tests cover the reasons, refusals and `local_only`, conversion with a
   binding and a failed one, and the agent end to end (first order, renewal, backoff, lost key, foreign service, wrong
   names, revoked). `TestACMEPebble` also revokes at Pebble.
+
+### Phase 3b (built)
+
+- **`tls.acme: {account, names, solver, profile}`** (also `CECI_TLS_ACME_*`), exclusive with `tls.internal` and
+  `tls.cert_file`. The certificate is an ordinary `acme` certificate called `ceci-acme`, ordered a few seconds after
+  the start by the 5-minute loop and used at once, without a restart, as is each renewal.
+  - `listen` picks by server name: the public certificate for the names it covers, the internal one for anything else
+    (other names, IP addresses) and until the public one exists, when it has expired or when it is revoked.
+    `mtls_listen` keeps the internal one.
+  - A change of names, account, solver or profile in `ceci.yaml` orders again, with the old certificate in use until
+    then. So does revoking `ceci-acme`. Failed orders back off as in phase 2; a changed `ceci.yaml` ends the wait.
+  - `ceci-acme` cannot be deleted and its auto-renew cannot be turned off while `tls.acme` is set. Doctor shows its
+    state and the CA's last problem.
+- **`GET /v1/acme/orders`**: orders for names that have no certificate yet (running, waiting for a host, or failed in the
+  last 7 days), limited to the names the caller may read.
+- **Web app**: Settings → ACME (accounts with the CA's terms, solvers, dry run; owners only), *Order public* and the open
+  orders on Certificates, and on a certificate *Convert to ACME*, *Renew*, its orders and the renewal schedule. When the
+  CA does not revoke, the app asks before it goes on with `local_only`.
+- **Tests**: `listen` over TLS before, during and after orders, renewal, changed names and a revocation; the order list and
+  its permissions; the configuration rules. The screens were clicked through against Pebble.
+- **Not done**: a run against Let's Encrypt itself (see phase 2), and ARI `replaces` (Q1).
 
 ## Sources
 
