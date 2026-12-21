@@ -241,6 +241,8 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/info", s.handleInfo)
 			r.Get("/trust/events", s.handleTrustEvents)
 			r.Post("/agent/heartbeat", s.handleHeartbeat)
+			r.Get("/agent/acme/{cert}", s.handleAgentACMECert)
+			r.Post("/agent/acme/{cert}", s.handleAgentACMECSR)
 			r.Post("/auth/token", s.handleMintToken)
 			r.Get("/auth/jwt-keys", s.handleListJWTKeys)
 			r.Post("/auth/jwt-keys/rotate", s.handleRotateJWTKeys)

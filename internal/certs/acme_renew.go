@@ -243,7 +243,7 @@ func (m *Manager) autoRenewOne(ctx context.Context, id int64, now time.Time) err
 			return err
 		}
 	}
-	if !due {
+	if !due || c.Params.Enrolled { // a key on its host: the agent asks (ACMEAgentCert) and sends a CSR
 		return nil
 	}
 	ev := audit.Event{ActorName: "system", ActorKind: "system", Reason: "auto-renew"}
@@ -344,6 +344,7 @@ type ACMEHealth struct {
 	SolverIssue []string // solver: problem
 	Failing     []string // certificates whose automatic renewal failed
 	Manual      []string // ACME certificates without auto-renew
+	HostLate    []string // key on the host, due for more than a day: is its agent running?
 }
 
 // CheckACME looks at accounts (directory reachable), solvers (hook command
@@ -378,7 +379,8 @@ func (m *Manager) CheckACME(ctx context.Context) (ACMEHealth, error) {
 			}
 		}
 	}
-	rows, err := m.st.R.QueryContext(ctx, `SELECT c.name, c.auto_renew, COALESCE(r.failures, 0), COALESCE(r.last_error, '')
+	rows, err := m.st.R.QueryContext(ctx, `SELECT c.name, c.auto_renew, COALESCE(r.failures, 0), COALESCE(r.last_error, ''),
+		COALESCE(json_extract(c.params, '$.enrolled'), 0), COALESCE(r.renew_at, 0)
 		FROM certificates c LEFT JOIN acme_renewals r ON r.cert_id = c.id AND r.serial = c.serial
 		WHERE c.source = 'acme' AND c.revoked_at IS NULL ORDER BY c.name`)
 	if err != nil {
@@ -389,7 +391,9 @@ func (m *Manager) CheckACME(ctx context.Context) (ACMEHealth, error) {
 		var name, last string
 		var auto bool
 		var failures int
-		if err := rows.Scan(&name, &auto, &failures, &last); err != nil {
+		var onHost bool
+		var renewAt int64
+		if err := rows.Scan(&name, &auto, &failures, &last, &onHost, &renewAt); err != nil {
 			return h, err
 		}
 		switch {
@@ -397,6 +401,8 @@ func (m *Manager) CheckACME(ctx context.Context) (ACMEHealth, error) {
 			h.Manual = append(h.Manual, name)
 		case failures > 0:
 			h.Failing = append(h.Failing, fmt.Sprintf("%s (%d failed: %s)", name, failures, last))
+		case onHost && renewAt > 0 && time.Since(time.UnixMilli(renewAt)) > 24*time.Hour:
+			h.HostLate = append(h.HostLate, name)
 		}
 	}
 	return h, rows.Err()

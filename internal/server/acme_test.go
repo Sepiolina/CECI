@@ -51,6 +51,9 @@ type fakeACME struct {
 	ariEnd    time.Time
 	ariIDs    []string
 	revokedAZ int // authorizations given back (solver dry runs)
+
+	revoked    map[string]int // serial (hex) -> RFC 5280 reason
+	revokeFail string         // ACME error type answered to every revocation
 }
 
 type fakeOrder struct {
@@ -70,7 +73,7 @@ func newFakeACME(t *testing.T, ceciURL string) *fakeACME {
 		t.Fatal(err)
 	}
 	f := &fakeACME{t: t, ceci: ceciURL, ca: root, thumbs: map[string]string{}, eabSeen: map[string]bool{},
-		deact: map[string]bool{}, orders: map[int]*fakeOrder{}, fail: map[string]bool{},
+		deact: map[string]bool{}, orders: map[int]*fakeOrder{}, fail: map[string]bool{}, revoked: map[string]int{},
 		profile: map[string]string{"classic": "90 days", "tlsserver": "45 days"}}
 	f.srv = httptest.NewTLSServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
@@ -191,6 +194,24 @@ func (f *fakeACME) serve(w http.ResponseWriter, r *http.Request) {
 			f.deact[f.url(r.URL.Path)] = true
 		}
 		f.reply(w, 200, map[string]any{"status": "deactivated"})
+	case r.URL.Path == "/revoke":
+		var req struct {
+			Certificate string
+			Reason      int
+		}
+		json.Unmarshal(payload, &req)
+		der, _ := base64.RawURLEncoding.DecodeString(req.Certificate)
+		leaf, err := x509.ParseCertificate(der)
+		if _, ok := f.thumbs[hdr.KID]; !ok || err != nil {
+			f.problem(w, 403, "unauthorized", "not an account that may revoke this")
+			return
+		}
+		if f.revokeFail != "" {
+			f.problem(w, 400, f.revokeFail, "refused by the test")
+			return
+		}
+		f.revoked[pki.SerialHex(leaf.SerialNumber)] = req.Reason
+		w.WriteHeader(200)
 	case r.URL.Path == "/new-order":
 		if _, ok := f.thumbs[hdr.KID]; !ok || f.deact[hdr.KID] {
 			f.problem(w, 401, "accountDoesNotExist", "unknown account "+hdr.KID)

@@ -1213,6 +1213,13 @@ func (m *Manager) Update(ctx context.Context, ev audit.Event, ref string, in Upd
 
 // Revoke marks a certificate (and every serial CECI issued for it) revoked.
 func (m *Manager) Revoke(ctx context.Context, ev audit.Event, ref, reason string) (*Cert, error) {
+	return m.RevokeWith(ctx, ev, ref, reason, false)
+}
+
+// RevokeWith revokes a certificate. An ACME certificate is revoked at its CA
+// first (RFC-007 section 4.4); if the CA refuses or cannot be reached nothing
+// changes here, unless localOnly is set (for a CA that is gone for good).
+func (m *Manager) RevokeWith(ctx context.Context, ev audit.Event, ref, reason string, localOnly bool) (*Cert, error) {
 	c, err := m.Get(ctx, ref)
 	if err != nil {
 		return nil, err
@@ -1226,12 +1233,27 @@ func (m *Manager) Revoke(ctx context.Context, ev audit.Event, ref, reason string
 	if c.Name == ServerName {
 		return nil, errf(400, "renew CECI's server certificate instead of revoking it")
 	}
+	action, detail := "cert.revoke", map[string]any{"serial": c.Serial}
+	if c.Source == "acme" {
+		ca, err := m.revokeAtCA(ctx, c, reason, localOnly)
+		if err != nil {
+			return nil, err
+		}
+		action, detail["ca"] = "cert.acme.revoke", ca
+	}
 	if err := m.st.Tx(ctx, func(tx *store.Tx) error {
+		// The CA was asked outside the transaction: make sure the certificate
+		// is still the one it revoked.
+		if cur, err := m.get(ctx, tx, fmt.Sprint(c.ID)); err != nil {
+			return err
+		} else if cur.Serial != c.Serial || cur.RevokedAt != nil {
+			return errf(409, "%s changed while it was being revoked: look at it and revoke again", c.Name)
+		}
 		if err := m.revokeTx(ctx, tx, c, reason); err != nil {
 			return err
 		}
-		ev.Action, ev.Resource, ev.Reason = "cert.revoke", c.Resource(), reason
-		ev.Detail = merge(ev.Detail, map[string]any{"serial": c.Serial})
+		ev.Action, ev.Resource, ev.Reason = action, c.Resource(), reason
+		ev.Detail = merge(ev.Detail, detail)
 		return m.audit.LogTx(ctx, tx, ev)
 	}); err != nil {
 		return nil, err
@@ -1389,12 +1411,26 @@ func sortedKeys(m map[string]bool) []string {
 // Delete removes a certificate. Certificates CECI issued are revoked first so
 // they can no longer be used against CECI.
 func (m *Manager) Delete(ctx context.Context, ev audit.Event, ref string) error {
+	return m.DeleteWith(ctx, ev, ref, false)
+}
+
+// DeleteWith deletes a certificate. An ACME certificate that is still valid
+// is revoked at its CA first (see RevokeWith for localOnly).
+func (m *Manager) DeleteWith(ctx context.Context, ev audit.Event, ref string, localOnly bool) error {
 	c, err := m.Get(ctx, ref)
 	if err != nil {
 		return err
 	}
 	if c.Source == "ca" || c.Name == ServerName {
 		return errf(400, "%s is managed by CECI and cannot be deleted", c.Name)
+	}
+	detail := map[string]any{"serial": c.Serial, "source": c.Source}
+	if c.Source == "acme" && c.RevokedAt == nil {
+		ca, err := m.revokeAtCA(ctx, c, "cessationOfOperation", localOnly)
+		if err != nil {
+			return err
+		}
+		detail["ca"] = ca
 	}
 	return m.st.Tx(ctx, func(tx *store.Tx) error {
 		if c.Source == "issued" && c.RevokedAt == nil {
@@ -1406,11 +1442,11 @@ func (m *Manager) Delete(ctx context.Context, ev audit.Event, ref string) error 
 			return err
 		}
 		// A later certificate with this name starts with a clean order history.
-		if _, err := tx.ExecContext(ctx, "DELETE FROM acme_orders WHERE cert_name = ? AND status != 'pending'", c.Name); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM acme_orders WHERE cert_name = ? AND status NOT IN ('pending','awaiting_csr')", c.Name); err != nil {
 			return err
 		}
 		ev.Action, ev.Resource = "cert.delete", c.Resource()
-		ev.Detail = merge(ev.Detail, map[string]any{"serial": c.Serial, "source": c.Source})
+		ev.Detail = merge(ev.Detail, detail)
 		return m.audit.LogTx(ctx, tx, ev)
 	})
 }

@@ -63,6 +63,9 @@ type CertSink struct {
 	Group   string `yaml:"group"`
 	KeyMode string `yaml:"key_mode"`
 	Reload  string `yaml:"reload"`
+	// ACME: the key is made here and never leaves this host; CECI orders the
+	// certificate from the public CA with a CSR (ordered with key_on_host).
+	ACME bool `yaml:"acme"`
 }
 
 // Example is written by `ceci agent --example`.
@@ -86,6 +89,8 @@ certs: []
 #    group: ""
 #    key_mode: "0600"                  # 0640 lets the group read the key
 #    reload: systemctl reload nginx    # run after the files changed
+#    acme: false                       # true: ordered in CECI with key_on_host (ACME); the key
+#                                      # is made here and never leaves this host
 `
 
 // LoadConfig reads and checks agent.yaml. Relative folders are relative to it.
@@ -209,6 +214,8 @@ type Agent struct {
 	// Version is sent in heartbeats (agent_version).
 	Version     string
 	started     time.Time
+	acmePoll    time.Duration
+	acmeWait    time.Duration
 	noHeartbeat bool // the server has no heartbeat endpoint (older CECI)
 }
 
@@ -222,7 +229,8 @@ const (
 )
 
 func New(cfg *Config, log *slog.Logger) *Agent {
-	return &Agent{cfg: cfg, log: log, now: time.Now, wake: make(chan wake, 8), started: time.Now()}
+	return &Agent{cfg: cfg, log: log, now: time.Now, wake: make(chan wake, 8), started: time.Now(),
+		acmePoll: 2 * time.Second, acmeWait: 90 * time.Second}
 }
 
 // Run checks at once, then every check_every, until ctx ends. ready is
@@ -267,7 +275,11 @@ func (a *Agent) once(ctx context.Context, renewNow bool) error {
 		}
 	}
 	for _, s := range a.cfg.Certs {
-		if err := a.syncCert(ctx, s); err != nil {
+		sync := a.syncCert
+		if s.ACME {
+			sync = a.syncACMECert
+		}
+		if err := sync(ctx, s); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", s.Name, err))
 		}
 	}
@@ -452,18 +464,23 @@ func (a *Agent) syncCert(ctx context.Context, s CertSink) error {
 	if b.Key == "" {
 		return errors.New("CECI does not store this certificate's key; it cannot be delivered")
 	}
+	return a.install(ctx, s, b.Serial, certs.CertFiles{Cert: []byte(b.Certificate), Key: []byte(b.Key), Chain: []byte(b.Chain),
+		CA: []byte(b.CA), FullChain: []byte(b.FullChain)})
+}
+
+// install writes a certificate's files and runs the reload command when they changed.
+func (a *Agent) install(ctx context.Context, s CertSink, serial string, f certs.CertFiles) error {
 	changed, err := certs.WriteCertFiles(certs.BindingConfig{Dir: s.Dir, Owner: s.Owner, Group: s.Group, KeyMode: s.KeyMode},
-		certs.CertFiles{Cert: []byte(b.Certificate), Key: []byte(b.Key), Chain: []byte(b.Chain), CA: []byte(b.CA),
-			FullChain: []byte(b.FullChain)}, false)
+		f, false)
 	if err != nil {
 		return err
 	}
 	if !changed {
 		return nil
 	}
-	a.log.Info("certificate written", "name", s.Name, "dir", s.Dir, "serial", b.Serial)
+	a.log.Info("certificate written", "name", s.Name, "dir", s.Dir, "serial", serial)
 	if s.Reload != "" {
-		out, err := certs.RunReload(ctx, s.Dir, s.Reload, "CECI_CERT_NAME="+s.Name, "CECI_CERT_DIR="+s.Dir, "CECI_CERT_SERIAL="+b.Serial)
+		out, err := certs.RunReload(ctx, s.Dir, s.Reload, "CECI_CERT_NAME="+s.Name, "CECI_CERT_DIR="+s.Dir, "CECI_CERT_SERIAL="+serial)
 		a.log.Info("reload ran", "name", s.Name, "output", out, "err", err)
 		if err != nil {
 			return err

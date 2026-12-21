@@ -6,7 +6,9 @@ package certs
 // longer than an HTTP request; acme_orders records each one and why it failed.
 
 import (
+	"bytes"
 	"context"
+	"crypto"
 	"crypto/rand"
 	"crypto/x509"
 	"database/sql"
@@ -315,9 +317,9 @@ func (m *Manager) DeleteACMEAccount(ctx context.Context, ev audit.Event, name st
 		return errf(409, "%d certificate(s) renew through %s: delete them or move them to another account first", a.Certs, name)
 	}
 	var running int
-	m.st.R.QueryRowContext(ctx, "SELECT COUNT(*) FROM acme_orders WHERE account_id = ? AND status = 'pending'", a.ID).Scan(&running)
+	m.st.R.QueryRowContext(ctx, "SELECT COUNT(*) FROM acme_orders WHERE account_id = ? AND status IN ('pending','awaiting_csr')", a.ID).Scan(&running)
 	if running > 0 {
-		return errf(409, "an order is running on %s; try again when it has finished", name)
+		return errf(409, "an order is running or waiting for a host's CSR on %s; try again when it has finished", name)
 	}
 	deactivated := ""
 	if cl, err := m.acmeClient(a); err == nil {
@@ -354,6 +356,9 @@ type ACMEOrderInput struct {
 	Service   string   `json:"service"`
 	AutoRenew bool     `json:"auto_renew"`
 	Notes     string   `json:"notes"`
+	// KeyOnHost: the service's host makes the key and sends a CSR (ceci agent,
+	// a cert sink with acme: true); CECI never holds the key. Needs Service.
+	KeyOnHost bool `json:"key_on_host"`
 }
 
 // ACMEOrder is one order (new certificate or renewal) and its outcome.
@@ -362,7 +367,7 @@ type ACMEOrder struct {
 	CertName   string   `json:"cert_name"`
 	Account    string   `json:"account"`
 	Kind       string   `json:"kind"`
-	Status     string   `json:"status"` // pending | valid | invalid
+	Status     string   `json:"status"` // awaiting_csr | pending | valid | invalid
 	Names      []string `json:"names"`
 	Profile    string   `json:"profile"`
 	OrderURL   string   `json:"order_url"`
@@ -381,6 +386,9 @@ type acmeOrderParams struct {
 	Service   string   `json:"service,omitempty"`
 	AutoRenew bool     `json:"auto_renew,omitempty"`
 	Notes     string   `json:"notes,omitempty"`
+	KeyOnHost bool     `json:"key_on_host,omitempty"` // the order is finalized with the host's CSR
+	// Convert: the imported certificate this order replaces.
+	ConvertSerial string `json:"convert_serial,omitempty"`
 }
 
 // CTWarning is returned with every order: public certificates are logged.
@@ -454,21 +462,35 @@ func (m *Manager) OrderACME(ctx context.Context, ev audit.Event, in ACMEOrderInp
 	if _, err := m.Get(ctx, in.Name); err == nil {
 		return nil, errf(409, "a certificate named %q already exists", in.Name)
 	}
+	p, a, err := m.checkOrder(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	if in.KeyOnHost {
+		// The host renews it: the server only keeps the schedule (see AutoRenewACME).
+		p.AutoRenew = true
+		return m.startOrderWith(ctx, ev, a, in.Name, "order", p, nil)
+	}
+	return m.startOrder(ctx, ev, a, in.Name, "order", p)
+}
+
+// checkOrder validates what an order asks for before anything reaches the CA.
+func (m *Manager) checkOrder(ctx context.Context, in ACMEOrderInput) (p acmeOrderParams, a *ACMEAccount, err error) {
 	var solver *ACMESolver
 	if in.Solver = strings.TrimSpace(in.Solver); in.Solver != "" {
 		var err error
 		if solver, err = m.acmeSolver(ctx, m.st.R, in.Solver); err != nil {
-			return nil, err
+			return p, nil, err
 		}
 	}
 	names, err := cleanACMENames(in.Names, solver.challengeType() == "dns-01")
 	if err != nil {
-		return nil, err
+		return p, nil, err
 	}
 	if solver != nil {
 		for _, n := range names {
 			if !solver.covers(n) {
-				return nil, errf(400, "the solver %s may only answer for %s, not %s", solver.Name, strings.Join(solver.Domains, ", "), n)
+				return p, nil, errf(400, "the solver %s may only answer for %s, not %s", solver.Name, strings.Join(solver.Domains, ", "), n)
 			}
 		}
 	}
@@ -476,26 +498,40 @@ func (m *Manager) OrderACME(ctx context.Context, ev audit.Event, in ACMEOrderInp
 		in.KeyType = pki.KeyECDSAP256
 	}
 	if !pki.ValidKeyType(in.KeyType) {
-		return nil, errf(400, "key_type must be ecdsa-p256, ecdsa-p384, rsa-2048 or rsa-4096")
+		return p, nil, errf(400, "key_type must be ecdsa-p256, ecdsa-p384, rsa-2048 or rsa-4096")
 	}
 	if _, err := servicePrincipal(ctx, m.st.R, in.Service); err != nil {
-		return nil, err
+		return p, nil, err
 	}
-	a, err := m.acmeAccount(ctx, m.st.R, strings.TrimSpace(in.Account))
+	if in.KeyOnHost && strings.TrimSpace(in.Service) == "" {
+		return p, nil, errf(400, "key_on_host needs the service whose host sends the CSR")
+	}
+	a, err = m.acmeAccount(ctx, m.st.R, strings.TrimSpace(in.Account))
 	if err != nil {
-		return nil, err
+		return p, nil, err
 	}
 	d, err := m.discover(ctx, a.Directory)
 	if err != nil {
-		return nil, err
+		return p, nil, err
 	}
 	profile, err := pickProfile(d, in.Profile)
 	if err != nil {
-		return nil, err
+		return p, nil, err
 	}
-	p := acmeOrderParams{Names: names, Solver: in.Solver, Profile: profile, KeyType: in.KeyType, Service: in.Service,
-		AutoRenew: in.AutoRenew, Notes: in.Notes}
-	return m.startOrder(ctx, ev, a, in.Name, "order", p)
+	p = acmeOrderParams{Names: names, Solver: in.Solver, Profile: profile, KeyType: in.KeyType, Service: in.Service,
+		AutoRenew: in.AutoRenew, Notes: in.Notes, KeyOnHost: in.KeyOnHost}
+	return p, a, nil
+}
+
+// runAfterCommit runs order id in the background once tx has committed.
+func (m *Manager) runAfterCommit(tx *store.Tx, id int64, ev audit.Event) {
+	tx.AfterCommit(func() {
+		m.acme.wg.Add(1)
+		go func() {
+			defer m.acme.wg.Done()
+			m.runOrder(id, ev)
+		}()
+	})
 }
 
 // RenewACME starts a renewal of an ACME certificate with its stored parameters.
@@ -506,6 +542,9 @@ func (m *Manager) RenewACME(ctx context.Context, ev audit.Event, ref string) (*A
 	}
 	if c.Source != "acme" {
 		return nil, errf(400, "%s was not ordered through ACME", c.Name)
+	}
+	if c.Params.Enrolled {
+		return nil, errf(400, "the key of %s lives on its host: the host renews it (ceci agent)", c.Name)
 	}
 	a, err := m.acmeAccount(ctx, m.st.R, c.Params.ACMEAccount)
 	if err != nil {
@@ -519,14 +558,28 @@ func (m *Manager) RenewACME(ctx context.Context, ev audit.Event, ref string) (*A
 }
 
 func (m *Manager) startOrder(ctx context.Context, ev audit.Event, a *ACMEAccount, certName, kind string, p acmeOrderParams) (*ACMEOrder, error) {
+	return m.startOrderWith(ctx, ev, a, certName, kind, p, nil)
+}
+
+// startOrderWith records an order and runs it. An order with KeyOnHost and
+// no CSR yet is only recorded (status awaiting_csr) until the host sends one.
+func (m *Manager) startOrderWith(ctx context.Context, ev audit.Event, a *ACMEAccount, certName, kind string, p acmeOrderParams,
+	csr []byte) (*ACMEOrder, error) {
 	pj, _ := json.Marshal(p)
+	status := "pending"
+	if p.KeyOnHost && csr == nil {
+		status = "awaiting_csr"
+	}
 	var id int64
 	err := m.st.Tx(ctx, func(tx *store.Tx) error {
-		res, err := tx.ExecContext(ctx, `INSERT INTO acme_orders(cert_name, account_id, kind, status, params, created_by, created_at)
-			VALUES(?,?,?,'pending',?,?,?)`, certName, a.ID, kind, string(pj), ev.ActorName, store.Now())
+		if err := expireAwaitingTx(ctx, tx, certName); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO acme_orders(cert_name, account_id, kind, status, params, created_by, created_at, csr)
+			VALUES(?,?,?,?,?,?,?,?)`, certName, a.ID, kind, status, string(pj), ev.ActorName, store.Now(), csr)
 		if err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
-				return errf(409, "an order for %s is already running", certName)
+				return errf(409, "an order for %s is already running or waiting for its host's CSR", certName)
 			}
 			return err
 		}
@@ -535,17 +588,17 @@ func (m *Manager) startOrder(ctx context.Context, ev audit.Event, a *ACMEAccount
 		if kind == "test" {
 			ev.Action, ev.Resource = "acme.solver.test", "acme-solver/"+p.Solver
 		}
-		ev.Detail = merge(ev.Detail, map[string]any{"order_id": id, "account": a.Name, "names": p.Names, "profile": p.Profile})
+		d := map[string]any{"order_id": id, "account": a.Name, "names": p.Names, "profile": p.Profile}
+		if p.KeyOnHost {
+			d["key_on_host"] = true
+		}
+		ev.Detail = merge(ev.Detail, d)
 		if err := m.audit.LogTx(ctx, tx, ev); err != nil {
 			return err
 		}
-		m.acme.wg.Add(1)
-		tx.AfterCommit(func() {
-			go func() {
-				defer m.acme.wg.Done()
-				m.runOrder(id, ev)
-			}()
-		})
+		if status == "pending" {
+			m.runAfterCommit(tx, id, ev)
+		}
 		return nil
 	})
 	if err != nil {
@@ -645,8 +698,14 @@ func (m *Manager) TestACMESolver(ctx context.Context, ev audit.Event, solverName
 func TestOrderName(solver string) string { return "~test/" + solver }
 
 // FailInterruptedACMEOrders closes orders a previous run left pending.
+// First orders for a key that lives on a host go back to waiting: the admin's
+// definition stays good and the host sends a new CSR.
 func (m *Manager) FailInterruptedACMEOrders(ctx context.Context) {
-	if _, err := m.st.W.ExecContext(ctx, `UPDATE acme_orders SET status = 'invalid', finished_at = ?,
+	if _, err := m.st.W.ExecContext(ctx, `UPDATE acme_orders SET status = 'awaiting_csr', csr = NULL WHERE status = 'pending'
+		AND kind = 'order' AND json_extract(params, '$.key_on_host')`); err != nil && ctx.Err() == nil {
+		m.log.Warn("acme: reopen interrupted orders", "err", err)
+	}
+	if _, err := m.st.W.ExecContext(ctx, `UPDATE acme_orders SET status = 'invalid', finished_at = ?, csr = NULL,
 		problem = 'interrupted: CECI stopped while the order was running' WHERE status = 'pending'`, store.Now()); err != nil && ctx.Err() == nil {
 		m.log.Warn("acme: close interrupted orders", "err", err)
 	}
@@ -700,7 +759,7 @@ func (m *Manager) runOrder(id int64, ev audit.Event) {
 		problem = problem[:2000]
 	}
 	m.log.Warn("acme order failed", "order", id, "err", problem)
-	if _, uerr := m.st.W.ExecContext(context.Background(), `UPDATE acme_orders SET status = 'invalid', problem = ?, finished_at = ?
+	if _, uerr := m.st.W.ExecContext(context.Background(), `UPDATE acme_orders SET status = 'invalid', problem = ?, finished_at = ?, csr = NULL
 		WHERE id = ?`, problem, store.Now(), id); uerr != nil {
 		m.log.Error("acme: record failure", "order", id, "err", uerr)
 	}
@@ -711,7 +770,7 @@ func (m *Manager) runOrder(id int64, ev audit.Event) {
 		if o.Kind == "test" {
 			ev.Resource = "acme-solver/" + p.Solver
 		}
-		if auto && o.Kind == "renew" {
+		if (auto || p.KeyOnHost) && o.Kind == "renew" {
 			if isRateLimited(err) {
 				problem += " (the CA's rate limit: CECI backs off)"
 			}
@@ -805,11 +864,21 @@ func (m *Manager) fulfil(ctx context.Context, o *ACMEOrder, p acmeOrderParams, e
 	if order, err = cl.WaitOrder(ctx, order.URI); err != nil {
 		return err
 	}
-	key, err := pki.GenerateKey(p.KeyType)
-	if err != nil {
-		return err
+	var key crypto.Signer // nil when the key stays on the host
+	var csr []byte
+	if p.KeyOnHost {
+		if err := m.st.R.QueryRowContext(ctx, "SELECT csr FROM acme_orders WHERE id = ?", o.ID).Scan(&csr); err != nil {
+			return err
+		}
+	} else {
+		if key, err = pki.GenerateKey(p.KeyType); err != nil {
+			return err
+		}
+		if csr, err = x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: p.Names}, key); err != nil {
+			return err
+		}
 	}
-	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: p.Names}, key)
+	req, err := x509.ParseCertificateRequest(csr)
 	if err != nil {
 		return err
 	}
@@ -829,7 +898,7 @@ func (m *Manager) fulfil(ctx context.Context, o *ACMEOrder, p acmeOrderParams, e
 		return errors.New("the CA returned no certificate")
 	}
 	leaf, chain := certs[0], certs[1:]
-	if !pki.KeyMatches(leaf, key) {
+	if !bytes.Equal(leaf.RawSubjectPublicKeyInfo, req.RawSubjectPublicKeyInfo) {
 		return errors.New("the CA returned a certificate for another key")
 	}
 	have := map[string]bool{}
@@ -847,33 +916,48 @@ func (m *Manager) fulfil(ctx context.Context, o *ACMEOrder, p acmeOrderParams, e
 	status := pki.VerifyChain(leaf, chain, extra)
 	serial := pki.SerialHex(leaf.SerialNumber)
 	params := Params{SANs: p.Names, KeyType: p.KeyType, Service: p.Service, CommonName: p.Names[0],
-		ACMEAccount: a.Name, ACMEProfile: p.Profile, ACMESolver: p.Solver}
+		ACMEAccount: a.Name, ACMEProfile: p.Profile, ACMESolver: p.Solver, Enrolled: p.KeyOnHost}
 	return m.st.Tx(ctx, func(tx *store.Tx) error {
 		var certID int64
 		action := "cert.acme.issue"
-		if o.Kind == "renew" {
+		switch o.Kind {
+		case "renew":
 			action = "cert.acme.renewed"
 			c, err := m.get(ctx, tx, o.CertName)
 			if err != nil {
 				return err
 			}
 			certID = c.ID
-			if err := m.replaceLeaf(ctx, tx, c, leaf, chain, key, "set", status, false); err != nil {
+			if c.RevokedAt != nil && *c.RevokedAt >= o.CreatedAt {
+				return fmt.Errorf("%s was revoked while it was being renewed", c.Name)
+			}
+			keyMode := "set"
+			if p.KeyOnHost {
+				keyMode = "clear"
+			}
+			if err := m.replaceLeaf(ctx, tx, c, leaf, chain, key, keyMode, status, false); err != nil {
 				return err
 			}
 			ev.Detail = merge(ev.Detail, map[string]any{"old_serial": c.Serial})
-		} else {
+		case "convert":
+			action = "cert.acme.converted"
+			var err error
+			if certID, err = m.finishConvert(ctx, tx, o, p, params, leaf, chain, key, status); err != nil {
+				return err
+			}
+			ev.Detail = merge(ev.Detail, map[string]any{"old_serial": p.ConvertSerial})
+		default:
 			pid, err := servicePrincipal(ctx, tx, p.Service)
 			if err != nil {
 				return err
 			}
 			if certID, err = m.insert(ctx, tx, record{Name: o.CertName, Source: "acme", Profile: pki.ProfileOf(leaf), PrincipalID: pid,
-				Leaf: leaf, Chain: chain, Key: key, KeepKey: true, AutoRenew: p.AutoRenew, Params: params, ChainStatus: status,
+				Leaf: leaf, Chain: chain, Key: key, KeepKey: !p.KeyOnHost, AutoRenew: p.AutoRenew, Params: params, ChainStatus: status,
 				Notes: p.Notes, CreatedBy: o.CreatedBy}); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE acme_orders SET status = 'valid', serial = ?, finished_at = ? WHERE id = ?",
+		if _, err := tx.ExecContext(ctx, "UPDATE acme_orders SET status = 'valid', serial = ?, finished_at = ?, csr = NULL WHERE id = ?",
 			serial, store.Now(), o.ID); err != nil {
 			return err
 		}
@@ -883,7 +967,7 @@ func (m *Manager) fulfil(ctx context.Context, o *ACMEOrder, p acmeOrderParams, e
 		if err := m.audit.LogTx(ctx, tx, ev); err != nil {
 			return err
 		}
-		if o.Kind == "renew" {
+		if o.Kind != "order" {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM acme_renewals WHERE cert_id = ?", certID); err != nil {
 				return err
 			}

@@ -448,6 +448,10 @@ func (d *doctor) checkACME(ctx context.Context, cm *certs.Manager) {
 	if len(h.Manual) > 0 {
 		d.info("ACME renewals", "auto-renew is off for "+short(h.Manual))
 	}
+	if len(h.HostLate) > 0 {
+		d.warn("ACME renewals", "due for more than a day, waiting for their host: "+short(h.HostLate),
+			"check that `ceci agent` runs on the host and has the certificate with acme: true")
+	}
 }
 
 // checkTokens: POST /v1/auth/token needs public_url as the token issuer

@@ -239,7 +239,8 @@ func (s *Server) handleRevokeCert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Reason string `json:"reason"`
+		Reason    string `json:"reason"`
+		LocalOnly bool   `json:"local_only"` // ACME: do not ask the CA (it is gone for good)
 	}
 	if err := decode(r, &body); err != nil {
 		s.fail(w, r, err)
@@ -248,7 +249,7 @@ func (s *Server) handleRevokeCert(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(body.Reason) == "" {
 		body.Reason = "unspecified"
 	}
-	out, err := s.certs.Revoke(r.Context(), s.ev(r, "", "", ""), c.Name, body.Reason)
+	out, err := s.certs.RevokeWith(r.Context(), s.ev(r, "", "", ""), c.Name, body.Reason, body.LocalOnly)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -265,7 +266,7 @@ func (s *Server) handleDeleteCert(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "add ?confirm="+c.Name+" to delete this certificate")
 		return
 	}
-	if err := s.certs.Delete(r.Context(), s.ev(r, "", "", ""), c.Name); err != nil {
+	if err := s.certs.DeleteWith(r.Context(), s.ev(r, "", "", ""), c.Name, r.URL.Query().Get("local_only") == "true"); err != nil {
 		s.fail(w, r, err)
 		return
 	}
