@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Phases 1 and 2 built**. Section 10 decided as recommended (section 11); phase 3 to come. |
+| Status | **Phases 1, 2 and 3a built**. Section 10 decided as recommended (section 11); phase 3b (CECI's own HTTPS, web screens, operations guide) to come. |
 | Follows | DESIGN.md §1 non-goals ("ACME *client* for public certs is a later option"), §5.4 certificates, §11 roadmap "Later" |
 | Scope | CECI orders, renews and delivers certificates from a public (or private) ACME CA such as Let's Encrypt. CECI does **not** become an ACME server. |
 
@@ -312,6 +312,40 @@ and ordering for anyone with `admin` on the certificate while owners manage acco
 - **Not done**: a run against Let's Encrypt staging. It needs a public DNS name and an RFC 2136 or hook-capable
   DNS zone (or port 80 reachable from the internet), which the build environment does not have. The dry run
   endpoint is the way to do it on a real install.
+
+### Phase 3a (built)
+
+Phase 3 is split in two. 3a is the server side and the agent; 3b is `tls.acme`, the web screens and the guide.
+
+- Migration 0019: `acme_orders` gains kind `convert`, status `awaiting_csr` and `csr` (the host's CSR, kept only
+  while the order runs).
+- **Revoke at the CA.** `POST /v1/certs/{name}/revoke` and `DELETE /v1/certs/{name}` revoke an `acme` certificate at
+  its CA first, with the account key. If the CA refuses or cannot be reached the answer is 502 and nothing changes
+  here; `local_only: true` (`?local_only=true` on delete) skips the CA, for one that is gone for good. An expired
+  certificate is not sent. Audited as `cert.acme.revoke` (or `cert.delete`) with what the CA did.
+  **Deviation from 4.4:** a reason that is no RFC 5280 reason is sent as `unspecified`, not `superseded`, because
+  CECI does not know that it was superseded. A deleted certificate is sent as `cessationOfOperation`.
+- **Convert** (`POST /v1/certs/{name}/convert-acme {account, solver, profile, key_type, auto_renew}`, `admin` on the
+  certificate): orders the DNS names of an `imported` certificate with a new key and replaces it in the same row, so
+  bindings, service and notes stay. Certificates with IP, e-mail or URI names are refused. Until the order succeeds
+  the imported certificate is untouched; if it is replaced meanwhile the order fails. Auto-renew is on unless the
+  request turns it off. Audited as `cert.acme.convert` and `cert.acme.converted`.
+- **The key stays on the host.** An admin orders with `key_on_host: true` and a `service`; the order waits
+  (`awaiting_csr`, 7 days at most, `DELETE /v1/acme/orders/{id}` withdraws it) until the service's host sends a CSR.
+  - `GET /v1/agent/acme/{name}` tells the host the names, whether a CSR is due, the state of the last order and the
+    current certificate. `POST /v1/agent/acme/{name} {csr}` starts the order. Both need the host's client certificate
+    (mTLS) and only work for the service the certificate belongs to. The CSR must have exactly the names the admin
+    set. **Deviation from the plan:** the host reads this one resource instead of polling an order by id.
+  - `ceci agent`: a certificate with `acme: true` in `agent.yaml`. The new key waits in `.key.pending.pem` (0600) next
+    to the live files and replaces them only together with its certificate, so a restart or a slow CA loses nothing.
+  - The server keeps the ARI schedule but never orders for such a certificate. Failures back off and notify as in
+    phase 2, and a CSR during the backoff is refused (429). A certificate that is not due can be replaced once in
+    24 hours (a host that lost its key), so two hosts that share one certificate cannot run into the CA's rate limit.
+  - If CECI stops during a first order, the order goes back to `awaiting_csr`.
+  - Doctor warns when such a certificate has been due for more than a day (**deviation:** it does not name the host).
+- **Tests**: the fake CA gained revocation; tests cover the reasons, refusals and `local_only`, conversion with a
+  binding and a failed one, and the agent end to end (first order, renewal, backoff, lost key, foreign service, wrong
+  names, revoked). `TestACMEPebble` also revokes at Pebble.
 
 ## Sources
 

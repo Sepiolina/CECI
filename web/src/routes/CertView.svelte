@@ -241,7 +241,7 @@
             </div>
             <div class="right col" style="gap:6px; align-items:flex-end">
               {#if !isCA && admin}
-                {#if (c.source === 'issued' && !c.params.enrolled) || c.source === 'acme'}
+                {#if (c.source === 'issued' || c.source === 'acme') && !c.params.enrolled}
                   <label class="check small" title={c.has_key ? '' : 'Needs the private key on CECI'}>
                     <input type="checkbox" checked={c.auto_renew} disabled={!c.has_key && !c.auto_renew} onchange={(e) => patch({ auto_renew: e.currentTarget.checked }, e.currentTarget.checked ? 'Auto-renew on' : 'Auto-renew off')} /> Auto-renew
                   </label>
@@ -255,7 +255,7 @@
           <div class="life"><span class={statusClass[c.status]} style="width:{used(c) * 100}%"></span></div>
           <div class="row faint small"><span>{date(c.not_before)}</span><span class="right">{date(c.not_after)}</span></div>
           {#if c.params.enrolled}<p class="small faint" style="margin:0">The private key lives on the service host. It renews there with <code>ceci renew</code>.</p>{/if}
-          {#if c.source === 'acme'}<p class="small faint" style="margin:0">Ordered from the ACME account <code>{c.params.acme_account}</code>{c.params.acme_profile ? ` (profile ${c.params.acme_profile})` : ''}{c.params.acme_solver ? `, answered by the solver ${c.params.acme_solver}` : ', answered over http-01'}. {c.auto_renew ? 'It renews automatically inside the CA\'s renewal window (ARI) or at 2/3 of its lifetime' : 'Renew it with POST /v1/certs/' + c.name + '/renew, or turn on auto-renew'}.</p>{/if}
+          {#if c.source === 'acme'}<p class="small faint" style="margin:0">Ordered from the ACME account <code>{c.params.acme_account}</code>{c.params.acme_profile ? ` (profile ${c.params.acme_profile})` : ''}{c.params.acme_solver ? `, answered by the solver ${c.params.acme_solver}` : ', answered over http-01'}. {c.params.enrolled ? 'Its key stays on the service host, where ceci agent renews it' : c.auto_renew ? 'It renews automatically inside the CA\'s renewal window (ARI) or at 2/3 of its lifetime' : 'Renew it with POST /v1/certs/' + c.name + '/renew, or turn on auto-renew'}.</p>{/if}
           {#if c.auto_renew && c.source === 'issued'}<p class="small faint" style="margin:0"><Icon name="refresh" size={12} /> Renews automatically around {date(c.not_before + (c.not_after - c.not_before) * 2 / 3)}{c.bindings ? ' and rewrites its files' : ''}.</p>{/if}
         </div>
 

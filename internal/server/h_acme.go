@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"ceci/internal/audit"
 	"ceci/internal/auth"
 	"ceci/internal/certs"
 )
@@ -29,6 +30,8 @@ func (s *Server) acmeRoutes(r chi.Router) {
 	r.Post("/acme/solvers/{name}/test", s.handleTestACMESolver)
 	r.Post("/certs/acme", s.handleOrderACME)
 	r.Get("/certs/{cert}/acme", s.handleCertACMEOrders)
+	r.Post("/certs/{cert}/convert-acme", s.handleConvertACME)
+	r.Delete("/acme/orders/{id}", s.handleCancelACMEOrder)
 	r.Get("/acme/orders/{id}", s.handleGetACMEOrder)
 }
 
@@ -307,4 +310,100 @@ func (s *Server) handleTestACMESolver(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.orderReply(w, r, o, 200)
+}
+
+// POST /v1/certs/{cert}/convert-acme {"account": "...", "solver": "..."}[?wait=30s]
+// replaces an imported certificate with one ordered for the same names.
+func (s *Server) handleConvertACME(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) {
+		return
+	}
+	c, ok := s.loadCert(w, r, auth.PermAdmin)
+	if !ok {
+		return
+	}
+	var in certs.ACMEConvertInput
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	o, err := s.certs.ConvertToACME(r.Context(), s.ev(r, "", "", ""), c.Name, in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.orderReply(w, r, o, 200)
+}
+
+// DELETE /v1/acme/orders/{id} cancels an order that waits for a host's CSR.
+func (s *Server) handleCancelACMEOrder(w http.ResponseWriter, r *http.Request) {
+	if !s.acmeReady(w) {
+		return
+	}
+	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	o, err := s.certs.ACMEOrderByID(r.Context(), id)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if !s.authorize(w, r, auth.PermAdmin, certRes(o.CertName), "") {
+		return
+	}
+	if err := s.certs.CancelACMEOrder(r.Context(), s.ev(r, "", "", ""), id); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+// agentOnly admits a host that signed in with its client certificate.
+func (s *Server) agentOnly(w http.ResponseWriter, r *http.Request, action string) bool {
+	if !s.acmeReady(w) {
+		return false
+	}
+	if principal(r).Method == "mtls" {
+		return true
+	}
+	s.metrics.deny("permission")
+	e := s.ev(r, action, certRes(chi.URLParam(r, "cert")), "")
+	e.Outcome, e.Reason = audit.OutcomeDeny, "not an mTLS connection"
+	s.audit.Log(r.Context(), e)
+	problem(w, 403, "this needs the host's own client certificate (mTLS)")
+	return false
+}
+
+// GET /v1/agent/acme/{cert}: what a host that keeps the key of an ACME
+// certificate needs: the names for its CSR, whether one is due, the state of
+// the last order, and the current certificate.
+func (s *Server) handleAgentACMECert(w http.ResponseWriter, r *http.Request) {
+	if !s.agentOnly(w, r, "cert.acme.csr") {
+		return
+	}
+	out, err := s.certs.ACMEAgentCert(r.Context(), chi.URLParam(r, "cert"), principal(r).ID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+// POST /v1/agent/acme/{cert} {"csr": "..."}: 202, the order runs in the
+// background; the host reads GET until it is done.
+func (s *Server) handleAgentACMECSR(w http.ResponseWriter, r *http.Request) {
+	if !s.agentOnly(w, r, "cert.acme.csr") {
+		return
+	}
+	var in struct {
+		CSR string `json:"csr"`
+	}
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	o, err := s.certs.SubmitACMECSR(r.Context(), s.ev(r, "", "", ""), chi.URLParam(r, "cert"), principal(r).ID, in.CSR)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 202, map[string]any{"order": o})
 }

@@ -16,7 +16,7 @@ import (
 // CECI_PEBBLE_DIRECTORY and CECI_PEBBLE_CA are set (the Linux CI job starts
 // Pebble with PEBBLE_VA_ALWAYS_VALID=1, so names need not resolve). It covers
 // what the fake CA cannot: a real server's JWS checks, nonces, profiles, the
-// certificate chain and ARI.
+// certificate chain, ARI and revocation.
 func TestACMEPebble(t *testing.T) {
 	dir, caFile := os.Getenv("CECI_PEBBLE_DIRECTORY"), os.Getenv("CECI_PEBBLE_CA")
 	if dir == "" || caFile == "" {
@@ -57,6 +57,8 @@ func TestACMEPebble(t *testing.T) {
 	if ren["cert"].(map[string]any)["serial"] == serial {
 		t.Fatalf("renew: %v", ren)
 	}
+	// Revoked at the CA with the account key.
+	c.must(200, "POST", "/v1/certs/www/revoke", map[string]any{"reason": "superseded"})
 	c.must(204, "DELETE", "/v1/certs/www?confirm=www", nil)
 	c.must(204, "DELETE", "/v1/acme/accounts/pebble", nil)
 }
