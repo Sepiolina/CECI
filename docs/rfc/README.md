@@ -10,4 +10,4 @@ transparency rule, every binary format, OID, JWT schema and license rule CECI us
 | [006](RFC-006-MASTER-KEY-SEALING.md) | Sealing the master key to the machine (systemd-creds, DPAPI) | Built (§9 as built) |
 | [007](RFC-007-ACME-CLIENT.md) | ACME client for public certificates (Let's Encrypt and others) | Built (§11), [guide](../guides/acme.md) |
 | [M5 progress](M5-PROGRESS.md) | PR-by-PR tracker for RFC-005 §13 | Living |
-| [OID registry](OID-REGISTRY.md) | Every object identifier CECI defines | Draft, waiting for an IANA PEN (pre-releases use the placeholder) |
+| [OID registry](OID-REGISTRY.md) | Every object identifier CECI defines | Draft (IANA PEN 68178) |
