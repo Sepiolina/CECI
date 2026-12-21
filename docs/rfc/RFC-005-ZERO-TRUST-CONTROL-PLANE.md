@@ -361,8 +361,8 @@ The offline Shamir utility (section 10.3) needs no schema: it never touches the 
 One format serves two purposes: **license files** (signed by the vendor) and **release attestations** (signed
 by the CECI instance, section 7.3). Signing bytes, not a re-serialized structure, removes canonicalization from the
 trust path (the DSSE approach). The envelope is **algorithm-agile and multi-signature from day one** (locked
-decision C7): M5 ships with Ed25519 only, on the current Go toolchain and stdlib only; ML-DSA-65 is added later as a
-second signature without changing the format.
+decision C7): M5 started with Ed25519 only; ML-DSA-65 came with Go 1.27 as a second signature, without changing the
+format (section 4.7).
 
 ### 4.1 Envelope
 
@@ -380,7 +380,7 @@ A UTF-8 JSON file, extension `.cecilic` for licenses and `.ceciatt` for attestat
 }
 ```
 
-After the move to Go 1.27 the same license can carry a second entry
+Since Go 1.27 a license carries a second entry
 `{ "alg": "ML-DSA-65", "key_id": "mldsa65:<kid>", "sig": "…" }`.
 
 - `kid` = `base64url(SHA-256(raw public key))`, first 22 characters (132 bits).
@@ -404,7 +404,7 @@ parameters).
 | alg | Status | Operation | Sizes |
 |---|---|---|---|
 | `Ed25519` | **M5** | RFC 8032 pure Ed25519, stdlib `crypto/ed25519.Sign` | 32-byte public key, 64-byte signature |
-| `ML-DSA-65` | after Go 1.27 | FIPS 204 ML-DSA-65, pure (not HashML-DSA), hedged; stdlib `crypto/mldsa`; FIPS 204 context string = the envelope `context` | 1,952-byte public key, 3,309-byte signature |
+| `ML-DSA-65` | **built** (4.7) | FIPS 204 ML-DSA-65, pure (not HashML-DSA), hedged; stdlib `crypto/mldsa`; FIPS 204 context string = the envelope `context` | 1,952-byte public key, 3,309-byte signature |
 
 No separate digest is computed for signing; the schemes hash internally. The envelope's SHA-256 (of the file) is
 stored and shown as its fingerprint. Digests such as `blake3:<hex>` appear only as opaque fields inside payloads
@@ -416,12 +416,12 @@ Code: `internal/sigenv` with a small interface, so adding an algorithm is one ne
 type Signer interface {
     Alg() string            // "Ed25519", later "ML-DSA-65"
     KeyID() string          // "ed25519:<kid>"
-    Sign(pae []byte) ([]byte, error)
+    Sign(context string, pae []byte) ([]byte, error) // context: for algorithms with their own context parameter
 }
 type Verifier interface {
     Alg() string
     KeyID() string
-    Verify(pae, sig []byte) bool
+    Verify(context string, pae, sig []byte) bool
 }
 ```
 
@@ -449,7 +449,8 @@ It MUST:
    new algorithm is added).
 5. Only then decode the payload.
 
-Migration path to hybrid (no flag day):
+Migration path to hybrid, as first planned (no flag day). **Superseded on 2026-12-21 (Mai):** both keys are `required`
+from the first version with ML-DSA-65, see section 4.7.
 
 | Phase | Vendor signs with | Pinned in new builds | Old builds (Ed25519 only) |
 |---|---|---|---|
@@ -508,6 +509,36 @@ Migration path to hybrid (no flag day):
 
 `cmd/ceci-license` (in this repository, **not** shipped in release archives): `keygen`, `sign payload.json`,
 `inspect file.cecilic`, `verify --keys vendor_keys.json`. Private keys never touch a CECI server.
+
+### 4.7 ML-DSA-65 (as built)
+
+License files and release attestations are signed with Ed25519 **and** ML-DSA-65, and both must verify. A forger has to
+break both.
+
+- **Why required at once (Mai, 2026-12-21).** There was no final release and no built-in vendor key, so there were hardly
+  any older verifiers to protect. While a signature is optional, whoever breaks Ed25519 leaves the other one out.
+- **Signature.** Pure ML-DSA-65 over the same PAE bytes, hedged, with the envelope's `context` as the FIPS 204 context
+  string. An envelope grows by about 4.5 KB. Private keys are stored as their 32-byte seed.
+- **Release keys.**
+  - A new set holds one key of each algorithm, and `set_id` is the key id of its Ed25519 key. `/pki/release-keys.json`
+    marks both `required`.
+  - A set never gains a key later, because its earlier attestations would stop verifying. A set from before ML-DSA-65
+    therefore signs on with Ed25519 until an owner rotates it. `ceci doctor` says so.
+  - Rotating replaces the whole set. Withdrawing any key of a set withdraws the set.
+  - In `POST …/rotate` and the `release_keys.rotated` event, `active` is the set id, the same value as before.
+    The audit row `codesign.digest.sign` lists `key_ids` instead of one `key_id`.
+  - `pki.release_keys: ed25519` makes new sets without ML-DSA-65, for a verifier that cannot check it yet. Set it before
+    the first attestation, or rotate afterwards.
+- **Older CECI versions** refuse an attestation of a two-key set ("uses ML-DSA-65, which this build cannot verify").
+  They still verify older sets from the same file. Run on a newer database, they sign with the Ed25519 key alone,
+  and that attestation is refused everywhere.
+- **Vendor keys.** `ceci-license keygen` writes `vendor-ed25519.key`, `vendor-mldsa65.key` (both PKCS#8) and a trust file
+  that requires both. `sign` takes `--key` once per key.
+- **`ceci verify-bundle`** prints the algorithms that verified.
+- **Tests.** A golden file with both signatures (`license-v1-hybrid.cecilic`); either signature missing, swapped, changed
+  or made with another context; upgrade, rotation, concurrent rotations and withdrawal of a set. A one-off check with
+  an independent implementation (`dilithium-py`) accepted CECI's signature.
+- **Not post-quantum yet:** certificates (C6) and service JWTs, which live for minutes.
 
 ---
 
@@ -951,7 +982,7 @@ row, audit `codesign.artifact.record`. The cert must be one of the caller's own,
 
 `POST /v1/projects/{p}/signing/digests` `{name, version, digest_alg, digest, reason}`; same gate, permission and
 four-eyes policy. CECI signs a **release attestation** with the instance's `release` key set
-(`signing_keys.purpose = 'release'`; Ed25519 in M5, Ed25519 + ML-DSA-65 after Go 1.27) as a section 4 envelope with
+(`signing_keys.purpose = 'release'`; Ed25519 + ML-DSA-65, section 4.7) as a section 4 envelope with
 context `ceci-artifact-v1`:
 
 ```json
@@ -964,8 +995,8 @@ payload_type: "application/vnd.ceci.attestation+json; v=1"
 
 `receipt` is the `signed_artifacts.id`; `audit_hash` is the hash of the audit row written in the same
 transaction, so the attestation links into the tamper-evident chain. Path B is where **post-quantum** signatures
-will arrive (an ML-DSA-65 signature added to the same envelope once the project is on Go 1.27): X.509 code-signing
-certificates stay classical ECDSA because Go's `crypto/x509` cannot issue ML-DSA certificates (section 12, C6).
+are (an ML-DSA-65 signature in the same envelope, section 4.7): X.509 code-signing certificates stay classical
+ECDSA (section 12, C6).
 Release public keys are published at `/pki/release-keys.json` (with their `required`/`optional` flags) and are what
 GIGI pins.
 
@@ -1114,8 +1145,8 @@ are not added (section 12, C2).
   - An Ed25519 key is created at the first attestation.
   - `GET /pki/release-keys.json` (public) is `{format: "ceci-release-keys/v1", context: "ceci-artifact-v1", sets:
     [{set_id, state, created_at, keys: [{alg, key_id, public_key, required}]}]}`. It lists active and retiring sets.
-    A verifier uses the set whose keys signed the envelope, with every key in that set required (Ed25519 now,
-    Ed25519 + ML-DSA-65 later).
+    A verifier uses the set whose keys signed the envelope, with every key in that set required (Ed25519, since
+    section 4.7 also ML-DSA-65).
   - **Rotate** (`POST /v1/pki/release-keys/rotate`, owner, reason): a new active key. The old one stays published as
     `retiring`, so its attestations keep verifying.
   - **Withdraw** (`POST /v1/pki/release-keys/{kid}/withdraw`, owner, reason): the key leaves the file and its private
@@ -1523,8 +1554,8 @@ Each item: what conflicts, then the resolution this RFC adopts. Items marked **l
 | C3 **locked** | "EXPIRED pauses minting new JWTs/certs and enrolling agents" vs invariant 5 (no kill switch) and invariant 3 (M1–M4 compatibility). With 4–24 h certs and 10-min JWTs, pausing renewals or token refresh would stop every running workload within hours: a kill switch with a delay | After grace (`EXPIRED`), renewals and short-lived JWT minting **keep working for existing enrolled subjects**. Paused only: new fleet enrollments (and new fleet tokens), new code-signing certificates and signing operations, and enabling licensed features for new projects or principals. Visibility without outages: `lic` claim (`active`/`grace`/`expired`) in every JWT, the same state in the capabilities extension, a UI banner and `ceci_license_state`. Single-use `ceci_enr_` enrollment (M2) is never gated |
 | C4 | `feature:fleet:1000` mixes a quantity into a flag list | Flags are flags (`feature:fleet`); quantities go in `limits.max_agents` |
 | C5 **locked** | "Canonical JSON + BLAKE3 digest" vs invariant 4: BLAKE3 is not in the standard library | Sign the exact envelope/manifest bytes directly, with explicit domain separation (`context`: `ceci-license-v1`, `ceci-artifact-v1`, inside the signed PAE, section 4.2). `blake3:<hex>` digests are **opaque structured fields** inside signed payloads, `signed_artifacts` and audit details; CECI never computes BLAKE3. Fingerprints of CECI's own files use SHA-256 (matches the audit chain) |
-| C6 | "Code-signing certs … ML-DSA" implied by the PQ goal: Go's `crypto/x509` cannot create ML-DSA certificates, and Windows/OpenSSL verifiers would not accept them | X.509 signer certs stay ECDSA P-256; post-quantum protection for releases will come from an ML-DSA-65 signature in the release attestation envelope (path B), added with Go 1.27 (C7). Revisit when `crypto/x509` supports ML-DSA |
-| C7 **locked** | ML-DSA source: `go.mod` is `go 1.26.0`; stdlib `crypto/mldsa` exists from Go 1.27 ([pkg.go.dev](https://pkg.go.dev/crypto/mldsa@go1.27.0)); the brief names `circl` | **No circl; stdlib only; do not wait for Go 1.27.** The envelope is algorithm-agile and multi-signature from day one (`signatures: [{alg, key_id, sig}]` behind `Signer`/`Verifier`, section 4). M5 ships on the current Go with `crypto/ed25519` only. ML-DSA-65 via `crypto/mldsa` is a backward-compatible addition later: first `optional`, then `required` (section 4.3 migration table) |
+| C6 | "Code-signing certs … ML-DSA" implied by the PQ goal: Go's `crypto/x509` cannot create ML-DSA certificates, and Windows/OpenSSL verifiers would not accept them | X.509 signer certs stay ECDSA P-256; post-quantum protection for releases will come from an ML-DSA-65 signature in the release attestation envelope (path B), added with Go 1.27 (C7). Revisit when `crypto/x509` supports ML-DSA. **2026-12-21:** Go 1.27 does; signer certificates stay ECDSA until common verifiers accept ML-DSA |
+| C7 **locked** | ML-DSA source: `go.mod` is `go 1.26.0`; stdlib `crypto/mldsa` exists from Go 1.27 ([pkg.go.dev](https://pkg.go.dev/crypto/mldsa@go1.27.0)); the brief names `circl` | **No circl; stdlib only; do not wait for Go 1.27.** The envelope is algorithm-agile and multi-signature from day one (`signatures: [{alg, key_id, sig}]` behind `Signer`/`Verifier`, section 4). M5 ships on the current Go with `crypto/ed25519` only. ML-DSA-65 via `crypto/mldsa` is a backward-compatible addition later: first `optional`, then `required` (section 4.3 migration table). **Amended 2026-12-21 (Mai):** built with Go 1.27, `required` at once (section 4.7) |
 | C8 | The repository is MIT-licensed: anyone can rebuild without the check | State it openly: licensing is a transparent, contractual control for official builds, not DRM. Community builds run `UNLICENSED` with every M1–M4 and platform M5 feature (section 5.5) |
 | C9 **locked** | "1.3.6.1.4.1.[YOUR_PEN_OR_TEMP_OID]": there is no temporary PEN, and borrowing someone else's arc is squatting. The registration-free UUID arc `2.25.<uuid>` was tried and **does not work**: Go's `x509.ParseCertificate` rejects certificates whose extension OID has a 128-bit component (`malformed extension OID field`) | Mai registers an IANA PEN. Until it is assigned, every OID lives in **one file, `internal/pki/oids.go`**, under the RFC 5612 documentation PEN `1.3.6.1.4.1.32473` as a compile-time placeholder for PRs 1–5. A release guard refuses to build or tag a release while the placeholder is set, and the assigned PEN is swapped in before PR 6. A unit test checks that every sub-identifier fits in `int32` and that a test certificate using every OID round-trips through `x509.ParseCertificate`. **Amended 2026-12-12 (Mai):** PR 6 may start on the placeholder. The release guard blocks only final tags (`v1.2.0`). Pre-release tags (`v1.2.0-rc1`) build with `-tags prerelease` and may ship the placeholder. Certificates they issue carrying CECI OIDs must be reissued after the swap. **Done 2026-12-21:** the PEN is 68178 |
 | C10 **locked** | Existing bug: `/pki/crl.pem` is signed by the **current** intermediate but lists serials issued by **previous** intermediates; RFC 5280 verifiers ignore those entries | Per-issuer CRLs (section 7.4), `issuer_fp` on `cert_serials`, scoped to PR 4. CECI's own deny-list is unaffected |

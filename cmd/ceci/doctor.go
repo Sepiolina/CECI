@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -20,11 +21,13 @@ import (
 	"golang.org/x/term"
 
 	"ceci/internal/app"
+	"ceci/internal/attest"
 	"ceci/internal/backup"
 	"ceci/internal/certs"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
 	"ceci/internal/pki"
+	"ceci/internal/sigenv"
 	"ceci/internal/store"
 )
 
@@ -399,6 +402,7 @@ func (d *doctor) checkDatabase(ctx context.Context, cfg *config.Config) {
 		d.ok("Code signing", fmt.Sprintf("%s can sign; CA at /pki/codesign-ca.pem, valid until %s", plural(signing, "project"),
 			time.UnixMilli(cs.NotAfter).Format("2006-01-02")))
 	}
+	d.checkReleaseKeys(ctx, cfg, a)
 	list, err := cm.List(ctx, certs.ListFilter{})
 	if err != nil {
 		d.fail("Certificates", err.Error(), "")
@@ -459,6 +463,33 @@ func (d *doctor) checkACME(ctx context.Context, cm *certs.Manager) {
 	if len(h.HostLate) > 0 {
 		d.warn("ACME renewals", "due for more than a day, waiting for their host: "+short(h.HostLate),
 			"check that `ceci agent` runs on the host and has the certificate with acme: true")
+	}
+}
+
+// checkReleaseKeys: which algorithms sign release attestations. A key set
+// from before ML-DSA-65 stays in use until an owner rotates it.
+func (d *doctor) checkReleaseKeys(ctx context.Context, cfg *config.Config, a *app.App) {
+	keys, err := attest.New(a.Store, a.Keyring, a.Audit).List(ctx)
+	if err != nil {
+		d.fail("Release keys", err.Error(), "")
+		return
+	}
+	var algs []string
+	for _, k := range keys {
+		if k.State == attest.StateActive {
+			algs = append(algs, k.Alg)
+		}
+	}
+	slices.Sort(algs)
+	switch {
+	case len(algs) == 0: // made with the first attestation
+	case slices.Contains(algs, sigenv.AlgMLDSA65):
+		d.ok("Release keys", strings.Join(algs, " and ")+", published at /pki/release-keys.json")
+	case cfg.PKI.ReleaseKeys == "ed25519":
+		d.info("Release keys", "Ed25519 only, as pki.release_keys says (not post-quantum)")
+	default:
+		d.info("Release keys", "Ed25519 only, from before ML-DSA-65. Once your verifiers can check ML-DSA-65, an owner rotates them: "+
+			"POST /v1/pki/release-keys/rotate; then give verifiers the new /pki/release-keys.json")
 	}
 }
 

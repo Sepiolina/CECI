@@ -414,7 +414,7 @@ GET    /v1/projects/{p}/signing/requests[?status=pending|issued|rejected|cancell
 POST   /v1/projects/{p}/signing/requests/{id}/{approve|reject|cancel}   # approve/reject: another user with sign; cancel: the requester
 GET    /pki/release-keys.json                # public; CECI's release keys (what verifiers pin)
 GET    /v1/pki/release-keys                  # owner; every release key with its state
-POST   /v1/pki/release-keys/rotate | /{kid}/withdraw   # owner, {reason}; rotated keys stay published, withdrawn ones do not
+POST   /v1/pki/release-keys/rotate | /{kid}/withdraw   # owner, {reason}; acts on the whole key set; rotated sets stay published, withdrawn ones do not
 GET    /v1/trust/events                     # SSE: revocations, CRL/CA/license changes, jwks.rotated; Last-Event-ID replay (read on trust)
 POST   /v1/agent/heartbeat                  # mTLS only; {agent_version, os, arch, hostname, uptime_s, check_every_s}; buffered, flushed every 60 s (RFC-005 9.5)
 GET    /v1/projects/{p}/hosts               # ?q=&ip=&serial=&expires_before=&seen_before=&state=active|revoked|expired|stale&sort=hostname|not_after|last_seen&cursor=&limit= (read on proj/<p>/hosts)
@@ -480,7 +480,8 @@ The threat is a future quantum computer. Shor's algorithm breaks RSA and ellipti
 | Passwords | argon2id | Safe (memory-hard, symmetric) |
 | Tokens and sessions | 256-bit random secrets, stored as SHA-256 | Safe (preimage resistance stays about 128-bit) |
 | Audit hash chain | SHA-256 | Collision search about 2^85 with quantum algorithms; acceptable for tamper evidence |
-| Certificates from the internal CA | ECDSA and RSA signatures | **Classical.** Forging a signature needs a quantum computer at the time of the attack, not later, so recorded traffic stays safe. ML-DSA certificates (FIPS 204) will follow once Go's `crypto/x509` and TLS clients accept them. |
+| Certificates from the internal CA | ECDSA and RSA signatures | **Classical.** Forging a signature needs a quantum computer at the time of the attack, not later, so recorded traffic stays safe. ML-DSA certificates (FIPS 204) will follow once common TLS clients accept them (Go 1.27 does). |
+| License files and release attestations | Two signatures, Ed25519 and ML-DSA-65 (FIPS 204); both must verify | Safe. Release keys from before ML-DSA-65 sign with Ed25519 only until an owner rotates them (`ceci doctor` says so) |
 
 `ceci doctor` prints a **Post-quantum** line and an **Encryption** line. `/v1/info` reports the same under `crypto`.
 
@@ -672,6 +673,7 @@ pki:
   default_ttl: 90d
   server_ttl: 90d
   crl_distribution_points: true  # new leaves name their CRL under public_url (only when public_url is set)
+  release_keys: hybrid           # new release keys: Ed25519 + ML-DSA-65; or ed25519, for verifiers without ML-DSA-65
 
 inject:
   allowed_dirs: [/var/lib/ceci/out]

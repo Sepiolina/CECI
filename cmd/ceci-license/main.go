@@ -1,15 +1,17 @@
 // Command ceci-license is the vendor-side tool for CECI license files
 // (RFC-005 §4.6). It is not part of the ceci binary and not shipped in
-// release archives. Private keys stay on the machine that runs it.
+// release archives. Private keys stay on the machine that runs it. Licenses
+// are signed with two keys, Ed25519 and ML-DSA-65 (post-quantum).
 //
 //	ceci-license keygen --out DIR
-//	ceci-license sign --key FILE [--context C] [--type T] [--out FILE] PAYLOAD.json
+//	ceci-license sign --key FILE [--key FILE] [--context C] [--type T] [--out FILE] PAYLOAD.json
 //	ceci-license inspect FILE
 //	ceci-license verify --keys TRUST.json [--context C] [--type T] FILE
 package main
 
 import (
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
@@ -29,7 +31,7 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
 const usage = `usage:
   ceci-license keygen --out DIR
-  ceci-license sign --key FILE [--context ceci-license-v1] [--type TYPE] [--out FILE] PAYLOAD.json
+  ceci-license sign --key FILE [--key FILE] [--context ceci-license-v1] [--type TYPE] [--out FILE] PAYLOAD.json
   ceci-license inspect FILE            (shows an envelope WITHOUT verifying it)
   ceci-license verify --keys TRUST.json [--context ceci-license-v1] [--type TYPE] FILE
 `
@@ -71,12 +73,14 @@ func newFlags(name string) *flag.FlagSet {
 
 const (
 	keyFile   = "vendor-ed25519.key"
+	pqKeyFile = "vendor-mldsa65.key"
 	trustFile = "vendor-keys.json"
 )
 
+// keygen makes one key per algorithm and a trust file that requires both.
 func keygen(args []string, stdout io.Writer) error {
 	fs := newFlags("keygen")
-	out := fs.String("out", "", "folder for the new key pair")
+	out := fs.String("out", "", "folder for the new keys")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -86,29 +90,56 @@ func keygen(args []string, stdout io.Writer) error {
 	if err := os.MkdirAll(*out, 0o700); err != nil {
 		return err
 	}
+	keyPath, pqPath, trustPath := filepath.Join(*out, keyFile), filepath.Join(*out, pqKeyFile), filepath.Join(*out, trustFile)
+	for _, p := range []string{keyPath, pqPath, trustPath} { // all or nothing: never half of a new pair
+		if _, err := os.Lstat(p); err == nil {
+			return fmt.Errorf("%s already exists; refusing to overwrite it", p)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return err
 	}
-	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	pq, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		return err
 	}
-	keyPath := filepath.Join(*out, keyFile)
-	if err := writeNew(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+	s, err := sigenv.NewEd25519Signer(priv)
+	if err != nil {
 		return err
 	}
-	s, _ := sigenv.NewEd25519Signer(priv)
-	tf := sigenv.TrustFile{Format: sigenv.TrustFormat, Context: sigenv.ContextLicense, Keys: []sigenv.TrustFileKey{{
-		Alg: sigenv.AlgEd25519, KeyID: s.KeyID(), PublicKey: base64.RawURLEncoding.EncodeToString(pub), Required: true}}}
+	pqs, err := sigenv.NewMLDSA65Signer(pq)
+	if err != nil {
+		return err
+	}
+	if err := writeKey(keyPath, priv); err != nil {
+		return err
+	}
+	if err := writeKey(pqPath, pq); err != nil {
+		return err
+	}
+	tf := sigenv.TrustFile{Format: sigenv.TrustFormat, Context: sigenv.ContextLicense, Keys: []sigenv.TrustFileKey{
+		{Alg: s.Alg(), KeyID: s.KeyID(), PublicKey: base64.RawURLEncoding.EncodeToString(pub), Required: true},
+		{Alg: pqs.Alg(), KeyID: pqs.KeyID(), PublicKey: base64.RawURLEncoding.EncodeToString(pqs.Public()), Required: true}}}
 	tb, _ := json.MarshalIndent(tf, "", "  ")
-	trustPath := filepath.Join(*out, trustFile)
 	if err := writeNew(trustPath, append(tb, '\n'), 0o644); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "private key: %s (keep offline; never copy it to a CECI server)\ntrust file:  %s (public; compile into official builds)\nkey id:      %s\n",
-		keyPath, trustPath, s.KeyID())
+	fmt.Fprintf(stdout, "private keys: %s\n              %s\n              (keep both offline; never copy them to a CECI server)\n"+
+		"trust file:   %s (public; compile into official builds)\nkey ids:      %s\n              %s\n"+
+		"A license needs a signature by both keys: sign --key %s --key %s\n",
+		keyPath, pqPath, trustPath, s.KeyID(), pqs.KeyID(), keyFile, pqKeyFile)
 	return nil
+}
+
+func writeKey(path string, key any) error {
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return err
+	}
+	return writeNew(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
 }
 
 // writeNew creates path, refusing to overwrite an existing file.
@@ -127,7 +158,7 @@ func writeNew(path string, data []byte, mode os.FileMode) error {
 	return f.Close()
 }
 
-func loadSigner(path string) (*sigenv.Ed25519Signer, error) {
+func loadSigner(path string) (sigenv.Signer, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -140,11 +171,17 @@ func loadSigner(path string) (*sigenv.Ed25519Signer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	priv, ok := k.(ed25519.PrivateKey)
-	if !ok {
-		return nil, fmt.Errorf("%s: not an Ed25519 key", path)
+	switch key := k.(type) {
+	case ed25519.PrivateKey:
+		return sigenv.NewEd25519Signer(key)
+	case *mldsa.PrivateKey:
+		s, err := sigenv.NewMLDSA65Signer(key)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		return s, nil
 	}
-	return sigenv.NewEd25519Signer(priv)
+	return nil, fmt.Errorf("%s: not an Ed25519 or ML-DSA-65 key", path)
 }
 
 func defaultType(context string) string {
@@ -156,15 +193,19 @@ func defaultType(context string) string {
 
 func sign(args []string, stdout io.Writer) error {
 	fs := newFlags("sign")
-	keyPath := fs.String("key", "", "private key file from keygen")
+	var keyPaths []string
+	fs.Func("key", "private key file from keygen; give both keys", func(p string) error {
+		keyPaths = append(keyPaths, p)
+		return nil
+	})
 	context := fs.String("context", sigenv.ContextLicense, "envelope context")
 	typ := fs.String("type", "", "payload type (default: the context's type)")
 	out := fs.String("out", "", "write the envelope here instead of stdout")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *keyPath == "" || fs.NArg() != 1 {
-		return errors.New("sign needs --key FILE and one payload file")
+	if len(keyPaths) == 0 || fs.NArg() != 1 {
+		return errors.New("sign needs --key FILE (once per key) and one payload file")
 	}
 	if *typ == "" {
 		*typ = defaultType(*context)
@@ -178,11 +219,15 @@ func sign(args []string, stdout io.Writer) error {
 	if !json.Valid(payload) {
 		return fmt.Errorf("%s is not valid JSON", fs.Arg(0))
 	}
-	s, err := loadSigner(*keyPath)
-	if err != nil {
-		return err
+	var signers []sigenv.Signer
+	for _, p := range keyPaths {
+		s, err := loadSigner(p)
+		if err != nil {
+			return err
+		}
+		signers = append(signers, s)
 	}
-	env, err := sigenv.Seal(*context, *typ, payload, s)
+	env, err := sigenv.Seal(*context, *typ, payload, signers...)
 	if err != nil {
 		return err
 	}

@@ -89,6 +89,7 @@ func New(d Deps) (*Server, error) {
 	}
 	s.release = attest.New(d.Store, d.Keyring, d.Audit)
 	s.release.SetTrustSink(s)
+	s.release.UseEd25519Only(s.cfg.PKI.ReleaseKeys == "ed25519")
 	s.refs = newRefIndex()
 	if err := s.buildRefIndex(context.Background()); err != nil {
 		return nil, fmt.Errorf("index config references: %w", err)

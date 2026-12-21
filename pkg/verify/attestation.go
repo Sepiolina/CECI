@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"ceci/internal/pki"
@@ -25,10 +26,10 @@ import (
 const ReleaseKeysFormat = "ceci-release-keys/v1"
 
 // ReleaseKeys is /pki/release-keys.json: CECI's release key sets. Keys
-// that sign together (Ed25519 now, Ed25519 + ML-DSA-65 later) form a set;
-// an attestation must verify against one published set. A rotated set stays
-// published ("retiring") so older attestations keep verifying; a withdrawn
-// set is removed, and its attestations stop verifying.
+// that sign together (Ed25519 and ML-DSA-65) form a set; an attestation
+// must carry a valid signature by every key of one published set. A rotated
+// set stays published ("retiring") so older attestations keep verifying; a
+// withdrawn set is removed, and its attestations stop verifying.
 type ReleaseKeys struct {
 	Format  string          `json:"format"`
 	Context string          `json:"context"`
@@ -56,6 +57,10 @@ type Attestation struct {
 	SignedAt   string            `json:"signed_at"`
 	Receipt    int64             `json:"receipt"`
 	AuditHash  string            `json:"audit_hash"`
+
+	// Algs is filled in by VerifyAttestation: the algorithms of the
+	// signatures that verified. It is not part of the payload.
+	Algs []string `json:"-"`
 }
 
 // AttestationDigest is the digest an attestation vouches for.
@@ -111,7 +116,7 @@ func VerifyAttestation(env, releaseKeys []byte, digestAlg, digest string) (*Atte
 			lastErr = err
 			continue
 		}
-		payload, err := sigenv.Open(env, sigenv.ContextArtifact, sigenv.TypeAttestation, ts)
+		payload, kids, err := sigenv.OpenVerified(env, sigenv.ContextArtifact, sigenv.TypeAttestation, ts)
 		if err != nil {
 			lastErr = err
 			continue
@@ -125,6 +130,11 @@ func VerifyAttestation(env, releaseKeys []byte, digestAlg, digest string) (*Atte
 		}
 		if digestAlg != "" && (a.Digest.Alg != digestAlg || a.Digest.Value != digest) {
 			return nil, "", fmt.Errorf("the attestation is for %s:%s, not %s:%s", a.Digest.Alg, a.Digest.Value, digestAlg, digest)
+		}
+		for _, k := range set.Keys {
+			if slices.Contains(kids, k.KeyID) {
+				a.Algs = append(a.Algs, k.Alg)
+			}
 		}
 		return &a, set.SetID, nil
 	}

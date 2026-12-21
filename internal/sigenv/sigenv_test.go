@@ -248,7 +248,7 @@ func TestRequiredAndOptionalKeys(t *testing.T) {
 func TestUnknownAlgorithmIsIgnored(t *testing.T) {
 	a := testSigner(t, 1)
 	env := reencode(t, sealed(t, a), func(e *Envelope) {
-		e.Signatures = append(e.Signatures, Signature{Alg: "ML-DSA-65", KeyID: "mldsa65:AAAAAAAAAAAAAAAAAAAAAA", Sig: "AAAA"})
+		e.Signatures = append(e.Signatures, Signature{Alg: "FUTURE-1", KeyID: "future1:AAAAAAAAAAAAAAAAAAAAAA", Sig: "AAAA"})
 	})
 	if _, err := Open(env, ContextLicense, TypeLicense, trustOf(t, ContextLicense, TrustedKey{verifierOf(t, a), true})); err != nil {
 		t.Fatalf("a signature from an algorithm this build does not know broke the envelope: %v", err)
@@ -374,7 +374,7 @@ func TestParseTrustSet(t *testing.T) {
 
 	mismatch := key(a, true)
 	mismatch.KeyID = b.KeyID()
-	futureOptional := TrustFileKey{Alg: "ML-DSA-65", KeyID: "mldsa65:x", PublicKey: "AAAA"}
+	futureOptional := TrustFileKey{Alg: "FUTURE-1", KeyID: "future1:x", PublicKey: "AAAA"}
 	futureRequired := futureOptional
 	futureRequired.Required = true
 	if _, err := ParseTrustSet(file(key(a, true), futureOptional)); err != nil {
@@ -386,6 +386,7 @@ func TestParseTrustSet(t *testing.T) {
 		"only optional":        file(key(a, false)),
 		"no keys":              file(),
 		"short public key":     file(TrustFileKey{Alg: AlgEd25519, KeyID: "ed25519:x", PublicKey: "AAAA", Required: true}),
+		"short ML-DSA key":     file(key(a, true), TrustFileKey{Alg: AlgMLDSA65, KeyID: "mldsa65:x", PublicKey: "AAAA", Required: true}),
 		"wrong format":         bytes.Replace(file(key(a, true)), []byte(TrustFormat), []byte("ceci-trust/v9"), 1),
 		"unknown context":      bytes.Replace(file(key(a, true)), []byte(ContextLicense), []byte("ceci-x-v1"), 1),
 		"unknown field":        bytes.Replace(file(key(a, true)), []byte(`"format"`), []byte(`"x":1,"format"`), 1),

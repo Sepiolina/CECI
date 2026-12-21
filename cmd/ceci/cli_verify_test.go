@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -54,14 +55,18 @@ func TestVerifyBundlePathB(t *testing.T) {
 	dir := t.TempDir()
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	s, _ := sigenv.NewEd25519Signer(priv)
+	pqKey, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	pq, _ := sigenv.NewMLDSA65Signer(pqKey)
 	digest := strings.Repeat("ab", 32)
 	payload, _ := attest.Payload(verify.Attestation{Project: "plant2", Name: "payroll-sync.gigipkg", Version: "3.4.1",
 		Digest: verify.AttestationDigest{Alg: "blake3-256", Value: digest}, Signer: "ceci://user/mai", ApprovedBy: "ceci://user/kenji",
 		SignedAt: "2026-12-12T00:00:00Z", Receipt: 41, AuditHash: "00"})
-	env, _ := attest.Seal(payload, s)
+	env, _ := attest.Seal(payload, s, pq)
+	oneSig, _ := attest.Seal(payload, s)
 	keys, _ := json.Marshal(verify.ReleaseKeys{Format: verify.ReleaseKeysFormat, Context: sigenv.ContextArtifact,
 		Sets: []verify.ReleaseKeySet{{SetID: s.KeyID(), State: "active", Keys: []sigenv.TrustFileKey{{Alg: sigenv.AlgEd25519,
-			KeyID: s.KeyID(), PublicKey: base64.RawURLEncoding.EncodeToString(s.Public()), Required: true}}}}})
+			KeyID: s.KeyID(), PublicKey: base64.RawURLEncoding.EncodeToString(s.Public()), Required: true},
+			{Alg: pq.Alg(), KeyID: pq.KeyID(), PublicKey: base64.RawURLEncoding.EncodeToString(pq.Public()), Required: true}}}}})
 	att := writeTemp(t, dir, "a.ceciatt", env)
 	kf := writeTemp(t, dir, "release-keys.json", keys)
 	run := func(extra ...string) error {
@@ -69,6 +74,10 @@ func TestVerifyBundlePathB(t *testing.T) {
 	}
 	if err := run(); err != nil {
 		t.Fatal(err)
+	}
+	if err := cmdVerifyBundle([]string{"--digest", "blake3-256:" + digest, "--attestation", writeTemp(t, dir, "one.ceciatt", oneSig),
+		"--release-keys", kf}); err == nil || !strings.Contains(err.Error(), "missing the required signature by mldsa65:") {
+		t.Fatalf("without the ML-DSA-65 signature: %v", err)
 	}
 	// Upper-case hex on the command line is the same digest.
 	if err := cmdVerifyBundle([]string{"--digest", "blake3-256:" + strings.ToUpper(digest), "--attestation", att, "--release-keys", kf}); err != nil {

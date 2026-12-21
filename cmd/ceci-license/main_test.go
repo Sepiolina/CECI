@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -31,21 +32,31 @@ func TestKeygenSignVerify(t *testing.T) {
 	dir := t.TempDir()
 	keys := filepath.Join(dir, "keys")
 	runOK(t, "keygen", "--out", keys)
-	keyPath := filepath.Join(keys, keyFile)
+	keyPath, pqPath := filepath.Join(keys, keyFile), filepath.Join(keys, pqKeyFile)
 	trustPath := filepath.Join(keys, trustFile)
 
 	if runtime.GOOS != "windows" { // Windows has no Unix file modes
-		st, err := os.Stat(keyPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if st.Mode().Perm() != 0o600 {
-			t.Fatalf("private key mode %v, want 0600", st.Mode().Perm())
+		for _, p := range []string{keyPath, pqPath} {
+			st, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != 0o600 {
+				t.Fatalf("%s: mode %v, want 0600", p, st.Mode().Perm())
+			}
 		}
 	}
 	// keygen never overwrites a key.
 	if msg := runFail(t, "keygen", "--out", keys); !strings.Contains(msg, "refusing to overwrite") {
 		t.Fatalf("second keygen: %s", msg)
+	}
+	// Not even when only one of its files is there, and then it writes nothing.
+	half := filepath.Join(dir, "half")
+	_ = os.MkdirAll(half, 0o700)
+	_ = os.WriteFile(filepath.Join(half, trustFile), []byte("x"), 0o644)
+	runFail(t, "keygen", "--out", half)
+	if l, _ := os.ReadDir(half); len(l) != 1 {
+		t.Fatalf("a refused keygen left %d files", len(l))
 	}
 
 	payload := filepath.Join(dir, "payload.json")
@@ -53,8 +64,18 @@ func TestKeygenSignVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	lic := filepath.Join(dir, "test.cecilic")
-	runOK(t, "sign", "--key", keyPath, "--out", lic, payload)
-	runFail(t, "sign", "--key", keyPath, "--out", lic, payload) // no overwrite
+	runOK(t, "sign", "--key", keyPath, "--key", pqPath, "--out", lic, payload)
+	runFail(t, "sign", "--key", keyPath, "--key", pqPath, "--out", lic, payload) // no overwrite
+	runFail(t, "sign", "--key", keyPath, "--key", keyPath, payload)              // the same key twice
+
+	// One signature is not enough.
+	for i, k := range []string{keyPath, pqPath} {
+		one := filepath.Join(dir, fmt.Sprintf("one-%d.cecilic", i))
+		runOK(t, "sign", "--key", k, "--out", one, payload)
+		if msg := runFail(t, "verify", "--keys", trustPath, one); !strings.Contains(msg, "missing the required signature") {
+			t.Fatalf("signed only with %s: %s", k, msg)
+		}
+	}
 
 	if out := runOK(t, "verify", "--keys", trustPath, lic); !strings.Contains(out, "LIC-CLI-1") {
 		t.Fatalf("verify output: %s", out)
