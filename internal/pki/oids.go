@@ -5,13 +5,13 @@ import "encoding/asn1"
 // Object identifiers CECI defines. docs/rfc/OID-REGISTRY.md (RFC-005) is
 // normative; this file is the only place in the code that spells them.
 //
-// The root arc is the IANA Private Enterprise Number registered for CECI.
-// Until it is assigned, PEN is the RFC 5612 documentation number 32473, a
-// placeholder (RFC-005, decision C9). Builds with the "release" tag (the
-// GoReleaser builds of final, non-pre-release tags) refuse to compile while
-// it is set; see oids_release.go. Pre-release builds may carry it.
+// The root arc is CECI's IANA Private Enterprise Number, 68178 (RFC-005,
+// decision C9). It is permanent: changing it breaks every deployed verifier.
+// Builds before it was assigned used the RFC 5612 documentation number, and
+// builds with the "release" tag still refuse to compile with that one; see
+// oids_release.go.
 const (
-	PEN            = 32473
+	PEN            = 68178
 	placeholderPEN = 32473 // RFC 5612: reserved for documentation and examples
 )
 

@@ -15,7 +15,7 @@ import (
 
 // Every sub-identifier must fit in int32: Go's asn1.ObjectIdentifier is []int
 // and other verifiers use 32-bit arcs. A UUID arc (2.25.<uuid>) fails here,
-// which is why CECI needs a PEN.
+// which is why CECI has a PEN.
 func TestOIDsFitInt32(t *testing.T) {
 	for name, oid := range RegisteredOIDs() {
 		if len(oid) <= len(oidRoot) || !slices.Equal(oid[:len(oidRoot)], oidRoot) {
@@ -25,6 +25,28 @@ func TestOIDsFitInt32(t *testing.T) {
 			if n < 0 || n > math.MaxInt32 {
 				t.Errorf("%s = %s: sub-identifier %d does not fit in int32", name, oid, n)
 			}
+		}
+	}
+}
+
+// The registry's OIDs, spelled out: they are in issued certificates, so a
+// change here breaks deployed verifiers (docs/rfc/OID-REGISTRY.md).
+func TestOIDValues(t *testing.T) {
+	want := map[string]string{
+		"id-ceci-ce-capabilities":       "1.3.6.1.4.1.68178.1.1",
+		"id-ceci-kp-artifactSigner":     "1.3.6.1.4.1.68178.2.1",
+		"id-ceci-kp-fleetAgent":         "1.3.6.1.4.1.68178.2.2",
+		"id-ceci-cp-shortLived-v1":      "1.3.6.1.4.1.68178.3.1",
+		"id-ceci-cp-codeSigning-v1":     "1.3.6.1.4.1.68178.3.2",
+		"id-ceci-cp-fleetEnrollment-v1": "1.3.6.1.4.1.68178.3.3",
+	}
+	got := RegisteredOIDs()
+	if len(got) != len(want) {
+		t.Errorf("%d registered OIDs, want %d", len(got), len(want))
+	}
+	for name, oid := range got {
+		if oid.String() != want[name] {
+			t.Errorf("%s = %s, want %q", name, oid, want[name])
 		}
 	}
 }

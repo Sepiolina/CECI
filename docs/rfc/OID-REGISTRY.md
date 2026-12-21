@@ -2,20 +2,19 @@
 
 | | |
 |---|---|
-| Status | **Draft**, allocated by [RFC-005](RFC-005-ZERO-TRUST-CONTROL-PLANE.md). Root arc: placeholder RFC 5612 PEN 32473 until the IANA PEN is assigned. Becomes frozen when the first release that emits any of these OIDs is tagged. |
+| Status | **Draft**, allocated by [RFC-005](RFC-005-ZERO-TRUST-CONTROL-PLANE.md). Root arc: IANA PEN 68178. Becomes frozen when the first release that emits any of these OIDs is tagged. |
 | Rule | An OID listed here is never reused for another meaning, even after it is deprecated. Changes to a structure get a new version number inside the structure, not a new OID, unless the change is incompatible. |
 
 ## 1. Root arc
 
 ```
-id-ceci  OBJECT IDENTIFIER ::= { iso(1) org(3) dod(6) internet(1) private(4) enterprise(1) PEN }
-         -- PEN: an IANA Private Enterprise Number registered for CECI (pending; see below)
+id-ceci  OBJECT IDENTIFIER ::= { iso(1) org(3) dod(6) internet(1) private(4) enterprise(1) 68178 }
+         -- 68178: CECI's IANA Private Enterprise Number
 ```
 
-**Status: waiting for an IANA Private Enterprise Number.** Registration is free
-(<https://www.iana.org/assignments/enterprise-numbers/>) and must be done by the project owner. Nothing in
-`id-ceci` may appear in a *final* release until the number is filled in here. Development and pre-release builds
-use the placeholder below (amended 2026-12-12).
+**Status: assigned.** CECI's IANA Private Enterprise Number is **68178**
+([registry](https://www.iana.org/assignments/enterprise-numbers/?page=682)), set 2026-12-21, so `id-ceci` is
+`1.3.6.1.4.1.68178`. The number is permanent.
 
 Alternatives that were checked and rejected:
 
@@ -24,17 +23,24 @@ Alternatives that were checked and rejected:
 | Someone else's PEN, or a made-up "temporary" `1.3.6.1.4.1.x` | Squatting: the arc belongs to another organization and a later change of OID breaks every deployed verifier |
 | UUID arc `2.25.<uuid>` (ITU-T X.667, needs no registration) | **Go cannot parse it in extensions or EKUs.** Its 128-bit component does not fit `asn1.ObjectIdentifier` (`[]int`); a certificate whose extension OID is `2.25.<uuid>.1.1` fails `x509.ParseCertificate` with `x509: malformed extension OID field`, which would break CECI's own mTLS and every Go verifier such as GIGI. (Verified with Go 1.24 and an OpenSSL-made certificate; `certificatePolicies` alone does parse, because Go 1.22 added `x509.OID` for policies only.) |
 
-Until the PEN is assigned (locked decision C9), code and tests use the **RFC 5612 documentation PEN 32473**
-(`1.3.6.1.4.1.32473`, reserved by IANA for examples and documentation) as a compile-time placeholder. Rules:
+Rules (locked decision C9):
 
-- Every OID is defined once, in `internal/pki/oids.go`; nothing else spells an OID.
-- A unit test checks that every sub-identifier fits in `int32` and that a test certificate carrying every extension,
-  EKU and policy OID round-trips through `x509.ParseCertificate`.
+- Every OID is defined once, in `internal/pki/oids.go`; besides its test, no other code spells an OID.
+- Unit tests check the exact value of every OID, that every sub-identifier fits in `int32`, and that a test
+  certificate carrying every extension, EKU and policy OID round-trips through `x509.ParseCertificate`.
 - A release guard (`internal/pki/oids_release.go`, compiled with `-tags release` in the release workflow and in
-  GoReleaser) fails while the root arc is still `1.3.6.1.4.1.32473`, so no final release can ship with the
-  placeholder. Pre-release tags (`v1.2.0-rc1`) build without that tag and may carry it (Mai, 2026-12-12), so PR 6,
-  the first PR that puts these OIDs into real certificates, can be built and tried before the number arrives.
-  Certificates issued with the placeholder must be reissued after the swap.
+  GoReleaser) fails if the root arc is ever the RFC 5612 documentation arc `1.3.6.1.4.1.32473` again.
+
+**Certificates from earlier pre-release builds.** Until 2026-12-21, development and pre-release builds used the
+documentation PEN 32473 as a placeholder. Current builds do not recognize those OIDs, and there is no compatibility
+fallback. After upgrading the server and the agents:
+
+- Short-lived client certificates pick up the real OIDs at their next renewal. Until then their capabilities read as
+  absent.
+- Replace the code-signing CA, if there is one: `ceci ca rotate-codesign`. Its own EKU and policy carry the
+  placeholder.
+- Request new signer certificates and sign again anything signed with an old one: `ceci verify-bundle` rejects the
+  old signer certificates (`EKU or policy missing`).
 
 Throughout this document `id-ceci` stands for the root arc above.
 
@@ -55,8 +61,8 @@ Throughout this document `id-ceci` stands for the root arc above.
 | `id-ceci.5` | `id-ceci-alg` | arc: algorithm identifiers | reserved (CECI uses NIST/IETF OIDs; none defined) | — |
 | `id-ceci.99` | `id-ceci-test` | arc: tests and experiments | allocated | MUST NOT appear in certificates issued by a production CECI |
 
-Dotted examples with the placeholder PEN: `id-ceci-ce-capabilities` = `1.3.6.1.4.1.32473.1.1`;
-`id-ceci-kp-artifactSigner` = `1.3.6.1.4.1.32473.2.1`.
+Dotted examples: `id-ceci-ce-capabilities` = `1.3.6.1.4.1.68178.1.1`;
+`id-ceci-kp-artifactSigner` = `1.3.6.1.4.1.68178.2.1`.
 
 ## 3. `id-ceci-ce-capabilities`
 
@@ -64,7 +70,7 @@ Dotted examples with the placeholder PEN: `id-ceci-ce-capabilities` = `1.3.6.1.4
 CECI-Capabilities-2026
 DEFINITIONS EXPLICIT TAGS ::= BEGIN
 
-id-ceci OBJECT IDENTIFIER ::= { 1 3 6 1 4 1 PEN }  -- PEN to be filled in, see section 1
+id-ceci OBJECT IDENTIFIER ::= { 1 3 6 1 4 1 68178 }
 id-ceci-ce-capabilities OBJECT IDENTIFIER ::= { id-ceci 1 1 }
 
 CeciCapabilities ::= SEQUENCE {
