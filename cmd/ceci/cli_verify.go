@@ -70,8 +70,8 @@ func verifyPathB(cf clientFlags, online, attFile, keysFile, alg, digest string) 
 	if err != nil {
 		return fmt.Errorf("NOT VERIFIED: %w", err)
 	}
-	fmt.Printf("verified: %s %s (project %s) %s:%s\n  signed by CECI release key set %s at %s for %s", a.Name, a.Version,
-		a.Project, a.Digest.Alg, a.Digest.Value, set, a.SignedAt, a.Signer)
+	fmt.Printf("verified: %s %s (project %s) %s:%s\n  signed by CECI release key set %s (%s) at %s for %s", a.Name, a.Version,
+		a.Project, a.Digest.Alg, a.Digest.Value, set, strings.Join(a.Algs, " and "), a.SignedAt, a.Signer)
 	if a.ApprovedBy != "" {
 		fmt.Printf(", approved by %s", a.ApprovedBy)
 	}

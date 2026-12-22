@@ -47,11 +47,11 @@ func (a Actor) uri() (string, error) { return signerURI(a.Kind, a.Name) }
 // SetReleaseKeys gives the manager CECI's release keys (path B).
 func (m *Manager) SetReleaseKeys(k *attest.Keys) { m.release = k }
 
-func (m *Manager) releaseSigner(ctx context.Context) (sigenv.Signer, error) {
+func (m *Manager) releaseSigners(ctx context.Context) ([]sigenv.Signer, error) {
 	if m.release == nil {
 		return nil, errf(503, "release keys are not available on this server")
 	}
-	return m.release.Signer(ctx)
+	return m.release.Signers(ctx)
 }
 
 type certRequest struct {
@@ -276,11 +276,11 @@ func (m *Manager) ApproveRequest(ctx context.Context, ev audit.Event, in DecideI
 	}
 	// Work that opens its own transaction happens first (one writer).
 	var ca *pki.CA
-	var rs sigenv.Signer
+	var rs []sigenv.Signer
 	if r.Kind == kindCert {
 		ca, err = m.ensureCodesign(ctx)
 	} else {
-		rs, err = m.releaseSigner(ctx)
+		rs, err = m.releaseSigners(ctx)
 	}
 	if err != nil {
 		return nil, err
@@ -476,7 +476,7 @@ func (m *Manager) SignDigest(ctx context.Context, ev audit.Event, in DigestInput
 		}
 		return &DigestResult{Request: req}, nil
 	}
-	rs, err := m.releaseSigner(ctx)
+	rs, err := m.releaseSigners(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -507,7 +507,7 @@ func (m *Manager) SignDigest(ctx context.Context, ev audit.Event, in DigestInput
 
 // signDigestTx records the receipt, writes the audit row and signs the
 // attestation that names both (RFC-005 section 7.3), all in tx.
-func (m *Manager) signDigestTx(ctx context.Context, tx *store.Tx, ev audit.Event, rs sigenv.Signer, pid int64, project string,
+func (m *Manager) signDigestTx(ctx context.Context, tx *store.Tx, ev audit.Event, rs []sigenv.Signer, pid int64, project string,
 	who Actor, d digestRequest, approvedBy, requestID string) (*Artifact, json.RawMessage, error) {
 	sub, err := who.uri()
 	if err != nil {
@@ -521,9 +521,13 @@ func (m *Manager) signDigestTx(ctx context.Context, tx *store.Tx, ev audit.Event
 		return nil, nil, err
 	}
 	id, _ := res.LastInsertId()
+	keyIDs := make([]string, len(rs))
+	for i, s := range rs {
+		keyIDs[i] = s.KeyID()
+	}
 	ev.Action, ev.Resource = "codesign.digest.sign", "proj/"+project+"/signing"
 	detail := map[string]any{"receipt": id, "name": d.Name, "version": d.Version, "digest": d.DigestAlg + ":" + d.Digest,
-		"signer": sub, "key_id": rs.KeyID()}
+		"signer": sub, "key_ids": keyIDs}
 	if approvedBy != "" {
 		detail["approved_by"], detail["request"] = approvedBy, requestID
 	}
@@ -538,7 +542,7 @@ func (m *Manager) signDigestTx(ctx context.Context, tx *store.Tx, ev audit.Event
 	if err != nil {
 		return nil, nil, err
 	}
-	env, err := attest.Seal(payload, rs)
+	env, err := attest.Seal(payload, rs...)
 	if err != nil {
 		return nil, nil, err
 	}

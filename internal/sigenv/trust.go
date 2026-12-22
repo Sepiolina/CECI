@@ -63,6 +63,12 @@ type TrustFileKey struct {
 	Required  bool   `json:"required"`
 }
 
+// verifiers are the algorithms this build can verify, by their name in files.
+var verifiers = map[string]func(pub []byte) (Verifier, error){
+	AlgEd25519: func(pub []byte) (Verifier, error) { return NewEd25519Verifier(pub) },
+	AlgMLDSA65: func(pub []byte) (Verifier, error) { return NewMLDSA65Verifier(pub) },
+}
+
 // ParseTrustSet reads a trust file. Each key_id is recomputed from its public
 // key and must match. A required key of an algorithm this build does not
 // support is an error (it could never be satisfied); such an optional key
@@ -83,23 +89,20 @@ func ParseTrustSet(b []byte) (TrustSet, error) {
 	}
 	ts := TrustSet{Context: f.Context}
 	for _, k := range f.Keys {
-		var v Verifier
-		switch k.Alg {
-		case AlgEd25519:
-			pub, err := b64(k.PublicKey)
-			if err != nil {
-				return TrustSet{}, fmt.Errorf("trust file: key %s: public key is not base64url", k.KeyID)
-			}
-			ev, err := NewEd25519Verifier(pub)
-			if err != nil {
-				return TrustSet{}, fmt.Errorf("trust file: key %s: %w", k.KeyID, err)
-			}
-			v = ev
-		default:
+		newVerifier := verifiers[k.Alg]
+		if newVerifier == nil {
 			if k.Required {
 				return TrustSet{}, fmt.Errorf("trust file: required key %s uses %q, which this build cannot verify", k.KeyID, k.Alg)
 			}
 			continue
+		}
+		pub, err := b64(k.PublicKey)
+		if err != nil {
+			return TrustSet{}, fmt.Errorf("trust file: key %s: public key is not base64url", k.KeyID)
+		}
+		v, err := newVerifier(pub)
+		if err != nil {
+			return TrustSet{}, fmt.Errorf("trust file: key %s: %w", k.KeyID, err)
 		}
 		if v.KeyID() != k.KeyID {
 			return TrustSet{}, fmt.Errorf("trust file: key_id %s does not match its public key (%s)", k.KeyID, v.KeyID())

@@ -34,7 +34,11 @@ func (s *Ed25519Signer) KeyID() string { return s.id }
 func (s *Ed25519Signer) Public() ed25519.PublicKey {
 	return s.key.Public().(ed25519.PublicKey)
 }
-func (s *Ed25519Signer) Sign(pae []byte) ([]byte, error) { return ed25519.Sign(s.key, pae), nil }
+
+// Sign ignores context: Ed25519 has no context parameter, and the PAE names it.
+func (s *Ed25519Signer) Sign(_ string, pae []byte) ([]byte, error) {
+	return ed25519.Sign(s.key, pae), nil
+}
 
 // Ed25519Verifier checks Ed25519 signatures. crypto/ed25519 rejects
 // non-canonical S values, so signatures are not malleable.
@@ -54,6 +58,6 @@ func NewEd25519Verifier(pub []byte) (*Ed25519Verifier, error) {
 
 func (v *Ed25519Verifier) Alg() string   { return AlgEd25519 }
 func (v *Ed25519Verifier) KeyID() string { return v.id }
-func (v *Ed25519Verifier) Verify(pae, sig []byte) bool {
+func (v *Ed25519Verifier) Verify(_ string, pae, sig []byte) bool {
 	return len(sig) == ed25519.SignatureSize && ed25519.Verify(v.key, pae, sig)
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"ceci/internal/attest"
 	"ceci/internal/pki"
 	"ceci/internal/sigenv"
+	"ceci/internal/store"
 	"ceci/internal/trust"
 	"ceci/pkg/verify"
 )
@@ -344,16 +346,16 @@ func TestReleaseAttestations(t *testing.T) {
 	if _, _, err := verify.VerifyAttestation(tampered, keys1, "", ""); err == nil {
 		t.Fatal("a tampered payload verified")
 	}
-	rs, err := env.srv.release.Signer(ctx)
+	rs, err := env.srv.release.Signers(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	asLicense, _ := sigenv.Seal(sigenv.ContextLicense, sigenv.TypeAttestation, payload, rs)
+	asLicense, _ := sigenv.Seal(sigenv.ContextLicense, sigenv.TypeAttestation, payload, rs...)
 	if _, _, err := verify.VerifyAttestation(asLicense, keys1, "", ""); err == nil {
 		t.Fatal("an envelope of another context verified")
 	}
 	v2, _ := json.Marshal(verify.Attestation{V: 2, Project: "default", Name: "x", Digest: verify.AttestationDigest{Alg: "blake3-256", Value: digest}})
-	if env, _ := attest.Seal(v2, rs); env == nil {
+	if env, _ := attest.Seal(v2, rs...); env == nil {
 		t.Fatal("seal")
 	} else if _, _, err := verify.VerifyAttestation(env, keys1, "", ""); err == nil || !strings.Contains(err.Error(), "version 2") {
 		t.Fatalf("an attestation of an unknown version: %v", err)
@@ -362,9 +364,23 @@ func TestReleaseAttestations(t *testing.T) {
 		t.Fatal("a file that is not a release key file was accepted")
 	}
 
+	// Both signatures count: neither may be missing (RFC-005 section 4.3).
+	if !slices.Equal(att.Algs, []string{sigenv.AlgEd25519, sigenv.AlgMLDSA65}) {
+		t.Fatalf("verified algorithms: %v", att.Algs)
+	}
+	for i := range 2 {
+		var e sigenv.Envelope
+		json.Unmarshal(env1, &e)
+		e.Signatures = slices.Delete(e.Signatures, i, i+1)
+		b, _ := json.Marshal(e)
+		if _, _, err := verify.VerifyAttestation(b, keys1, "", ""); err == nil || !strings.Contains(err.Error(), "missing the required signature") {
+			t.Fatalf("without signature %d: %v", i, err)
+		}
+	}
+
 	// ---- release keys are never JWT keys ----
 	for _, k := range fetchJWKS(t, p.admin).Keys {
-		if k.KeyID == rs.KeyID() {
+		if k.KeyID == rs[0].KeyID() || k.KeyID == rs[1].KeyID() {
 			t.Fatal("a release key is in the JWKS")
 		}
 	}
@@ -378,7 +394,7 @@ func TestReleaseAttestations(t *testing.T) {
 	var e1, f1 sigenv.Envelope
 	json.Unmarshal(env1, &e1)
 	json.Unmarshal(file, &f1)
-	if f1.Payload != e1.Payload || len(f1.Signatures) != 1 || f1.Signatures[0] != e1.Signatures[0] {
+	if f1.Payload != e1.Payload || len(f1.Signatures) != 2 || !slices.Equal(f1.Signatures, e1.Signatures) {
 		t.Fatal("the download is not the attestation that was returned")
 	}
 	p.ci.must(200, "GET", sp+"/artifacts/"+aid+"/attestation", nil) // sign is enough
@@ -397,7 +413,7 @@ func TestReleaseAttestations(t *testing.T) {
 		t.Fatal("refused rotation not audited")
 	}
 	rot := p.admin.must(200, "POST", "/v1/pki/release-keys/rotate", map[string]any{"reason": "yearly"})
-	if rot["active"] == rs.KeyID() {
+	if rot["active"] == rs[0].KeyID() {
 		t.Fatal("rotation kept the key")
 	}
 	if ev := st.next(true); ev.event != trust.ReleaseKeysRotated || !strings.Contains(ev.data, `"active":"`+rot["active"].(string)+`"`) {
@@ -420,16 +436,16 @@ func TestReleaseAttestations(t *testing.T) {
 	if _, _, err := verify.VerifyAttestation(env2, keys1, "", ""); err == nil {
 		t.Fatal("a new attestation verified against the old file")
 	}
-	if l := p.admin.must(200, "GET", "/v1/pki/release-keys", nil)["keys"].([]any); len(l) != 2 {
+	if l := p.admin.must(200, "GET", "/v1/pki/release-keys", nil)["keys"].([]any); len(l) != 4 {
 		t.Fatalf("list: %v", l)
 	}
 	p.bea.must(403, "GET", "/v1/pki/release-keys", nil)
 
 	// ---- withdrawal: its attestations stop verifying ----
 	p.admin.must(404, "POST", "/v1/pki/release-keys/nope/withdraw", map[string]any{"reason": "x"})
-	p.admin.must(400, "POST", "/v1/pki/release-keys/"+rs.KeyID()+"/withdraw", map[string]any{})
-	p.admin.must(200, "POST", "/v1/pki/release-keys/"+rs.KeyID()+"/withdraw", map[string]any{"reason": "key leaked"})
-	p.admin.must(404, "POST", "/v1/pki/release-keys/"+rs.KeyID()+"/withdraw", map[string]any{"reason": "again"})
+	p.admin.must(400, "POST", "/v1/pki/release-keys/"+rs[0].KeyID()+"/withdraw", map[string]any{})
+	p.admin.must(200, "POST", "/v1/pki/release-keys/"+rs[0].KeyID()+"/withdraw", map[string]any{"reason": "key leaked"})
+	p.admin.must(404, "POST", "/v1/pki/release-keys/"+rs[0].KeyID()+"/withdraw", map[string]any{"reason": "again"})
 	keys3 := releaseKeys(t, p.admin)
 	if _, _, err := verify.VerifyAttestation(env1, keys3, "", ""); err == nil {
 		t.Fatal("an attestation of a withdrawn key verified")
@@ -437,13 +453,14 @@ func TestReleaseAttestations(t *testing.T) {
 	if _, _, err := verify.VerifyAttestation(env2, keys3, "", ""); err != nil {
 		t.Fatalf("withdrawing a retired key broke the active one: %v", err)
 	}
-	var enc []byte
-	env.srv.st.R.QueryRow("SELECT private_enc FROM signing_keys WHERE kid = ?", rs.KeyID()).Scan(&enc)
-	if len(enc) != 0 {
-		t.Fatal("a withdrawn key kept its private half")
+	// The whole set goes: its ML-DSA-65 key too.
+	if n := countRows(t, env, "SELECT COUNT(*) FROM signing_keys WHERE state = 'retired' AND length(private_enc) = 0 AND length(dek) = 0"); n != 2 {
+		t.Fatalf("%d withdrawn keys lost their private half, want 2", n)
 	}
-	// Withdrawing the active key makes a new one.
-	p.admin.must(200, "POST", "/v1/pki/release-keys/"+rot["active"].(string)+"/withdraw", map[string]any{"reason": "drill"})
+	// Withdrawing the active set, here by its ML-DSA-65 key, makes a new one.
+	var pqKid string
+	env.srv.st.R.QueryRow("SELECT kid FROM signing_keys WHERE set_id = ? AND alg = 'ML-DSA-65'", rot["active"]).Scan(&pqKid)
+	p.admin.must(200, "POST", "/v1/pki/release-keys/"+pqKid+"/withdraw", map[string]any{"reason": "drill"})
 	if rk, _ := verify.ParseReleaseKeys(releaseKeys(t, p.admin)); len(rk.Sets) != 1 || rk.Sets[0].State != attest.StateActive ||
 		rk.Sets[0].SetID == rot["active"] {
 		t.Fatalf("after withdrawing the active key: %+v", rk)
@@ -478,6 +495,76 @@ func TestReleaseAttestations(t *testing.T) {
 	p.viewer.must(200, "GET", sp+"/artifacts/"+aid+"/attestation", nil)
 	if v, err := env.srv.audit.Verify(ctx); err != nil || !v.OK {
 		t.Fatalf("audit chain: %+v %v", v, err)
+	}
+}
+
+// TestReleaseKeyUpgrade: a set from before ML-DSA-65 keeps signing until an
+// owner rotates it, and its attestations keep verifying afterwards.
+func TestReleaseKeyUpgrade(t *testing.T) {
+	p, env := signingSetup(t, false)
+	digest := strings.Repeat("ab", 32)
+	sign := func(version string) []byte {
+		t.Helper()
+		return attestationOf(t, p.ci.must(201, "POST", sp+"/digests", map[string]any{"name": "app", "version": version,
+			"digest_alg": "sha-256", "digest": digest}))
+	}
+	algs := func(att []byte) []string {
+		t.Helper()
+		a, _, err := verify.VerifyAttestation(att, releaseKeys(t, p.admin), "sha-256", digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.Algs
+	}
+	rotate := func() { p.admin.must(200, "POST", "/v1/pki/release-keys/rotate", map[string]any{"reason": "x"}) }
+	edOnly, both := []string{sigenv.AlgEd25519}, []string{sigenv.AlgEd25519, sigenv.AlgMLDSA65}
+
+	env.srv.release.UseEd25519Only(true)
+	old := sign("1")
+	env.srv.release.UseEd25519Only(false)
+	if got := algs(sign("2")); !slices.Equal(got, edOnly) {
+		t.Fatalf("the set changed without a rotation: %v", got)
+	}
+	rotate()
+	if got := algs(sign("3")); !slices.Equal(got, both) {
+		t.Fatalf("after the rotation: %v", got)
+	}
+	if got := algs(old); !slices.Equal(got, edOnly) {
+		t.Fatalf("old attestation: %v", got)
+	}
+
+	// Rotations at the same moment leave one active set of two keys.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() { rotate() })
+	}
+	wg.Wait()
+	if n := countRows(t, env, "SELECT COUNT(DISTINCT set_id) * 10 + COUNT(*) FROM signing_keys WHERE purpose = 'release' AND state = 'active'"); n != 12 {
+		t.Fatalf("active sets and keys: %d, want 12 (one set, two keys)", n)
+	}
+
+	// An older CECI on this database rotates only the Ed25519 key. Signing
+	// then stops with the way out, instead of making attestations that do
+	// not verify.
+	if err := env.srv.st.Tx(context.Background(), func(tx *store.Tx) error {
+		_, err := tx.Exec("UPDATE signing_keys SET set_id = 'ed25519:other' WHERE state = 'active' AND alg = 'Ed25519'")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.srv.release.Signers(context.Background()); err == nil || !strings.Contains(err.Error(), "rotate the release keys") {
+		t.Fatalf("mixed sets: %v", err)
+	}
+	rotate()
+	if got := algs(sign("4")); !slices.Equal(got, both) {
+		t.Fatalf("after repairing: %v", got)
+	}
+
+	// Back to Ed25519 only, for a verifier that cannot check ML-DSA-65.
+	env.srv.release.UseEd25519Only(true)
+	rotate()
+	if got := algs(sign("5")); !slices.Equal(got, edOnly) {
+		t.Fatalf("pki.release_keys ed25519: %v", got)
 	}
 }
 

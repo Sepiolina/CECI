@@ -1,8 +1,8 @@
 // Package sigenv implements the CECI Signed Envelope v1 (RFC-005 §4): the
 // exact payload bytes are signed, under an explicit domain-separation
-// context, by one or more algorithms. M5 uses Ed25519 only; other
-// algorithms (ML-DSA-65 once the project is on Go 1.27) are added as new
-// Signer/Verifier implementations without changing the format.
+// context, by one or more algorithms: Ed25519 and ML-DSA-65 (post-quantum).
+// Another algorithm is a new Signer/Verifier implementation; the format
+// stays the same.
 //
 // Open is the only way to verify an envelope, and it requires the expected
 // context and payload type.
@@ -42,18 +42,20 @@ func invalid(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, a...))
 }
 
-// Signer produces one signature over PAE bytes.
+// Signer produces one signature over PAE bytes. context is the envelope's
+// context, for algorithms with a context parameter of their own; the PAE
+// bytes already contain it.
 type Signer interface {
 	Alg() string
 	KeyID() string
-	Sign(pae []byte) ([]byte, error)
+	Sign(context string, pae []byte) ([]byte, error)
 }
 
-// Verifier checks one signature over PAE bytes.
+// Verifier checks one signature over PAE bytes made for context.
 type Verifier interface {
 	Alg() string
 	KeyID() string
-	Verify(pae, sig []byte) bool
+	Verify(context string, pae, sig []byte) bool
 }
 
 // Signature is one entry of the envelope's signature list.
@@ -116,7 +118,7 @@ func Seal(context, payloadType string, payload []byte, signers ...Signer) ([]byt
 			return nil, fmt.Errorf("signer %s given twice", s.KeyID())
 		}
 		seen[s.KeyID()] = true
-		sig, err := s.Sign(pae)
+		sig, err := s.Sign(context, pae)
 		if err != nil {
 			return nil, fmt.Errorf("sign with %s: %w", s.KeyID(), err)
 		}
@@ -224,7 +226,7 @@ func OpenVerified(env []byte, expectedContext, expectedType string, trust TrustS
 			return nil, nil, invalid("key %s is %s, the signature claims %s", s.KeyID, k.Verifier.Alg(), s.Alg)
 		}
 		sig, _ := b64(s.Sig) // checked in parse
-		if !k.Verifier.Verify(pae, sig) {
+		if !k.Verifier.Verify(e.Context, pae, sig) {
 			return nil, nil, invalid("signature by %s does not verify", s.KeyID)
 		}
 		verified[s.KeyID] = true

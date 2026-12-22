@@ -152,6 +152,10 @@ type PKIConfig struct {
 	// new leaf certificates. Default on when public_url is set; turn it off
 	// if clients that check revocation cannot reach public_url.
 	CRLDistributionPoints *bool `yaml:"crl_distribution_points"`
+	// ReleaseKeys is what a new release key set holds: "hybrid" (Ed25519 and
+	// ML-DSA-65, both must verify) or "ed25519", for verifiers that cannot
+	// check ML-DSA-65 yet. It changes nothing until the keys are rotated.
+	ReleaseKeys string `yaml:"release_keys"`
 }
 
 // CRLDPEnabled: the CRL URL goes into new leaves.
@@ -275,7 +279,7 @@ func Default() *Config {
 		Listen:         "127.0.0.1:8080",
 		MTLSListen:     "127.0.0.1:8443",
 		TLS:            TLSConfig{ClientAuth: "optional", PostQuantum: "prefer"},
-		PKI:            PKIConfig{DefaultTTL: Duration(90 * 24 * time.Hour), ServerTTL: Duration(90 * 24 * time.Hour)},
+		PKI:            PKIConfig{DefaultTTL: Duration(90 * 24 * time.Hour), ServerTTL: Duration(90 * 24 * time.Hour), ReleaseKeys: "hybrid"},
 		Inject:         InjectConfig{AllowHooks: true},
 		Notify:         NotifyConfig{CertExpiryDays: []int{30, 7, 1}},
 		Backup:         BackupConfig{Schedule: "0 3 * * *", Keep: 14},
@@ -356,6 +360,7 @@ func applyEnv(c *Config) {
 	set("CECI_BACKUP_DIR", &c.Backup.Dir)
 	set("CECI_TLS_KEY_FILE", &c.TLS.KeyFile)
 	set("CECI_LOG_LEVEL", &c.LogLevel)
+	set("CECI_PKI_RELEASE_KEYS", &c.PKI.ReleaseKeys)
 	set("CECI_LICENSE_TRUST_BUNDLE", &c.License.TrustBundle)
 	// For containers: HTTPS with CECI's own CA, and the names it should cover.
 	if v := strings.ToLower(os.Getenv("CECI_TLS_INTERNAL")); v != "" {
@@ -429,6 +434,13 @@ func (c *Config) Validate() error {
 	case "prefer", "require":
 	default:
 		return errors.New("tls.post_quantum must be prefer or require")
+	}
+	switch c.PKI.ReleaseKeys {
+	case "":
+		c.PKI.ReleaseKeys = "hybrid"
+	case "hybrid", "ed25519":
+	default:
+		return errors.New("pki.release_keys must be hybrid or ed25519")
 	}
 	if o := &c.Auth.OIDC; o.Enabled {
 		if o.Issuer == "" || o.ClientID == "" {
@@ -538,6 +550,7 @@ pki:
   default_ttl: 90d              # issued certificates
   server_ttl: 90d               # CECI's own server certificate (renewed automatically)
   crl_distribution_points: true # new certificates name their CRL under public_url (only when public_url is set)
+  release_keys: hybrid          # new release keys: Ed25519 + ML-DSA-65; ed25519 if a verifier cannot check ML-DSA-65
 
 inject:
   allowed_dirs: []              # where certificate files may be written; default <data_dir>/out
