@@ -37,7 +37,7 @@ See [DESIGN.md](DESIGN.md) for the full design and roadmap.
 
 ## Quick start
 
-Requirements to build: Go 1.26+, Node 20+.
+Requirements to build: Go 1.27.5+, Node 20+.
 
 ```bash
 make            # builds the web app, then bin/ceci

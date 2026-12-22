@@ -162,7 +162,19 @@ func SignDigest(key crypto.Signer, digestAlg, digest string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return key.Sign(rand.Reader, b, crypto.Hash(0))
+	switch key.Public().(type) {
+	case ed25519.PublicKey:
+		return key.Sign(rand.Reader, b, crypto.Hash(0)) // the bytes are the message
+	case *ecdsa.PublicKey:
+		// The hash only states the digest's length: ECDSA signs any 32-byte
+		// digest alike, so SHA-256 stands for blake3-256 too.
+		h := crypto.SHA256
+		if len(b) == crypto.SHA512.Size() {
+			h = crypto.SHA512
+		}
+		return key.Sign(rand.Reader, b, h)
+	}
+	return nil, errors.New("the signing key must be ECDSA or Ed25519")
 }
 
 // VerifySignerSignature checks a path A signature: the certificate chains

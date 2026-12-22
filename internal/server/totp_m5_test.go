@@ -82,8 +82,18 @@ func TestTOTPNegativeCases(t *testing.T) {
 	}
 	// Too far off in time, either way.
 	for _, d := range []int64{-2, 2} {
-		if st := login(codeFor(t, secret, now+d)); st != 401 {
-			t.Fatalf("code %d steps off accepted: %d", d, st)
+		// Count from the current step, not from now: a slow run may have
+		// moved on since. Ask again if the step changed during the request.
+		for {
+			step := auth.TOTPStep(time.Now())
+			st := login(codeFor(t, secret, step+d))
+			if auth.TOTPStep(time.Now()) != step {
+				continue
+			}
+			if st != 401 {
+				t.Fatalf("code %d steps off accepted: %d", d, st)
+			}
+			break
 		}
 	}
 	// A wrong password with a right code is still refused and burns nothing.
