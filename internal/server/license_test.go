@@ -33,7 +33,7 @@ func withLicense(t *testing.T, env *testEnv) func(mut ...func(map[string]any)) [
 	if err := os.WriteFile(bundle, tf, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	trust, err := license.LoadTrust(bundle)
+	trust, err := license.TrustFromFile(bundle)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,12 +97,19 @@ func auditCount(t *testing.T, env *testEnv, action, outcome string) int {
 
 func TestLicenseAPI(t *testing.T) {
 	c, _, env := setupFull(t)
-	// The real wiring without vendor keys: UNLICENSED, uploads refused.
+	// The real wiring: UNLICENSED, and only the built-in vendor keys count.
 	got := c.must(200, "GET", "/v1/license", nil)["license"].(map[string]any)
-	if got["state"] != "unlicensed" || got["trust_source"] != "none" {
+	if got["state"] != "unlicensed" || got["trust_source"] != "built-in" {
 		t.Fatalf("default: %v", got)
 	}
+	real := env.srv.license
 	sign := withLicense(t, env)
+	withTestKey := env.srv.license
+	env.srv.license = real
+	if code, b := c.raw("PUT", "/v1/license", "application/json", sign()); code != 400 || real.Status().State != license.Unlicensed {
+		t.Fatalf("a license by a key that is not built in: %d %s", code, b)
+	}
+	env.srv.license = withTestKey
 
 	viewer := serviceClient(t, c, "reader", "viewer", "*")
 	admin := serviceClient(t, c, "ops", "admin", "*")

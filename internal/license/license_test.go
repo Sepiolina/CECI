@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -305,25 +306,53 @@ func TestVerifyRejects(t *testing.T) {
 	}
 }
 
-func TestLoadTrust(t *testing.T) {
-	// This repository's compiled-in file must parse; it pins no key yet.
+// TestBuiltInVendorKeys pins the keys every CECI built from this repository
+// accepts licenses from. Changing them is a decision: update this test and
+// RFC-005 section 4.5 with it.
+func TestBuiltInVendorKeys(t *testing.T) {
 	tr, err := LoadTrust("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tr.Source != "none" || len(tr.Sets) != 0 {
-		t.Fatalf("built-in vendor keys changed: update this test and RFC-005 section 4.5 (%+v)", tr)
+	want := []string{"ed25519:_h3af0WwoDeOPfzNs_xLOH", "mldsa65:8TJIQzNPigtP59A8YJiD6Z"}
+	if tr.Source != "built-in" || len(tr.Sets) != 1 || !slices.Equal(tr.KeyIDs, want) {
+		t.Fatalf("built-in vendor keys changed: %+v", tr)
+	}
+	for _, k := range tr.Sets[0].Keys {
+		if !k.Required {
+			t.Errorf("%s is optional: a license must be signed by both keys", k.Verifier.KeyID())
+		}
+	}
+
+	// A license.trust_bundle cannot add a key to them.
+	v := newVendor(t)
+	bundle := filepath.Join(t.TempDir(), "bundle.json")
+	os.WriteFile(bundle, v.file, 0o600)
+	tr, err = LoadTrust(bundle)
+	if err != nil || tr.Source != "built-in" || !slices.Equal(tr.KeyIDs, want) || tr.Note == "" {
+		t.Fatalf("with a bundle: %+v %v", tr, err)
+	}
+	if _, _, err := tr.Verify(v.seal(t, payload())); err == nil {
+		t.Fatal("a license by a key from the bundle was accepted")
+	}
+}
+
+// TestLoadTrustBundle: a build without compiled-in keys reads the bundle.
+func TestLoadTrustBundle(t *testing.T) {
+	none := []byte("[]")
+	if tr, err := loadTrust(none, ""); err != nil || tr.Source != "none" || len(tr.Sets) != 0 {
+		t.Fatalf("no keys at all: %+v %v", tr, err)
 	}
 	dir := t.TempDir()
 	v1, v2 := newVendor(t), newVendor(t)
 	one := filepath.Join(dir, "one.json")
 	os.WriteFile(one, v1.file, 0o600)
-	if tr, err := LoadTrust(one); err != nil || tr.Source != "config" || len(tr.KeyIDs) != 1 {
+	if tr, err := loadTrust(none, one); err != nil || tr.Source != "config" || len(tr.KeyIDs) != 1 {
 		t.Fatalf("bundle: %+v %v", tr, err)
 	}
 	arr := filepath.Join(dir, "arr.json")
 	os.WriteFile(arr, []byte("["+string(v1.file)+","+string(v2.file)+"]"), 0o600)
-	if tr, err := LoadTrust(arr); err != nil || len(tr.Sets) != 2 || len(tr.KeyIDs) != 2 {
+	if tr, err := loadTrust(none, arr); err != nil || len(tr.Sets) != 2 || len(tr.KeyIDs) != 2 {
 		t.Fatalf("array: %+v %v", tr, err)
 	}
 	art := filepath.Join(dir, "artifact.json")
@@ -331,7 +360,7 @@ func TestLoadTrust(t *testing.T) {
 	empty := filepath.Join(dir, "empty.json")
 	os.WriteFile(empty, []byte("[]"), 0o600)
 	for name, p := range map[string]string{"artifact context": art, "empty": empty, "missing": filepath.Join(dir, "nope.json")} {
-		if _, err := LoadTrust(p); err == nil {
+		if _, err := loadTrust(none, p); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
