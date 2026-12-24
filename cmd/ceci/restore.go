@@ -18,6 +18,7 @@ import (
 	"ceci/internal/backup"
 	"ceci/internal/config"
 	"ceci/internal/crypto"
+	"ceci/internal/rekey"
 	"ceci/internal/store"
 )
 
@@ -26,10 +27,11 @@ import (
 func cmdRestore(args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "config file")
+	backupKey := fs.String("backup-key", "", "master key the backup was made with, if it was changed since: file:PATH, env:VAR, …")
 	yes := fs.Bool("yes", false, "do not ask for confirmation")
 	pos := parseFlags(fs, args)
 	if len(pos) != 1 {
-		return errors.New("usage: ceci restore [--config FILE] [--yes] BACKUP.db")
+		return errors.New("usage: ceci restore [--config FILE] [--yes] [--backup-key SPEC] BACKUP.db")
 	}
 	src := pos[0]
 	ctx := context.Background()
@@ -47,7 +49,16 @@ func cmdRestore(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := backup.CheckKey(ctx, src, kr); err != nil {
+	srcKey := kr
+	if *backupKey != "" {
+		if srcKey, err = crypto.LoadKEK(*backupKey); err != nil {
+			return err
+		}
+	}
+	if err := backup.CheckKey(ctx, src, srcKey); err != nil {
+		if *backupKey == "" {
+			return fmt.Errorf("%w. If the master key was changed since, pass the old one: --backup-key file:OLDKEY", err)
+		}
 		return err
 	}
 	// CECI holds the database open while it runs; replacing it underneath
@@ -82,15 +93,23 @@ func cmdRestore(args []string) error {
 			return fmt.Errorf("keep the current database: %w", err)
 		}
 	}
-	for _, suffix := range []string{"-wal", "-shm"} {
-		if err := os.Remove(db + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	if err := copyFile(src, db+".restoring"); err != nil {
+	restoring := db + ".restoring"
+	if err := removeWAL(restoring); err != nil { // left by an interrupted restore
 		return err
 	}
-	if err := os.Rename(db+".restoring", db); err != nil {
+	if err := copyFile(src, restoring); err != nil {
+		return err
+	}
+	if srcKey.ID() != kr.ID() {
+		if err := rekeyFile(ctx, restoring, srcKey, kr); err != nil {
+			os.Remove(restoring)
+			return fmt.Errorf("move the backup to the current master key: %w (nothing was restored)", err)
+		}
+	}
+	if err := removeWAL(db); err != nil {
+		return err
+	}
+	if err := os.Rename(restoring, db); err != nil {
 		return err
 	}
 	// Open it the normal way (migrations, key check) and record the restore.
@@ -100,11 +119,39 @@ func cmdRestore(args []string) error {
 	}
 	e := auditCLI("system.restore", "database")
 	e.Detail = map[string]any{"from": src, "previous_saved_as": saved}
+	if srcKey.ID() != kr.ID() {
+		e.Detail["backup_master_key"] = srcKey.ID()
+	}
 	a.Audit.Log(ctx, e)
 	a.Close()
 	fmt.Println("Restored. Start CECI again.")
 	if saved != "" {
 		fmt.Println("The previous database is kept as", saved)
+	}
+	return nil
+}
+
+// rekeyFile moves a database that is not in use from one master key to another.
+func rekeyFile(ctx context.Context, path string, from, to *crypto.Keyring) error {
+	st, err := store.OpenExclusive(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := st.Tx(ctx, func(tx *store.Tx) error {
+		_, err := rekey.Rewrap(ctx, tx, from, to)
+		return err
+	}); err != nil {
+		return err
+	}
+	return st.Compact(ctx)
+}
+
+func removeWAL(db string) error {
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Remove(db + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
 }

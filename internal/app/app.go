@@ -16,6 +16,7 @@ import (
 	"ceci/internal/config"
 	"ceci/internal/crypto"
 	"ceci/internal/license"
+	"ceci/internal/rekey"
 	"ceci/internal/store"
 	"ceci/internal/trust"
 )
@@ -45,8 +46,30 @@ func Open(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, erro
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
-	a := &App{Config: cfg, Store: st, Keyring: kr, Log: log}
-	if err := a.checkKey(ctx); err != nil {
+	return open(ctx, cfg, log, st, kr)
+}
+
+// OpenExclusive is Open for an offline job on an existing database that no
+// other process may have open (store.OpenExclusive). The app gets the first
+// of krs that is the database's master key.
+func OpenExclusive(ctx context.Context, cfg *config.Config, log *slog.Logger, krs ...*crypto.Keyring) (*App, error) {
+	st, err := store.OpenExclusive(ctx, cfg.DBPath())
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+	return open(ctx, cfg, log, st, krs...)
+}
+
+func open(ctx context.Context, cfg *config.Config, log *slog.Logger, st *store.Store, krs ...*crypto.Keyring) (*App, error) {
+	a := &App{Config: cfg, Store: st, Log: log}
+	var err error
+	for _, kr := range krs {
+		a.Keyring = kr
+		if err = a.checkKey(ctx); err == nil {
+			break
+		}
+	}
+	if err != nil {
 		st.Close()
 		return nil, err
 	}
@@ -89,6 +112,12 @@ func (a *App) checkKey(ctx context.Context) error {
 		return fmt.Errorf("corrupt master key check: %w", err)
 	}
 	if _, err := a.Keyring.Open(ct, dek, []byte(k)); err != nil {
+		if p, ok := strings.CutPrefix(a.Config.MasterKey, "file:"); ok {
+			if _, err := os.Stat(p + rekey.PendingSuffix); err == nil {
+				return fmt.Errorf("the master key (%s) does not match this database: a master key change was interrupted. "+
+					"Run `ceci kek rotate` again to finish it", a.Keyring.ID())
+			}
+		}
 		return fmt.Errorf("the master key (%s) does not match this database", a.Keyring.ID())
 	}
 	return nil

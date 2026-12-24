@@ -178,14 +178,45 @@ func (k *Keyring) Seal(plaintext, aad []byte) (ct, wrapped []byte, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	ct = sealWith(aead, plaintext, aad)
-	w := sealWith(k.kek, dek, append([]byte("dek:"), aad...))
-	wrapped = append([]byte{wrapVersion}, w...)
-	return ct, wrapped, nil
+	return sealWith(aead, plaintext, aad), k.wrap(dek, aad), nil
 }
 
 // Open reverses Seal. aad must match the value used to seal.
 func (k *Keyring) Open(ct, wrapped, aad []byte) ([]byte, error) {
+	dek, err := k.unwrap(wrapped, aad)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := newGCM(dek)
+	if err != nil {
+		return nil, err
+	}
+	return openWith(aead, ct, aad)
+}
+
+// Rewrap wraps a data key from Seal with another master key. The record it
+// protects is untouched, and aad is the one it was sealed with.
+func (k *Keyring) Rewrap(to *Keyring, wrapped, aad []byte) ([]byte, error) {
+	dek, err := k.unwrap(wrapped, aad)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(dek)
+	return to.wrap(dek, aad), nil
+}
+
+// Unwraps reports whether this master key opens a wrapped data key.
+func (k *Keyring) Unwraps(wrapped, aad []byte) bool {
+	dek, err := k.unwrap(wrapped, aad)
+	clear(dek)
+	return err == nil
+}
+
+func (k *Keyring) wrap(dek, aad []byte) []byte {
+	return append([]byte{wrapVersion}, sealWith(k.kek, dek, append([]byte("dek:"), aad...))...)
+}
+
+func (k *Keyring) unwrap(wrapped, aad []byte) ([]byte, error) {
 	if len(wrapped) < 1 || wrapped[0] != wrapVersion {
 		return nil, ErrDecrypt
 	}
@@ -196,11 +227,7 @@ func (k *Keyring) Open(ct, wrapped, aad []byte) ([]byte, error) {
 	if len(dek) != DEKSize { // never decrypt with a weaker key, whatever the database holds
 		return nil, ErrDecrypt
 	}
-	aead, err := newGCM(dek)
-	if err != nil {
-		return nil, err
-	}
-	return openWith(aead, ct, aad)
+	return dek, nil
 }
 
 func newGCM(key []byte) (cipher.AEAD, error) {

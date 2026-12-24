@@ -326,6 +326,47 @@ sudo systemctl start ceci
 
 3. Do step 4 again, because the settings file is not part of the backup. Your old passwords work again.
 
+## Changing the master key
+
+Do this if someone else may have seen the master key. **Server:**
+
+1. Stop CECI, change the key, start CECI:
+
+   ```bash
+   sudo systemctl stop ceci
+   sudo -u ceci ceci kek rotate
+   sudo systemctl start ceci
+   sudo -u ceci ceci doctor
+   ```
+
+   If this is interrupted, for example by a power cut, run `sudo -u ceci ceci kek rotate` again. It finishes the change.
+
+2. Save the new key in your password manager, next to the old one:
+
+   ```bash
+   sudo cat /var/lib/ceci/master.key
+   ```
+
+3. Make a new backup: open **Settings → Backups** in CECI and press **Back up now**.
+
+The old key is still on the server, as `/var/lib/ceci/master.key.old-` and a short code, because the backups you made
+before still need it. When you don't need those backups any more, delete them and the old key. The command lists the
+ones it found.
+
+**A new key doesn't undo a leak.** Someone who has the old key **and** an old backup or a copy of the database can still
+read everything in it. In that case, also change the passwords, tokens and certificates you keep in CECI.
+
+**To restore a backup from before the change,** add the old key. The restored data then uses the new key:
+
+```bash
+sudo systemctl stop ceci
+sudo -u ceci ceci restore --backup-key file:/var/lib/ceci/master.key.old-CODE /var/lib/ceci/backups/NAME.db
+sudo systemctl start ceci
+```
+
+If your master key isn't a plain file (`master_key` in the settings doesn't start with `file:`), add `--out` and a name
+for the new key file. The command then tells you how to switch to it.
+
 ## When something goes wrong
 
 Start with these two. **Server:**

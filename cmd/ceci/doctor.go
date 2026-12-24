@@ -237,6 +237,11 @@ func (d *doctor) checkFileKey(spec string, haveDB bool) bool {
 			"seal it to this machine: ceci kek split first (offline copy), then ceci kek seal --to "+to+" --out "+sealedName(p, to))
 		return true
 	}
+	if old, _ := filepath.Glob(p + ".old-*"); len(old) > 0 {
+		d.warn("Master key", "an old master key is still here: "+strings.Join(old, ", "),
+			"move it off this machine (backups made before the change need it), or delete it together with those backups")
+		return true
+	}
 	d.ok("Master key", p)
 	return true
 }
@@ -310,6 +315,8 @@ func (d *doctor) checkDatabase(ctx context.Context, cfg *config.Config) {
 		hint := ""
 		var newer *store.NewerSchemaError
 		switch {
+		case strings.Contains(err.Error(), "was interrupted"):
+			hint = "stop CECI and run ceci kek rotate again"
 		case strings.Contains(err.Error(), "does not match"):
 			hint = "this master.key belongs to another database: use the key that was saved with this data folder"
 		case errors.As(err, &newer):
