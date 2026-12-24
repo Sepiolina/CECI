@@ -3,7 +3,7 @@
 **C**ertificate · **E**nvironment · **C**ollections · kv **I**nterface
 A self-hosted, single-binary, minimalist control plane for configs, KV data and certificates.
 
-Status: v0.2 · 2026-12-10 · milestone 1 implemented (see README)
+Status: 2026-12-24 · milestones 1 to 5 are built. Parts marked *(not built)* are design only; [§16](#16-roadmap) has them in one list.
 
 ---
 
@@ -35,11 +35,11 @@ Status: v0.2 · 2026-12-10 · milestone 1 implemented (see README)
 | SQLite driver | `modernc.org/sqlite` (pure Go) | No CGO, so `GOOS/GOARCH` cross-builds just work. (Use `mattn/go-sqlite3` only if you need maximum speed.) |
 | HTTP | `net/http` + `chi` router | Small and has no magic. |
 | UI | **Single-page app: Svelte 5 + Vite + TypeScript**, built to static files and embedded with `embed.FS`. **CodeMirror 6** (editor + merge view), loaded lazily on the config pages. | App-like feel with small bundles (about 200–300 KB gzipped). Node is needed only at build time; the shipped binary is still single and self-contained. |
-| Policy language | **CEL** (`google/cel-go`) | Safe, fast, non-Turing-complete expressions for RLS and IP rules. |
+| Policy language | **CEL** (`google/cel-go`) | Safe, fast, non-Turing-complete expressions for RLS. (IP rules in CEL are not built.) |
 | OIDC | `coreos/go-oidc` + `golang.org/x/oauth2` | Standard. |
 | Password hashing | argon2id | Current best practice. |
 | Encryption at rest | AES-256-GCM, envelope encryption | See §9. |
-| Release | GoReleaser | Binaries, checksums, Docker image and packages from one config. |
+| Release | GoReleaser | Binaries, checksums and Docker image from one config. |
 
 ---
 
@@ -70,6 +70,8 @@ Status: v0.2 · 2026-12-10 · milestone 1 implemented (see README)
                                    ▼
                          microservices on the same host (pm2 / systemd / docker)
 ```
+
+The diagram is the original design. As built, there is no Unix socket, no `traceparent` and no OIDC bearer sign-in, the network policy runs after authentication (§5.2), and services have a listener of their own (§5.5).
 
 **One port, two modes.** The HTTPS listener *asks for* a client certificate but does not *require* one. Browsers sign in with sessions/OIDC; services present a CECI-issued cert. Per-route and per-environment policy can then *require* mTLS (for example "prod configs only over mTLS").
 
@@ -128,7 +130,7 @@ users, services and the audit log are shared by all projects.
 - **ConfigFile**: `(env, name, format)`, for example `prod / api.env / dotenv`.
 - Every save creates an immutable **version** (content, author, message, sha256). Rollback creates a new version that copies an old one.
 - **Parsing**: dotenv, JSON, YAML and TOML are parsed into a flat key map so the diff can be *semantic*, not only textual:
-  - **Text diff**: CodeMirror merge view, 2 or 3 columns (for example dev | staging | prod).
+  - **Text diff**: CodeMirror merge view, two environments side by side, read-only. The config page uses the same view to compare an older version with the current draft. Three columns are *not built*; the key matrix compares up to 8 environments.
   - **Key matrix**: rows = keys, columns = environments, with cells flagged as `missing`, `differs` or `same`. This is the most useful view for catching "forgot to add `REDIS_URL` in prod".
 - **Secret masking**: keys that match patterns (`*_KEY`, `*_SECRET`, `*PASSWORD*`, `*_TOKEN`) or are marked secret are shown as `••••` until the user clicks reveal. A reveal is audited.
 - **Templates and references**: `${kv:<collection>/<key>}` (same project and environment), opt-in per file and resolved at fetch time with the reader's permissions (RFC-005 section 10.1, M5). Cross-environment and `${cert:…}` references remain later work.
@@ -146,14 +148,14 @@ allow_cidrs: [10.0.1.0/24, 203.0.113.7/32]   # empty = no IP restriction
 deny_cidrs:  []
 require_mtls: true                            # prod reads only with a client cert
 auto_map_cidrs: [10.0.1.0/24]                 # callers from here default to env=prod
-ui_allow_cidrs: [192.168.1.0/24]              # who may open prod in the web UI
+ui_allow_cidrs: [192.168.1.0/24]              # not built: who may open prod in the web UI
 ```
 
-- **Lock**: the request is rejected (403, audited as `ip_denied`) before authentication if the client IP is not allowed for the target environment.
+- **Lock**: the request is rejected (403, audited as `ip_denied`) if the client IP is not allowed for the target environment.
 - **Auto-map**: `GET /v1/config/api.env` (no env in the path) resolves the environment from the caller IP. A service then needs no `ENV=prod` variable; where it runs decides its environment. An explicit env in the path always wins and is still checked against `allow_cidrs`.
 - **Real client IP**: `X-Forwarded-For` / `X-Real-IP` are honoured **only** from `trusted_proxies` CIDRs in CECI's own config. Otherwise the socket peer address is used.
-- **Global listener control**: `listen: 127.0.0.1:8443` vs `0.0.0.0:8443`, plus a separate optional admin listener bound to a management interface.
-- Optional **CEL rule** for advanced cases: `ip in cidr("10.0.0.0/8") && principal.kind == "service"`.
+- **Global listener control**: `listen: 127.0.0.1:8443` vs `0.0.0.0:8443`, plus a separate optional admin listener bound to a management interface *(not built)*.
+- Optional **CEL rule** for advanced cases *(not built)*: `ip in cidr("10.0.0.0/8") && principal.kind == "service"`.
 - An IP is a weak identity. The UI shows a hint suggesting `require_mtls` together with any IP lock on prod.
 
 **As built (M3):** `network_policy` on each environment holds `allow_cidrs`, `deny_cidrs` and `require_mtls`, set with `PATCH /v1/envs/{env}` (a protected environment needs a reason). The policy guards the environment's configs and collections (all `/envs/{env}/configs…`, `/collections…` and `/kv…` routes). Cross-environment lists and compare leave the environment out for callers it refuses. Managing the environment itself (rename, protect, policy) is not guarded, so a wrong policy can always be fixed. The check runs after authentication, so `require_mtls` can see how the caller signed in. Auto-map is built: `auto_map_cidrs` in the same policy; `/config/{name}`, `/kv/{coll}[/{key}]` and `/env` (in a project or the legacy root) pick the environment whose range is the most specific match for the caller, set `X-CECI-Env`, then run the same network guard. The same range cannot map two environments of a project (409). `ui_allow_cidrs` and CEL IP rules are not built yet.
@@ -168,16 +170,16 @@ A **collection** lives in an environment and has a type:
 | `default_ttl` | for example `1h` (expiring/mixed) |
 | `max_ttl` | upper bound clients cannot exceed |
 | `value_type` | `json` (validated) · `string` · `bytes` (base64 over the API) |
-| `schema` | optional JSON Schema that values must match |
+| `schema` *(not built)* | optional JSON Schema that values must match |
 | `encrypted` | encrypt values at rest (default on) |
 | `rls` | `off` · `on` with a CEL policy (see §6.3) |
-| `max_value_size` | default 1 MiB |
+| `max_value_size` | default 1 MiB; one setting for all collections (`kv.max_value_size` in `ceci.yaml`) |
 
 **Semantics**
 - Every row has `rev` (a monotonic integer) returned as an `ETag`. `If-Match` gives optimistic concurrency, and `If-None-Match: *` gives create-only (a simple distributed lock primitive).
-- **Expiry**: reads check `expires_at` *lazily* (an expired key = 404 immediately), and a background sweeper deletes expired rows in batches every N seconds. Deletions by expiry are counted, not audited one by one (to avoid audit spam), unless the collection sets `audit_expiry: true`.
+- **Expiry**: reads check `expires_at` *lazily* (an expired key = 404 immediately), and a background sweeper deletes expired rows in batches every N seconds. Deletions by expiry are counted, not audited one by one (to avoid audit spam). A per-collection `audit_expiry` switch is *not built*.
 - **TTL ops**: `PATCH` with `{"ttl":"30m"}` to extend, `{"ttl":null}` to make it persistent (mixed mode only).
-- **Listing**: prefix scan (`?prefix=user:`), cursor pagination, `?labels=team=payments`.
+- **Listing**: prefix scan (`?prefix=user:`), cursor pagination, `?label=team=payments`.
 - **Atomic ops** (small but useful): `POST .../incr`, compare-and-swap via `If-Match`, and a batch endpoint (`POST .../_batch`) that runs inside one SQLite transaction.
 - **Watch** ✅: `GET .../kv/{coll}?watch=1[&values=1][&prefix=]` as Server-Sent Events (`put`, `delete`, `expire`, `reload`, `reconnect`), fed from an in-process change bus after each transaction commits. Each event is checked as a read of that key by the watcher (roles, private rows, RLS with the collection re-read, network policy). A slow stream gets `reload` instead of blocking writers; streams end after 15 minutes so revocations apply. `GET /v1/projects/{p}/events` streams config (never content) and KV changes for the web app.
 
@@ -189,23 +191,23 @@ A **collection** lives in an environment and has a type:
 
 1. **Imported**: upload a PEM/PFX (cert, chain, optional private key). CECI parses subject, SANs, issuer, serial, fingerprints (SHA-256), key type and `NotBefore`/`NotAfter`, then validates the chain. It is useful just for **tracking** (for example the public Let's Encrypt cert of your website, with no key uploaded).
 2. **Issued** by the **internal CA**:
-   - `ceci init` creates a **root CA** and an **intermediate CA**. Both keys stay on the server, encrypted with the master key, so issuing a cert is one click and needs no extra step. The intermediate signs all leaf certs and can be replaced on its own (`ceci ca rotate-intermediate`) without re-trusting anything. Optional hardening for later: `ceci ca export-root` → store it offline → `ceci ca remove-root-key`.
+   - `ceci init` creates a **root CA** and an **intermediate CA**. Both keys stay on the server, encrypted with the master key, so issuing a cert is one click and needs no extra step. The intermediate signs all leaf certs and can be replaced on its own (`ceci ca rotate-intermediate`) without re-trusting anything. Optional hardening for later *(not built)*: `ceci ca export-root` → store it offline → `ceci ca remove-root-key`.
    - Profiles: `server`, `client`, `server+client`, with default lifetimes (for example 90 days, or 24 hours for agent-renewed certs).
    - Identity is encoded in a SAN URI: `ceci://svc/<name>` (SPIFFE-style; no workspace segment since CECI is single-tenant). The certificate's serial maps to the service principal when it connects over mTLS.
    - Revocation: a CRL served at `/pki/crl.pem`, plus an internal deny-list checked on every mTLS handshake (`VerifyConnection`), so revocation takes effect immediately for CECI itself.
 
 **Expiry tracking**
 - The dashboard groups certs as `expired` · `< 7 d` · `< 30 d` · `ok`, with colour bands.
-- Notifier: webhook (Slack/Discord/ntfy/generic JSON), optional SMTP, and Prometheus metric `ceci_cert_expiry_seconds{name=…}`.
+- Notifier: webhook (Slack/Discord/ntfy/generic JSON) and Prometheus metric `ceci_cert_expiry_seconds{name=…}`. E-mail (SMTP) is *not built*.
 - Auto-renew for issued certs at 2/3 of their lifetime when a binding exists (see injection).
 
 **Injection to microservices on the same server.** A cert can have one or more **bindings**:
 
 | Binding type | How it works |
 |---|---|
-| **File sink** | CECI writes `cert.pem`, `key.pem`, `chain.pem`, `ca.pem` (and optionally a `.p12`) to `/var/lib/ceci/out/<svc>/` with chosen owner/mode (`0640 svc:svc`). It writes atomically (temp file + rename), then runs a **reload hook**: `pm2 reload api`, `systemctl reload nginx`, `kill -HUP <pidfile>`, or a webhook. |
+| **File sink** | CECI writes `cert.pem`, `key.pem`, `chain.pem`, `fullchain.pem` and `ca.pem` to `/var/lib/ceci/out/<svc>/` with chosen owner/mode (`0640 svc:svc`). It writes atomically (temp file + rename), then runs a **reload hook**: `pm2 reload api`, `systemctl reload nginx`, `kill -HUP <pidfile>`. A `.p12` file and a webhook as the hook are *not built*. |
 | **Unix socket API** *(not built)* | `GET /v1/certs/api-gateway/bundle` over `/run/ceci/ceci.sock`; the peer uid must be bound to that service. |
-| **`ceci run`** | `ceci run --svc api --env prod -- node server.js` fetches config and certs, writes certs to a private tmpfs dir, exports `CECI_TLS_CERT=…/cert.pem` etc. and the config vars, then `exec`s the command. Works naturally inside pm2. |
+| **`ceci run`** | `ceci run --env prod --config api.env --cert api -- node server.js` fetches config and certs, writes certs to a private temporary dir (tmpfs where `XDG_RUNTIME_DIR` is set), exports `CECI_TLS_CERT=…/cert.pem` etc. and the config vars, then starts the command. Works naturally inside pm2. |
 | **`ceci agent`** | A small sidecar mode of the same binary on another host: holds its mTLS identity, renews before expiry and maintains file sinks locally. |
 
 ### 5.5 mTLS bootstrap: getting your own cert from CECI
@@ -237,7 +239,7 @@ Both paths are allowed in every environment. Path A is the default in the UI bec
 **Calling CECI with the cert**
 ```bash
 curl --cert cert.pem --key key.pem --cacert ca.pem \
-     https://ceci.internal:8443/v1/env/prod/config/billing.env?format=dotenv
+     https://ceci.internal:8443/v1/envs/prod/configs/billing.env?format=dotenv
 ```
 
 CECI's own **server** certificate is issued by the same internal CA by default (or supply your own with `tls.cert_file`, or order a public one with `tls.acme`), so services only need `ca.pem` to trust it.
@@ -261,10 +263,10 @@ CECI's own **server** certificate is issued by the same internal CA by default (
 |---|---|---|
 | Local users | humans | argon2id, lockout after N failures. Default mode. **TOTP** ✅ (RFC 6238, SHA-1, 6 digits, ±30 s): secret envelope-encrypted in `totp`, each code used once (`last_step`), 10 recovery codes stored as SHA-256. Login sends `totp`; without it the answer is 401 `totp_required`. `auth.totp: required` gives users without it a session limited to setting it up. Owners reset it in the UI or with `ceci admin reset-totp`. |
 | **OIDC** ✅ | humans | Authorization code flow with PKCE (S256), `state` and `nonce`. Users are linked by issuer + subject (never by name or e-mail), and created on first sign-in. `group_bindings: {group: [{role, scope}]}` are stored as role bindings with source `group` and replaced at every sign-in. `allowed_domains` needs a verified e-mail; `allowed_groups` limits who may sign in. `auth.local_login: false` leaves password sign-in to owners only (break-glass). Any provider. Configure `issuer`, `client_id`, `client_secret`, `scopes`, a `groups_claim` → CECI groups mapping, and an optional `allowed_domains`. JIT user provisioning. Local login can be disabled once OIDC works (keep a break-glass admin). |
-| API tokens | scripts, CI | `ceci_pat_<id>_<secret>`; only the argon2/sha256 hash is stored; scoped (`env/test/**:read`), expiring, IP-restrictable. |
+| API tokens | scripts, CI | `ceci_pat_<id>_<secret>`; only the SHA-256 hash is stored; scoped (`env/test/**:read`), expiring. Limiting a token to IP ranges is *not built*. |
 | mTLS client cert | services | Principal = SAN URI `ceci://svc/<name>`. |
 | Unix peer creds *(not built)* | local services | uid/gid → service principal mapping. |
-| OIDC **as resource server** (optional) | services that already hold tokens from your IdP | Validate the JWT `Bearer` against the IdP JWKS; map `sub`/`client_id` to a principal. |
+| OIDC **as resource server** *(not built)* | services that already hold tokens from your IdP | Validate the JWT `Bearer` against the IdP JWKS; map `sub`/`client_id` to a principal. |
 
 ### 6.2 RBAC
 
@@ -330,10 +332,10 @@ Available CEL variables: `principal{id, kind, groups, role, attrs}`, `row{key, o
 
 ## 7. Audit, logs and tracing
 
-- **Every request** gets a `request_id` (accepted from `X-Request-ID` if present) and supports W3C `traceparent`. Both are returned in response headers and stored with audit events, so calls can be followed across services.
+- **Every request** gets a `request_id` (accepted from `X-Request-ID` if present) which is returned in the response header and stored with audit events, so calls can be followed across services. W3C `traceparent` is *not built*.
 - **Audit events** (append-only table):
-  `id, ts, request_id, trace_id, actor_id, actor_kind, auth_method, ip, user_agent, action, resource, env, outcome (allow|deny|error), reason, diff_summary, prev_hash, hash`
-- **Tamper evidence**: `hash = SHA256(prev_hash || canonical_json(event))`. `ceci audit verify` walks the chain. Daily a signed "anchor" (the head hash signed with the CA key) is written, and it can optionally be pushed to an external webhook/file so truncation is detectable too.
+  `id, ts, request_id, actor_id, actor_kind, auth_method, ip, user_agent, action, resource, env, outcome (allow|deny|error), reason, diff_summary, prev_hash, hash`
+- **Tamper evidence**: `hash = SHA256(prev_hash || canonical_json(event))`. `ceci audit verify` walks the chain. *Not built:* a daily signed "anchor" (the head hash signed with the CA key), optionally pushed to an external webhook/file, so that truncation is detectable too.
 - **Secrets are never written to the log.** Config changes record changed *key names* and value hashes, not values.
 - **What gets logged** (keeps the log small):
   | Event class | Default |
@@ -346,11 +348,11 @@ Available CEL variables: `principal{id, kind, groups, role, attrs}`, `row{key, o
   without breaking the other chain.
 - **Retention is configurable** (settings page or `ceci.yaml`), separately per class:
   `audit.retention.events: 365d`, `audit.retention.reads: 30d`, plus an optional size cap `audit.max_rows`. A daily job deletes old rows in small batches.
-  - **Pruning vs the hash chain**: before deleting, the job writes a `checkpoint` event that records the hash of the last deleted row. `ceci audit verify` starts from the oldest checkpoint, so pruning old rows does not look like tampering.
-- **Export**: `ceci audit export --since 30d > audit.jsonl`, or stream as JSONL to stdout/a file for Loki/ELK if you want to keep more than the retention window elsewhere.
+  - **Pruning vs the hash chain**: before deleting, the job stores the hash of the last deleted row in `settings`. `ceci audit verify` starts from it, so pruning old rows does not look like tampering.
+- **Export**: `audit.stream` writes every event as JSONL to stdout or a file, for Loki/ELK or if you want to keep more than the retention window elsewhere. A `ceci audit export` command is *not built*.
 - **App logs**: structured JSON (`log/slog`) to stdout, which suits pm2/journald.
 - **Metrics**: `/metrics` (Prometheus) — request counts and latency, KV ops, sweeper stats, cert expiry, auth failures.
-- **UI**: audit page filterable by actor, resource, env, outcome and request ID, with a "trace" view showing all events of one request ID or trace ID.
+- **UI**: audit page filterable by actor, resource, env, outcome and request ID. Filtering by one request ID shows everything that request did.
 
 ---
 
@@ -362,7 +364,6 @@ All JSON. Errors use RFC 9457 `application/problem+json`. Base path `/v1`.
 # Environments & network
 GET    /v1/envs
 POST   /v1/envs
-GET    /v1/envs/{env}
 PATCH  /v1/envs/{env}                       # incl. network policy
 DELETE /v1/envs/{env}
 
@@ -372,8 +373,8 @@ PUT    /v1/envs/{env}/configs/{name}        # body: content, format, message
 GET    /v1/envs/{env}/configs/{name}        # ?format=raw|json|dotenv|yaml|export &version=N
 GET    /v1/envs/{env}/configs/{name}/versions
 POST   /v1/envs/{env}/configs/{name}/rollback   {"version": 7}
-GET    /v1/configs/{name}                   # env auto-resolved from caller IP
-GET    /v1/compare?name=api.env&envs=dev,staging,prod&mode=keys|text
+GET    /v1/config/{name}                    # env auto-resolved from caller IP
+GET    /v1/compare?name=api.env&envs=dev,staging,prod   # key matrix, up to 8 environments
 
 # KV collections
 GET    /v1/envs/{env}/collections
@@ -381,7 +382,7 @@ POST   /v1/envs/{env}/collections
 PATCH  /v1/envs/{env}/collections/{coll}
 DELETE /v1/envs/{env}/collections/{coll}
 
-GET    /v1/envs/{env}/kv/{coll}             # ?prefix=&labels=&cursor=&limit=
+GET    /v1/envs/{env}/kv/{coll}             # ?prefix=&label=k=v&cursor=&limit=
 GET    /v1/envs/{env}/kv/{coll}/{key}       # ETag: "rev"
 PUT    /v1/envs/{env}/kv/{coll}/{key}       # {value, ttl?, labels?}  If-Match / If-None-Match
 PATCH  /v1/envs/{env}/kv/{coll}/{key}       # partial: ttl, labels, value
@@ -390,15 +391,15 @@ POST   /v1/envs/{env}/kv/{coll}/{key}/incr  {"by": 1}
 POST   /v1/envs/{env}/kv/{coll}/_batch      # atomic list of ops
 
 # Certificates & PKI
-GET    /v1/certs                            # ?expiring_within=30d&source=imported|issued; paged with &limit=&cursor=&sort=not_after|name (next cursor in X-Next-Cursor)
-POST   /v1/certs/import                     # multipart: pem/pfx (+password)
+GET    /v1/certs                            # ?status=&source=imported|issued|acme; paged with &limit=&cursor=&sort=not_after|name (next cursor in X-Next-Cursor)
+POST   /v1/certs/import                     # JSON: pem, or p12 as base64 (+password)
 POST   /v1/certs/issue                      # {name, profile, sans[], ttl, service}; profile may be short-client-24h|8h|4h (fixed ttl, capabilities extension)
 GET    /v1/cert-profiles                    # profiles (built-in: client, server, server+client, short-client-*); any signed-in principal
 GET    /v1/certs/{id}
-GET    /v1/certs/{id}/bundle                # ?format=pem|p12|zip (authz: owner service / admin)
+GET    /v1/certs/{id}/bundle                # ?format=json|pem|zip (authz: owner service / admin)
 POST   /v1/certs/{id}/renew
 POST   /v1/certs/{id}/revoke
-PUT    /v1/certs/{id}/bindings              # file sinks / reload hooks
+GET|POST /v1/certs/{id}/bindings            # file sinks / reload hooks; PUT|DELETE …/bindings/{n}, POST …/bindings/{n}/apply
 POST   /v1/enroll                           # {token, csr} → cert + chain (no auth other than token); ceci_flt_ fleet tokens add {hostname, machine_hash, os, arch, agent_version} (RFC-005 9.6)
 GET    /pki/ca.pem   /pki/crl.pem           # public; crl.pem: current intermediate's revocations + legacy rows
 GET    /pki/crl/{issuer-kid}.pem            # public; one CRL per intermediate, signed by it (RFC-005 7.4)
@@ -436,10 +437,9 @@ GET    /v1/audiences                        # (read on audiences)
 POST   /v1/audiences   PATCH/DELETE /v1/audiences/{name}   # scope/feature ceilings, max_ttl, require_mtls (admin on audiences)
 
 # Identity
-GET/POST/PATCH/DELETE  /v1/principals ...
-POST   /v1/principals/{id}/tokens
-POST   /v1/services/{svc}/enrollment-tokens
-GET/POST/DELETE        /v1/rolebindings ...
+GET/POST/PATCH/DELETE  /v1/principals ...   # role bindings are part of the principal
+GET/POST/DELETE        /v1/tokens ...       # {principal_id, name, scopes, ttl}
+GET/POST/DELETE        /v1/enroll-tokens ...
 
 # License (M5, RFC-005 section 5)
 GET    /v1/license                          # state, dates, features; never the file itself (any signed-in principal)
@@ -462,8 +462,8 @@ GET    /healthz  /readyz  /metrics
   `env:CECI_MASTER_KEY` · `file:/etc/ceci/master.key` (0400) · `cred:master.key` (Linux: a `systemd-creds` credential sealed to the TPM and host key, handed to the service by `LoadCredentialEncrypted=`) · `dpapi:C:\ProgramData\CECI\master.dpapi` (Windows: DPAPI, machine or service-account scope). All four load unattended at start ([RFC-006](docs/rfc/RFC-006-MASTER-KEY-SEALING.md)). Sealing is opt-in: `ceci kek seal --to systemd-creds|dpapi --out FILE` proves the sealed copy opens to the same key and the database before writing it, then prints the config line (and unit override); `ceci kek unseal` writes a plain copy for moving to new hardware. A sealed key does not open on other hardware, so keep an offline copy first (`ceci kek split`, Shamir K-of-N). `ceci doctor` names the key source and nudges a plain `file:` key on a host that can seal; `/v1/info` shows instance admins `master_key_source` (never the path). No PCR binding (updates never lock CECI out) and no direct TPM code. A `passphrase` prompt is **not planned**: RFC-005 (decision C13) keeps start-up unattended.
 - **Encrypted**: config versions marked secret (default: all config content), KV values in `encrypted` collections, private keys (CA and leaf), OIDC client secret, webhook secrets.
 - **Not encrypted** (needed for queries): KV keys, labels, expiry, cert metadata.
-- **Key rotation**: `ceci rotate-kek` re-wraps DEKs only, which is fast.
-- **Hardening**: TLS 1.2+ (1.3 preferred), HSTS, CSRF tokens on UI forms, `SameSite=Strict` cookies, strict CSP (no inline scripts), per-IP and per-principal rate limits, login backoff.
+- **Key rotation** *(not built)*: there is no way to change the master key of an existing database yet. The design is a `ceci rotate-kek` that re-wraps the DEKs only, which is fast.
+- **Hardening**: TLS 1.2+ (1.3 preferred), HSTS, CSRF tokens on UI forms, `SameSite=Strict` cookies, strict CSP (no inline scripts), a limit on failed sign-ins and fleet enrollments (10 in 15 minutes). General per-IP and per-principal rate limits are *not built*.
 - **Backups** ✅: `VACUUM INTO` a `.partial` file, `PRAGMA integrity_check` plus a master-key-check row, then rename; on `backup.schedule` (cron) into `backup.dir`, keeping `backup.keep`. The result is stored in `settings` (`backup.last`) and shown in Settings → Backups, `/v1/stats`, `/metrics` and `ceci doctor` (stale = no good copy for twice the schedule's gap). `ceci restore` refuses while CECI listens, verifies the file and that the current master key opens it, keeps the current database, then swaps. Backups stay encrypted with the same KEK, so **back up the KEK separately**.
 
 ### 9.1 Post-quantum baseline
@@ -488,6 +488,8 @@ The threat is a future quantum computer. Shor's algorithm breaks RSA and ellipti
 ---
 
 ## 10. SQLite schema (core tables)
+
+This is the first design. The tables as built are in `internal/store/migrations`, and differ in places (for example, there is no `trace_id` or `json_schema` column).
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -590,8 +592,8 @@ CREATE TABLE settings (k TEXT PRIMARY KEY, v TEXT);   -- schema_version, CA ids,
 **App-like behaviour**
 - Instant navigation (client-side router), no full page reloads.
 - **Command palette** (`⌘K` / `Ctrl+K`): jump to any config, collection, key or cert; run actions ("issue cert for…", "compare api.env").
-- **Live updates** over Server-Sent Events (`/v1/events`): KV changes, TTL countdowns, new audit rows and cert renewals appear without refreshing.
-- Optimistic edits that roll back on a `409 Conflict` (ETag mismatch) with a "someone changed this" diff.
+- **Live updates** over Server-Sent Events (`/v1/projects/{p}/events`): config and KV changes appear without refreshing. Live audit rows and cert renewals are *not built*.
+- An edit based on an old version is refused with a "someone changed this" message and a *Reload* button. A diff of the two edits is *not built*.
 - Keyboard shortcuts, dark/light theme, toasts with undo for deletes.
 - Installable as a **PWA** (opens in its own window like a desktop app).
 
@@ -613,11 +615,11 @@ CREATE TABLE settings (k TEXT PRIMARY KEY, v TEXT);   -- schema_version, CA ids,
 
 Pages:
 - **Dashboard**: expiring certs, recent changes, denied requests, KV collection sizes.
-- **Configs**: editor, version history, compare (key matrix or text merge view), copy key to other envs.
+- **Configs**: editor, version history, compare (key matrix or read-only text merge view). Copying a key to other envs is *not built*.
 - **Collections**: table browser with key/value/TTL/labels, inline edit, a "time left" column, an RLS policy editor with a test panel.
 - **Certificates**: inventory with expiry bands, import, issue, download bundle, bindings, revoke.
-- **Services**: service principals, enrollment tokens, issued certs, unix uid mappings, connection snippets.
-- **Audit**: filterable log, request/trace view, chain-verify button.
+- **Services**: service principals, enrollment tokens, issued certs, connection snippets.
+- **Audit**: filterable log, chain-verify button.
 - **Settings**: environments and network policies, auth (local/OIDC), notifications, backups, CA.
 
 Prod is always tinted (red top border) so you know which environment you are editing.
@@ -629,8 +631,11 @@ Prod is always tinted (red top border) so you know which environment you are edi
 ```
 ceci init                     # create db, KEK, CA, first admin, server cert
 ceci serve [--config ceci.yaml]
-ceci admin create-user | reset-password | disable-local-login
-ceci ca show | rotate-intermediate
+ceci doctor | health
+ceci service install | start | stop | status | remove   # Windows
+ceci admin reset-password NAME | reset-totp NAME
+ceci ca show | rotate-intermediate | rotate-codesign
+ceci kek split | combine | seal | unseal
 ceci license show | apply FILE [--force --reason R] | verify FILE [--keys F] | reset-clock --reason R
 ceci enroll --server URL --token T --out DIR [--ca-fingerprint sha256:…]   # fleet tokens: [--agent-config FILE] [--machine-id ID]
 ceci renew  --server URL --dir DIR [--if-expiring 30d]
@@ -638,16 +643,15 @@ ceci sign-cert --project P [--ttl 1h] [--out DIR] [--wait] | --request ID   # co
 ceci verify-bundle --digest ALG:HEX (--attestation F --release-keys F | --sig F --cert F --ca F --root F [--crl F]) [--online URL]   # offline check of either path
 ceci agent  --config agent.yaml           # renew certs + file sinks on remote hosts; short-lived identities renew at 50% ± 10%; trust_stream: true reacts to CA rotations/revocations at once; sends a heartbeat after each check
 ceci run --env ENV [--config NAME]... [--cert NAME] -- CMD...   # inject config + certs, run CMD
-ceci kv get|set|del|ls ENV/COLL/KEY
-ceci config get|put|diff ENV/NAME [ENV2]
-ceci cert ls --expiring 30d | import | issue | revoke
-ceci audit verify | export
-ceci backup --out FILE | restore FILE
-ceci rotate-kek
+ceci audit verify | prune
+ceci backup --out FILE
+ceci restore [--yes] FILE
 ceci version
 ```
 
-The client commands read `CECI_SERVER`, `CECI_TOKEN` or `CECI_CERT/CECI_KEY/CECI_CA` from the environment, or a profile file at `~/.config/ceci/config.yaml`.
+*Not built:* `ceci kv`, `ceci config`, `ceci cert`, `ceci audit export`, `ceci rotate-kek`, `ceci admin create-user` and `disable-local-login`. Use the web app or the API for the first three; `auth.local_login: false` turns password sign-in off for everyone but owners.
+
+The client commands read `CECI_SERVER`, `CECI_TOKEN` or `CECI_CERT/CECI_KEY/CECI_CA` from the environment. A profile file is *not built*.
 
 ---
 
@@ -682,7 +686,8 @@ inject:
 master_key: file:/etc/ceci/master.key   # or env:CECI_MASTER_KEY, cred:master.key, dpapi:PATH
 
 auth:
-  local: { enabled: true, totp: optional }
+  local_login: true              # false once OIDC works: then only owners can use a password
+  totp: optional                 # optional | required
   oidc:
     enabled: false
     issuer: https://auth.example.com/realms/main
@@ -690,7 +695,9 @@ auth:
     client_secret: env:CECI_OIDC_SECRET
     scopes: [openid, profile, email, groups]
     groups_claim: groups
-    group_role_map: { ceci-admins: admin, devs: editor }
+    group_bindings:
+      ceci-admins: [{ role: admin, scope: "**" }]
+      devs: [{ role: editor, scope: "proj/shop/env/dev/**" }]
   jwt:
     rotate_every: 7d             # JWT signing key; the next one is in the JWKS 24h before it signs (minimum 2d)
 
@@ -701,7 +708,7 @@ audit:
     events: 365d                 # writes, auth, denials, reveals
     reads: 30d                   # sampled service reads
   max_rows: 0                    # 0 = no cap
-  stream: stdout                 # stdout | none | file:/var/log/ceci/audit.jsonl
+  stream: none                   # none | stdout | file:/var/log/ceci/audit.jsonl
 
 kv:
   sweep_interval: 30s
@@ -718,15 +725,15 @@ license:
   trust_bundle: ""               # vendor keys for license files; only read by builds without built-in keys
 ```
 
-Every key can also be set with an environment variable: `CECI_LISTEN`, `CECI_AUTH_OIDC_ISSUER`, …
+The common keys can also be set with an environment variable: `CECI_LISTEN`, `CECI_AUTH_OIDC_ISSUER`, … (`applyEnv` in `internal/config/config.go` has the full list).
 
 ---
 
 ## 14. Distribution
 
-**Release artifacts** (GoReleaser): `ceci_<ver>_{linux,darwin,windows}_{amd64,arm64}.tar.gz`, checksums, a cosign signature, `ghcr.io/<you>/ceci:<ver>` (distroless, ~15 MB), and `.deb`/`.rpm`.
+**Release artifacts** (GoReleaser): `ceci_<ver>_{linux,darwin,windows}_{amd64,arm64}.tar.gz` (`.zip` on Windows), checksums and `ghcr.io/sepiolina/ceci:<ver>` (distroless). A cosign signature and `.deb`/`.rpm` packages are *not built*.
 
-**`install.sh`**: detect OS/arch → download and verify checksum → `/usr/local/bin/ceci` → create the `ceci` user and `/var/lib/ceci` → optionally install the systemd unit or pm2 file → run `ceci init`.
+**`install.sh`**: installs a program you built or downloaded yourself (`BIN=…`) → `/usr/local/bin/ceci` → create the `ceci` user and `/var/lib/ceci` → run `ceci init` → install and start the systemd unit, or print the pm2 command. Downloading a release and checking its checksum is *not built*.
 
 **pm2 — `ecosystem.config.js`**
 ```js
@@ -748,12 +755,12 @@ module.exports = {
 Services under pm2 use CECI like this:
 ```js
 { name: "billing", script: "ceci", interpreter: "none",
-  args: "run --svc billing --env prod -- node /srv/billing/server.js" }
+  args: "run --env prod --config billing.env --cert billing -- node /srv/billing/server.js" }
 ```
 
-**systemd** (`ceci.service`): `User=ceci`, `RuntimeDirectory=ceci`, `StateDirectory=ceci`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ExecReload=/bin/kill -HUP $MAINPID` (reloads config and TLS).
+**systemd** (`ceci.service`): `User=ceci`, `RuntimeDirectory=ceci`, `StateDirectory=ceci`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `PrivateTmp=yes`. Changed settings need a restart.
 
-**Docker**: `docker run -v ceci-data:/var/lib/ceci -p 8443:8443 -e CECI_MASTER_KEY=… ghcr.io/<you>/ceci`.
+**Docker**: `docker run -v ceci-data:/data -p 8080:8080 -p 8443:8443 -e CECI_TLS_INTERNAL=true ghcr.io/sepiolina/ceci`.
 
 **`cecipack` (release wizard)**: a separate binary (`cmd/cecipack`, Charm huh/lipgloss/bubbletea) that builds `release/CECI.zip` for a chosen OS/arch and runner (script, pm2, systemd). It cross-compiles `ceci` (CGO-free), renders the templates in `internal/pack/templates` (CRLF for Windows), and writes `release.json` and `SHA256SUMS`. It can also seed a *prefilled* release: projects, app principals, tokens and mTLS certificates are created in-process, and the secrets go to a file outside the zip. `cecipack test` unpacks a zip, checks it, and, when the zip targets the current platform, starts it on free ports, signs in, round-trips a config, and calls the API with an app token and over mTLS. `ceci serve` binds every port before it prints its "CECI is running" box in a terminal, and explains a busy port in plain words (Winsock error codes included).
 
@@ -763,34 +770,32 @@ Services under pm2 use CECI like this:
 
 **CI** (`.github/workflows/ci.yml`): Ubuntu and Windows run web build, `go vet`, `go test`, `cecipack build --test` (live), and on Windows a real service install → start → `/readyz` → doctor → stop → remove. `release.yml` publishes zips and `cecipack` binaries for `v*` tags.
 
-**Graceful lifecycle**: SIGTERM → stop accepting → drain (10 s) → WAL checkpoint → exit. SIGHUP → reload config, TLS certs and OIDC settings without a restart.
+**Graceful lifecycle**: SIGTERM → stop accepting → drain (10 s) → WAL checkpoint → exit. Reloading settings on SIGHUP is *not built*.
 
 ---
 
 ## 15. Project layout
 
 ```
-ceci/
-  cmd/ceci/main.go              # cobra-style subcommands
-  internal/
-    server/      # router, middleware (reqid, realip, ippolicy, authn, authz, audit)
-    store/       # sqlite, migrations (embedded .sql), writer queue
-    crypto/      # KEK/DEK envelope, argon2
-    configs/     # parse (dotenv/json/yaml/toml), diff, versions
-    kv/          # collections, ttl sweeper, rls
-    pki/         # CA, issue, import, CRL, renew, bindings/file sinks
-    identity/    # users, tokens, oidc, mtls, unix peercred, rbac
-    policy/      # CEL env + compile cache
-    audit/       # hash chain, export, verify
-    notify/      # webhooks, smtp
-    webui/       # embed.FS of web/dist + SPA fallback handler
-    agent/       # ceci agent / run / enroll client side
-  web/                          # Svelte 5 + Vite SPA (built into web/dist)
-    src/routes/  src/lib/api/  src/lib/components/
-  Makefile                      # make web && make build → single binary
-  migrations/
-  deploy/ ecosystem.config.js  ceci.service  install.sh  Dockerfile
-  .goreleaser.yaml
+cmd/
+  ceci/          # the program: server and command line
+  ceci-license/  # makes vendor keys and signs license files (not shipped)
+  cecipack/      # release wizard
+internal/
+  server/        # router, middleware, every API handler
+  store/         # SQLite, migrations (embedded .sql), single writer
+  config/ app/   # ceci.yaml, wiring
+  crypto/ shamir/        # master key and data keys, argon2id, offline key shares
+  auth/ policy/          # users, tokens, roles, scopes; CEL for row-level security
+  configs/ interp/       # config formats, secrets; ${kv:…} references
+  pki/ certs/ dnsupd/    # CA, certificates, ACME, file sinks, notices; DNS updates
+  sigenv/ license/ attest/ tokens/ trust/   # signed envelope, license, release keys, JWTs, trust events
+  fleet/ agent/          # hosts and fleet tokens; `ceci agent`
+  audit/ backup/ pack/   # hash chains, backups, release zips
+  webui/                 # the built web app, embedded
+pkg/verify/      # checks CECI's tokens, certificates and attestations in other programs
+web/             # Svelte 5 + Vite app
+deploy/  docs/  Makefile  .goreleaser.yaml
 ```
 
 ---
@@ -803,10 +808,26 @@ ceci/
 | **M2: PKI and mTLS** ✅ | Internal CA, issue/import/track certs, expiry notifier, bundle download, `enroll`, mTLS auth, CRL/deny-list, file sinks + reload hooks, `ceci run`. |
 | **Projects + easy mode** ✅ | Projects with their own environments, project switcher, all-projects home, getting-started checklist, New project and Connect an app dialogs. |
 | **Release wizard** ✅ | `cecipack`: wizard + `build`/`test` commands, plug-and-play `CECI.zip` for Windows/Linux with script, pm2, systemd or a Windows service, optional prefilled secrets, live self-test; `ceci doctor`; CI on Linux + Windows and tagged releases. |
-| **M3: access** ✅ | Per-environment network policies (allow/deny CIDRs, require mTLS), OIDC sign-in with PKCE, JIT users and group → role bindings, `local_login: false` with owner break-glass, RLS with CEL per action + test panel. Then: IP auto-map, four-eyes approval for config changes, TOTP with recovery codes. Still to do: CEL IP rules, OIDC as resource server. |
-| **M4: polish** ✅ | Scheduled backups (cron schedule, integrity-checked copies, keep N, status in UI/doctor/metrics) + `ceci restore`; `/metrics` (Prometheus text format, no client library); live updates over SSE (`?watch=1` per collection, `/events` per project, every event re-checked against roles, private rows, RLS and network policy); `ceci agent` (identity renewal, owned-certificate sync, reload hooks, systemd unit, Windows service). Then: GoReleaser (archives for 6 platforms, SHA256SUMS, multi-arch image on ghcr.io, one GitHub release with the cecipack zips) and a hardened image (distroless, non-root, `ceci health` HEALTHCHECK, `CECI_TLS_INTERNAL`/`CECI_TLS_HOSTS`). Still to do: text merge view, install script. |
-| **M5: zero-trust control plane** (in progress) | Planned in [`docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md`](docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md), tracked in [`docs/rfc/M5-PROGRESS.md`](docs/rfc/M5-PROGRESS.md). Done: OID registry and release guard, signed envelope (`internal/sigenv`, `ceci-license`), license controller (`internal/license`, `/v1/license`, `ceci license`, Settings → License, banner, metrics; the first gate is `feature:codesign` for new signer certificates), trust event stream (`/v1/trust/events`) and per-issuer CRLs with CRL Distribution Points in new leaves, service JWTs for downstream services (`POST /v1/auth/token`, `/.well-known/jwks.json`, audiences, key rotation, `pkg/verify`). Capability certificates: short-lived client profiles (`short-client-24h/8h/4h`, `GET /v1/cert-profiles`) whose non-critical `id-ceci-ce-capabilities` extension records the service's roles, scopes, place, entitlements and license state at issue time, plus the `id-ceci-cp-shortLived-v1` policy; the agent renews them at 50% ± 10% and can follow the trust stream. Code signing, path A: a separate code-signing CA (never trusted for mTLS), short-lived signer certificates for keys that stay with the signer (`ceci sign-cert`, 15 min–24 h, gated by `feature:codesign`), artifact receipts, revocation with trust events and CRLs, and a built-in `signer` role. Four-eyes code signing (a second person approves each certificate or signature), path B release attestations signed with CECI's release keys (`/pki/release-keys.json`, rotation and withdrawal), `ceci verify-bundle` for offline checks, and a per-project Code signing page. Host inventory: a `hosts` table, agent heartbeats over mTLS (`POST /v1/agent/heartbeat`, flushed once a minute), `GET /v1/projects/{p}/hosts` with search, filters, stale/renew-due status and keyset paging, paging for `/v1/certs`, `seats_used` in the license status and the `ceci_hosts` metric. Fleet enrollment: reusable fleet tokens limited by networks, uses and time (`ceci_flt_`, gated by `feature:fleet` and the seat cap), one certificate per host with `ceci://host/<id>`, reinstall handling, bulk revoke of up to 5,000 hosts in one transaction, and a per-project Fleet page. Custom roles (`/v1/roles`, Settings → Roles), checked by perm everywhere a role is looked up. CECI's OIDs use its IANA enterprise number, 68178. A database written by a newer CECI is now refused at start and by `ceci restore`. |
-| Later | Litestream guide. Built since: ACME client for public certificates (RFC-007), config references `${kv:…}` (RFC-005), TPM/DPAPI-sealed KEK (RFC-006). |
+| **M3: access** ✅ | Per-environment network policies (allow/deny CIDRs, require mTLS), OIDC sign-in with PKCE, JIT users and group → role bindings, `local_login: false` with owner break-glass, RLS with CEL per action + test panel. Then: IP auto-map, four-eyes approval for config changes, TOTP with recovery codes. Not built: CEL IP rules, OIDC as resource server. |
+| **M4: polish** ✅ | Scheduled backups (cron schedule, integrity-checked copies, keep N, status in UI/doctor/metrics) + `ceci restore`; `/metrics` (Prometheus text format, no client library); live updates over SSE (`?watch=1` per collection, `/events` per project, every event re-checked against roles, private rows, RLS and network policy); `ceci agent` (identity renewal, owned-certificate sync, reload hooks, systemd unit, Windows service). Then: GoReleaser (archives for 6 platforms, SHA256SUMS, multi-arch image on ghcr.io, one GitHub release with the cecipack zips) and a hardened image (distroless, non-root, `ceci health` HEALTHCHECK, `CECI_TLS_INTERNAL`/`CECI_TLS_HOSTS`). Also built: the text merge view (two columns, read-only) and `install.sh` for a program you built. |
+| **M5: zero-trust control plane** ✅ | Designed in [`docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md`](docs/rfc/RFC-005-ZERO-TRUST-CONTROL-PLANE.md), tracked in [`docs/rfc/M5-PROGRESS.md`](docs/rfc/M5-PROGRESS.md). Built: OID registry and release guard, signed envelope (`internal/sigenv`, `ceci-license`), license controller (`internal/license`, `/v1/license`, `ceci license`, Settings → License, banner, metrics; the first gate is `feature:codesign` for new signer certificates), trust event stream (`/v1/trust/events`) and per-issuer CRLs with CRL Distribution Points in new leaves, service JWTs for downstream services (`POST /v1/auth/token`, `/.well-known/jwks.json`, audiences, key rotation, `pkg/verify`). Capability certificates: short-lived client profiles (`short-client-24h/8h/4h`, `GET /v1/cert-profiles`) whose non-critical `id-ceci-ce-capabilities` extension records the service's roles, scopes, place, entitlements and license state at issue time, plus the `id-ceci-cp-shortLived-v1` policy; the agent renews them at 50% ± 10% and can follow the trust stream. Code signing, path A: a separate code-signing CA (never trusted for mTLS), short-lived signer certificates for keys that stay with the signer (`ceci sign-cert`, 15 min–24 h, gated by `feature:codesign`), artifact receipts, revocation with trust events and CRLs, and a built-in `signer` role. Four-eyes code signing (a second person approves each certificate or signature), path B release attestations signed with CECI's release keys (`/pki/release-keys.json`, rotation and withdrawal), `ceci verify-bundle` for offline checks, and a per-project Code signing page. Host inventory: a `hosts` table, agent heartbeats over mTLS (`POST /v1/agent/heartbeat`, flushed once a minute), `GET /v1/projects/{p}/hosts` with search, filters, stale/renew-due status and keyset paging, paging for `/v1/certs`, `seats_used` in the license status and the `ceci_hosts` metric. Fleet enrollment: reusable fleet tokens limited by networks, uses and time (`ceci_flt_`, gated by `feature:fleet` and the seat cap), one certificate per host with `ceci://host/<id>`, reinstall handling, bulk revoke of up to 5,000 hosts in one transaction, and a per-project Fleet page. Custom roles (`/v1/roles`, Settings → Roles), checked by perm everywhere a role is looked up. KV references in configs (`${kv:…}`). Offline Shamir shares of the master key (`ceci kek split`/`combine`). CECI's OIDs use its IANA enterprise number, 68178. A database written by a newer CECI is now refused at start and by `ceci restore`. |
+| **After M5** ✅ | ACME client for public certificates (RFC-007), master key sealed with systemd-creds or DPAPI (RFC-006), ML-DSA-65 signatures on licenses and release attestations (RFC-005 §4.7), built-in license vendor keys. |
+
+**Described in this document but not built** (checked against the code on 2026-12-24):
+
+| Area | Not built |
+|---|---|
+| Master key | Changing the key of an existing database (`ceci rotate-kek`, §9) |
+| Access | CEL IP rules, `ui_allow_cidrs` and a separate admin listener (§5.2); OIDC as resource server and API tokens limited to IP ranges (§6.1); general rate limits (§9) |
+| Same-host services | Unix socket listener and peer credentials (§3, §5.4, §6.1) |
+| Configs | Three-column merge view, copying a key to other environments, `${cert:…}` and cross-environment references (§5.1) |
+| Collections | JSON Schema for values, `audit_expiry` (§5.3) |
+| Certificates | Offline root key, SMTP notices, `.p12` in file sinks, webhooks as reload hooks (§5.4) |
+| Audit | Signed daily anchors, `traceparent`, `ceci audit export` (§7) |
+| Web app | Live audit rows and renewals, a diff on edit conflicts (§11) |
+| CLI | `ceci kv`, `ceci config`, `ceci cert`, `ceci admin create-user`, profile file (§12) |
+| Distribution | cosign signature, `.deb`/`.rpm`, an installer that downloads releases, reload on SIGHUP (§14) |
+| Guides | Backups with Litestream |
 
 ---
 

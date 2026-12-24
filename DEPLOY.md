@@ -249,6 +249,29 @@ or into this repository.**
 
 To renew, make a new file with later dates and upload it the same way.
 
+### Before you sign your first release
+
+Skip this unless you use code signing **and** another program will check the release signatures that CECI makes.
+
+CECI signs releases with two keys, Ed25519 and ML-DSA-65, and a checker must accept both. If your checker doesn't know
+ML-DSA-65 yet, tell CECI to use Ed25519 only, **before the first release is signed**. In `/etc/ceci/ceci.yaml`, under
+`pki:`, change `release_keys` from `hybrid` to `ed25519`:
+
+```yaml
+pki:
+  release_keys: ed25519
+```
+
+Then run `sudo systemctl restart ceci`. The signatures are then no longer safe against a future quantum computer, so
+keep the default (`hybrid`) if your checker can handle it.
+
+**Already signed something?** The setting only applies to new keys. After the restart, an owner also has to rotate the
+release keys (`POST /v1/pki/release-keys/rotate` with a `reason`), and your checker needs the new
+`/pki/release-keys.json`. Releases signed before that keep their two signatures.
+
+`ceci verify-bundle` checks both kinds. GIGI UI (Gembarq) doesn't check CECI's release signatures today, so it doesn't
+need this setting. Its own packages are signed separately, with Ed25519.
+
 ## Updating CECI later
 
 1. Build and copy the new version: repeat steps 1 and 2.
