@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Accepted; being implemented PR by PR (see [`M5-PROGRESS.md`](M5-PROGRESS.md)). Decisions C3, C5, C7, C9, C10, C13 locked by Mai on 2026-12-11 (PR #6 review). |
+| Status | **Built**: all 13 PRs are merged (see [`M5-PROGRESS.md`](M5-PROGRESS.md)). Decisions C3, C5, C7, C9, C10, C13 locked by Mai on 2026-12-11 (PR #6 review). |
 | Baseline | `main` at `0bf4f47` (v0.1.0-rc1, milestone M4 complete) |
 | Covers | M5A license controller · M5B capability certs and scoped JWTs · M5C code-signing sub-CA · M5D fleet enrollment · M5E platform polish |
 | Companion | [`OID-REGISTRY.md`](OID-REGISTRY.md) (normative for every OID used here) |

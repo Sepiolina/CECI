@@ -32,8 +32,12 @@ See [DESIGN.md](DESIGN.md) for the full design and roadmap.
 |---|---|
 | M1 core: configs, compare, KV, encryption, local auth, tokens, audit, web app, pm2/systemd | **done** |
 | M2 certificates: internal CA, tracking + expiry alerts, bundle download, mTLS, file injection | **done** |
-| M3 access: IP allow-lists per env, OIDC sign-in, row-level security, IP auto-map, four-eyes approval, TOTP | **done** (CEL IP rules and OIDC tokens from services come later) |
-| M4 polish: scheduled backups + restore, Prometheus metrics, live updates (SSE), `ceci agent`, GoReleaser + Docker image | **done** (merge view comes later) |
+| M3 access: IP allow-lists per env, OIDC sign-in, row-level security, IP auto-map, four-eyes approval, TOTP | **done**. Not built: custom IP rules written in CEL, and services signing in with a token from another OIDC provider |
+| M4 polish: scheduled backups + restore, Prometheus metrics, live updates (SSE), `ceci agent`, GoReleaser + Docker image | **done** |
+| M5 zero-trust control plane: license, short-lived JWTs for services, code signing, fleet enrollment, custom roles, `${kv:…}` references, master key backup shares | **done** |
+
+Since M5: public certificates through ACME, a master key sealed to the machine, and ML-DSA-65 signatures.
+[DESIGN.md §16](DESIGN.md#16-roadmap) lists what the design describes but CECI does not have yet.
 
 ## Quick start
 
@@ -406,13 +410,18 @@ ceci admin    reset-password NAME | reset-totp NAME
 ceci audit    verify | prune
 ceci backup   --out FILE
 ceci restore  [--yes] BACKUP.db                     # with CECI stopped
-ceci ca       show | rotate-intermediate
+ceci ca       show | rotate-intermediate | rotate-codesign
+ceci license  show | apply FILE | verify FILE | reset-clock
+ceci kek      split | combine | seal | unseal       # master key: backup shares, sealing to this machine
+ceci health                                         # exit 0 when CECI is ready
 
 # on a service host
 ceci enroll   --server URL --token T --ca-fingerprint FP --out DIR
 ceci renew    --server URL --dir DIR [--if-expiring 30d]
 ceci run      [--project P] [--env E] [--config NAME]... [--cert NAME] -- CMD ARGS
 ceci agent    [--config agent.yaml] [--once] | --example | --systemd
+ceci sign-cert     --project P [--ttl 1h] [--out DIR] [--wait]   # code-signing certificate
+ceci verify-bundle --digest ALG:HEX --attestation F --release-keys F   # check a signature offline
 ceci version
 ```
 
