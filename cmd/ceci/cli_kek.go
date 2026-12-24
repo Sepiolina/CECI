@@ -16,12 +16,18 @@ import (
 	"ceci/internal/shamir"
 )
 
+// ceci kek rotate is in cli_kek_rotate.go, seal and unseal in cli_kek_seal.go.
+//
 // ceci kek split|combine: offline Shamir splitting of cold backup copies of
 // the master key (RFC-005 section 10.3, decision C13). Neither command talks
 // to a server or opens a network connection, and neither is ever needed to
 // start CECI: the running key file is not changed.
 
 const kekUsage = `Usage:
+  ceci kek rotate [--config FILE] [--env-file FILE] [--out FILE] [--yes]
+      give the database a new master key, for example after the old one leaked (CECI
+      stopped). A file: key is replaced where it is and the old one kept next to it;
+      any other source needs --out for the new key. If it is interrupted, run it again.
   ceci kek split --threshold K --shares N --out DIR [--key file:PATH|env:VAR] [--config FILE]
       write share-1.txt … share-N.txt to DIR; any K of them rebuild the master key
       (default key: master_key from the config). Store the shares apart.
@@ -45,6 +51,8 @@ func cmdKEK(args []string) error {
 		return exitCode(2)
 	}
 	switch args[0] {
+	case "rotate":
+		return cmdKEKRotate(args[1:])
 	case "split":
 		return cmdKEKSplit(args[1:])
 	case "combine":

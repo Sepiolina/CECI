@@ -354,6 +354,8 @@ longer than the schedule allows.
 
 Restore with CECI stopped: `ceci restore <data_dir>/backups/ceci-….db`. It checks the file and that it
 was made with your master key, keeps the current database as `ceci.db.before-restore-…`, then swaps it.
+If the master key leaked, change it with CECI stopped: `ceci kek rotate` ([steps](DEPLOY.md#changing-the-master-key)).
+A backup from before that needs the old key: `ceci restore --backup-key file:OLDKEY …`.
 Backups are encrypted with the master key: **keep a copy of `master.key` somewhere else**, and put
 `backup.dir` on another disk or a synced folder to survive a failed disk.
 

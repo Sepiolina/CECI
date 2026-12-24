@@ -16,7 +16,8 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed migrations/*.sql
@@ -60,6 +61,58 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	r.SetMaxOpenConns(8)
 	s.R = r
 	return s, nil
+}
+
+// ErrInUse: another process has the database open.
+var ErrInUse = errors.New("the database is in use")
+
+// OpenExclusive opens an existing database for one offline job: nothing else
+// can open it until Close, and it fails with ErrInUse while something else
+// (a running CECI) has it open. Reads and writes share one connection, so
+// inside Tx neither W nor R may be used. Commits are flushed to disk.
+func OpenExclusive(ctx context.Context, path string) (*Store, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	// locking_mode has to come before the first access, so it leads.
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(2000)&_pragma=locking_mode(EXCLUSIVE)"+
+		"&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(FULL)&_txlock=exclusive")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetConnMaxLifetime(0)
+	s := &Store{W: db, R: db, path: path}
+	// An empty write transaction takes the lock; the connection then keeps it.
+	err = s.Tx(ctx, func(*Tx) error { return nil })
+	if err == nil {
+		err = s.migrate(ctx)
+	}
+	if err != nil {
+		db.Close()
+		var se *sqlite.Error
+		if errors.As(err, &se) && se.Code()&0xff == sqlite3.SQLITE_BUSY {
+			return nil, ErrInUse
+		}
+		return nil, err
+	}
+	return s, nil
+}
+
+// Compact rewrites the database file without its free pages, which can still
+// hold old versions of changed rows, and empties the write-ahead log.
+func (s *Store) Compact(ctx context.Context) error {
+	if _, err := s.W.ExecContext(ctx, "VACUUM"); err != nil {
+		return err
+	}
+	var busy, logged, moved int
+	if err := s.W.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logged, &moved); err != nil {
+		return err
+	}
+	if busy != 0 {
+		return ErrInUse
+	}
+	return nil
 }
 
 func (s *Store) Close() error {

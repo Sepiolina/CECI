@@ -193,6 +193,18 @@ What landed (one PR instead of three, since the pieces are small and share their
   DPAPI round trip in both scopes plus tamper refusal and an end-to-end `kek seal --to dpapi`.
 - Not yet: a manual check on a TPM VM, and an operations guide page beyond DESIGN.md.
 
+## 10. Changing a sealed key
+
+`ceci kek rotate` (DESIGN.md section 9) gives the database a new master key. It cannot write a sealed key back, so
+with `cred:` and `dpapi:` it needs `--out FILE`, and the new key is sealed afterwards:
+
+1. Stop CECI, then change the key. On Linux only the unit can open the credential, so run it in a transient one:
+   `sudo systemd-run -P --wait -p LoadCredentialEncrypted=master.key:/etc/ceci/master.cred -p User=ceci
+   ceci kek rotate --yes --config /etc/ceci/ceci.yaml --out /var/lib/ceci/master-new.key`.
+   On Windows, run `ceci kek rotate --out FILE` (with a service-scope blob, as the service account).
+2. Seal the new file under a new name with `ceci kek seal --key file:FILE …`, and switch the unit or `ceci.yaml` to it.
+3. Keep an offline copy (`ceci kek split --key file:FILE`), start CECI, run `ceci doctor`, delete the plain file.
+
 ## Sources
 
 - systemd-creds(1): <https://man7.org/linux/man-pages/man1/systemd-creds.1.html>
