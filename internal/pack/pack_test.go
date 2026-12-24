@@ -119,6 +119,57 @@ func TestRender(t *testing.T) {
 	}
 }
 
+// TestZipModes: permissions in the zip do not depend on the computer that
+// builds it (a private temp folder, or Windows without an executable bit).
+func TestZipModes(t *testing.T) {
+	base := t.TempDir()
+	want := map[string]os.FileMode{
+		"CECI/":                   os.ModeDir | 0o755,
+		"CECI/ceci":               0o755,
+		"CECI/install-service.sh": 0o755,
+		"CECI/ceci.yaml":          0o644,
+		"CECI/.env":               0o600,
+		"CECI/data/":              os.ModeDir | 0o700,
+		"CECI/data/master.key":    0o600,
+		"CECI/certs/":             os.ModeDir | 0o755,
+		"CECI/certs/ca.pem":       0o644,
+		"CECI/certs/shop/":        os.ModeDir | 0o755,
+		"CECI/certs/shop/key.pem": 0o600,
+	}
+	for name := range want {
+		p := filepath.Join(base, filepath.FromSlash(name))
+		if strings.HasSuffix(name, "/") {
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := filepath.Join(t.TempDir(), "CECI.zip")
+	if _, err := zipDir(base, "CECI", out); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.OpenReader(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	if len(zr.File) != len(want) {
+		t.Errorf("%d entries, want %d", len(zr.File), len(want))
+	}
+	for _, f := range zr.File {
+		if f.Mode() != want[f.Name] {
+			t.Errorf("%s: mode %v, want %v", f.Name, f.Mode(), want[f.Name])
+		}
+	}
+}
+
 // TestBuildAndTest compiles ceci for this computer, builds a pre-filled
 // release with a project and an app, and runs the live self-test on it.
 func TestBuildAndTest(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -31,8 +32,28 @@ func (r releaseInfo) write(dir string) error {
 	return os.WriteFile(filepath.Join(dir, "release.json"), append(b, '\n'), 0o644)
 }
 
-// zipDir writes base/name (a folder) to out as a zip whose root is name/.
-// Unix permissions are kept so ceci and the .sh scripts stay executable.
+// releaseMode is the Unix permission of a file or folder in a release; rel is
+// its path inside the CECI folder. It goes by name, not by the mode on disk:
+// Windows has no executable bit, and the staging folder is private to the
+// person who builds, so the 'ceci' service user could not open it.
+func releaseMode(rel string, dir bool) os.FileMode {
+	base := path.Base(rel)
+	private := rel == "data" || strings.HasPrefix(rel, "data/")
+	switch {
+	case dir && private:
+		return os.ModeDir | 0o700
+	case dir:
+		return os.ModeDir | 0o755
+	case private, rel == ".env", base == "key.pem":
+		return 0o600
+	case rel == "ceci", path.Ext(rel) == ".sh":
+		return 0o755
+	}
+	return 0o644
+}
+
+// zipDir writes base/name (a folder) to out as a zip whose root is name/,
+// with the permissions of releaseMode.
 func zipDir(base, name, out string) ([]string, error) {
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 		return nil, err
@@ -59,6 +80,7 @@ func zipDir(base, name, out string) ([]string, error) {
 			return err
 		}
 		h.Name = rel
+		h.SetMode(releaseMode(strings.TrimPrefix(strings.TrimPrefix(rel, name), "/"), d.IsDir()))
 		h.Modified = time.Now()
 		if d.IsDir() {
 			h.Name += "/"

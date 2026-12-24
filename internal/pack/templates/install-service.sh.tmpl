@@ -15,6 +15,9 @@ fi
 id ceci >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$DIR" --shell /usr/sbin/nologin ceci
 chown -R ceci:ceci "$DIR/data"
 chmod 700 "$DIR/data"
+# The service and check.sh run as 'ceci': it must be able to open this folder and read .env.
+chmod 755 "$DIR" "$DIR/ceci"
+if [ -f "$DIR/.env" ]; then chgrp ceci "$DIR/.env"; chmod 640 "$DIR/.env"; fi
 if ! runuser -u ceci -- test -x "$DIR/ceci"; then
   echo "The 'ceci' user cannot reach $DIR (a home folder is usually private)."
   echo "Move the folder, for example:  sudo mv \"$DIR\" /opt/CECI  and run /opt/CECI/install-service.sh"
