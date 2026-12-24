@@ -31,8 +31,10 @@ type Trust struct {
 // LoadTrust returns the compiled-in vendor keys, or when there are none, the
 // keys in bundlePath (license.trust_bundle). Official builds ignore the
 // bundle so that their rules cannot be changed by a config file.
-func LoadTrust(bundlePath string) (Trust, error) {
-	builtin, err := parseTrustSets(vendorKeys)
+func LoadTrust(bundlePath string) (Trust, error) { return loadTrust(vendorKeys, bundlePath) }
+
+func loadTrust(compiledIn []byte, bundlePath string) (Trust, error) {
+	builtin, err := parseTrustSets(compiledIn)
 	if err != nil {
 		return Trust{}, fmt.Errorf("built-in vendor keys: %w", err)
 	}

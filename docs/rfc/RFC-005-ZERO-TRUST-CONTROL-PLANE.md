@@ -494,14 +494,15 @@ from the first version with ML-DSA-65, see section 4.7.
 - **Official builds**: the vendor's public keys (with their `required`/`optional` flag) are compiled in from
   `internal/license/vendor_keys.json` (checked in, public) and printed by `ceci license show` and `ceci doctor`.
 - **`license.trust_bundle`** (`ceci.yaml`, a JSON file of the same shape) is honoured **only when the build has no
-  compiled-in keys** (community and self-built binaries). Official builds ignore it and say so in the log. This
-  keeps official builds' rules unambiguous and lets anyone who builds from the MIT source see and change them.
+  compiled-in keys** (someone who builds CECI with `vendor_keys.json` set to `[]`). Other builds ignore it and say so in
+  the log. This keeps official builds' rules unambiguous and lets anyone who builds from the MIT source see and change
+  them.
 - Vendor key rotation: a build may pin several trust sets; a license verifies if it satisfies any one of them.
   `vendor_keys.json` (and `license.trust_bundle`) is therefore one `ceci-trust/v1` object or a JSON array of them;
   `[]` pins nothing. Every set must be for context `ceci-license-v1`.
-- *(As built in PR 3.)* This repository's `vendor_keys.json` is `[]`. To make an official build, run
-  `ceci-license keygen` offline and commit the public `vendor-keys.json` it writes as
-  `internal/license/vendor_keys.json`; `TestLoadTrust` then needs its expectation updated, on purpose.
+- **The vendor keys (Mai, 2026-12-24)** are in this repository, so every build from it has them. Both are required:
+  `ed25519:_h3af0WwoDeOPfzNs_xLOH` and `mldsa65:8TJIQzNPigtP59A8YJiD6Z`. Mai made them with `ceci-license keygen` and
+  keeps the private keys. `TestBuiltInVendorKeys` pins the ids, so a change is always on purpose.
 - A stored license is verified again at every start. If this build no longer trusts its key, or the license is
   bound to another `instance`, CECI reports `UNLICENSED` with the reason.
 
