@@ -373,6 +373,9 @@ Useful alerts: `ceci_cert_expiry_seconds < 7*86400`, `ceci_backup_last_ok == 0`,
 
 ## Deploying
 
+First time? [DEPLOY.md](DEPLOY.md) goes through it step by step: building on Windows, installing on a Linux server,
+backups, updates and the license.
+
 - **pm2**: `pm2 start deploy/ecosystem.config.js` (single instance, `interpreter: none`).
 - **systemd**: `sudo deploy/install.sh systemd` installs the binary, a `ceci` user, `/etc/ceci/ceci.yaml`
   and `/var/lib/ceci`, and enables the hardened unit in `deploy/ceci.service`.
