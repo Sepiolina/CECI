@@ -74,7 +74,7 @@
       <h3>License <span class="badge {badge[l.state]}">{label[l.state]}</span></h3>
       <p>{license.message}</p>
       {#if l.license_id}
-        <table class="t">
+        <table class="t wraps">
           <tbody>
             <tr><td class="faint">License</td><td class="mono">{l.license_id}</td></tr>
             <tr><td class="faint">Customer</td><td>{l.customer}{l.customer_id ? ` (${l.customer_id})` : ''}</td></tr>
@@ -89,7 +89,7 @@
         </table>
       {/if}
       {#if l.clock_skew}
-        <p class="badge warn"><Icon name="clock" size={12} /> The system clock is behind {new Date(l.clock_high_water).toLocaleString()}; the license is evaluated at that time.</p>
+        <p class="small" style="color:var(--warn)"><Icon name="clock" size={12} /> The system clock is behind {new Date(l.clock_high_water).toLocaleString()}; the license is evaluated at that time.</p>
       {/if}
       <div class="row" style="gap:8px;margin-top:12px">
         {#if can('admin')}
@@ -113,7 +113,7 @@
       </p>
       <p class="faint small">
         Vendor keys ({l.trust_source === 'built-in' ? 'built into this build' : l.trust_source === 'config' ? 'from license.trust_bundle' : 'none'}):
-        {#each l.trusted_key_ids as k}<code>{k}</code> {:else}<b>none</b>: set <code>license.trust_bundle</code> in <code>ceci.yaml</code> to upload licenses.{/each}
+        {#each l.trusted_key_ids as k}<code style="overflow-wrap:anywhere">{k}</code> {:else}<b>none</b>: set <code>license.trust_bundle</code> in <code>ceci.yaml</code> to upload licenses.{/each}
       </p>
       <p class="faint small">From a terminal: <code>ceci license verify FILE</code> checks a file offline, <code>ceci license apply FILE</code> applies it.</p>
     </div>

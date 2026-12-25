@@ -171,7 +171,7 @@ Access rules follow the same shape: `proj/<project>/env/<env>/config/<name>`; an
 | `POST .../collections/{coll}/rls/test` | try a row-level security policy |
 | `GET/PUT/DELETE /v1/envs/{env}/configs/{name}` | config content (`?format=raw\|json\|yaml\|dotenv\|export`, `?version=N`) |
 | `GET .../configs/{name}/versions`, `POST .../rollback` | history |
-| `GET /v1/compare?name=api.env&envs=dev,prod` | key matrix (secrets masked, hashes shown) |
+| `GET /v1/compare?name=api.env&envs=dev,prod` | key matrix (secrets masked; equal marks mean equal values, within one answer) |
 | `GET .../configs/{name}/reveal?key=K` | one secret value (audited) |
 | `GET/POST /v1/envs/{env}/collections`, `PATCH/DELETE .../{coll}` | collections |
 | `GET /v1/envs/{env}/kv/{coll}?prefix=&label=k=v&cursor=` | list keys |

@@ -56,7 +56,7 @@
 <div class="page">
   <div class="row" style="margin-bottom:14px">
     <h1>Approvals</h1>
-    <select class="input right" style="width:auto" bind:value={filter} onchange={load}>
+    <select class="input right" style="width:auto" aria-label="Show" bind:value={filter} onchange={load}>
       <option value="pending">Waiting</option>
       <option value="all">All</option>
     </select>

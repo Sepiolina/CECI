@@ -49,8 +49,27 @@ export async function copy(text: string): Promise<boolean> {
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
-    return false;
+    return copyOldWay(text);
   }
+}
+
+// Browsers offer navigator.clipboard only on https:// and localhost. On a plain
+// http:// address in the home network this older way still works.
+function copyOldWay(text: string): boolean {
+  const back = document.activeElement as HTMLElement | null;
+  const el = document.createElement('textarea');
+  el.value = text;
+  el.readOnly = true;
+  el.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+  document.body.append(el);
+  el.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {}
+  el.remove();
+  back?.focus();
+  return ok;
 }
 
 export function download(name: string, content: string | Blob, type = 'text/plain') {
@@ -72,6 +91,10 @@ export function guessFormat(name: string): string {
   if (n.endsWith('.env') || n.startsWith('.env')) return 'dotenv';
   return 'text';
 }
+
+const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+/** How this computer writes the shortcut: "⌘K" on a Mac, "Ctrl K" elsewhere. */
+export const keyLabel = (key: string) => (mac ? '⌘' : 'Ctrl ') + key;
 
 export function shortcut(e: KeyboardEvent, key: string): boolean {
   return (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === key;

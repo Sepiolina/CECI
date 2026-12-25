@@ -261,9 +261,20 @@ func (m *Manager) List() ([]File, error) {
 		}
 		out = append(out, File{Name: e.Name(), Bytes: fi.Size(), CreatedAt: fi.ModTime().UnixMilli(), Protected: protected})
 	}
-	// Names hold the time, so they sort by age.
-	sort.Slice(out, func(i, j int) bool { return out[i].Name > out[j].Name })
+	sort.Slice(out, func(i, j int) bool { return newer(out[i].Name, out[j].Name) })
 	return out, nil
+}
+
+// newer reports whether backup a was made after b, from their names: they hold
+// the time, then -1, -2, ... for more backups in the same second.
+func newer(a, b string) bool {
+	stem := func(n string) string { return strings.TrimSuffix(strings.TrimSuffix(n, ProtectedExt), ".db") }
+	a, b = stem(a), stem(b)
+	const timed = len("ceci-20060102-150405")
+	if len(a) != len(b) && len(a) >= timed && len(b) >= timed && a[:timed] == b[:timed] {
+		return len(a) > len(b)
+	}
+	return a > b
 }
 
 // prune removes the oldest backups beyond keep and returns their names.

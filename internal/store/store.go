@@ -240,9 +240,11 @@ func (s *Store) Tx(ctx context.Context, fn func(tx *Tx) error) error {
 	if err != nil {
 		return err
 	}
+	// Also when fn panics: there is one write connection, and a transaction
+	// left open would block every later write. After Commit it does nothing.
+	defer stx.Rollback()
 	tx := &Tx{Tx: stx}
 	if err := fn(tx); err != nil {
-		stx.Rollback()
 		return err
 	}
 	if err := stx.Commit(); err != nil {

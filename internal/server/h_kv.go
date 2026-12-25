@@ -428,10 +428,14 @@ func keyParam(r *http.Request) (string, error) {
 			return "", errStatus(400, "invalid key encoding")
 		}
 	}
+	return k, validKey(k)
+}
+
+func validKey(k string) error {
 	if k == "" || len(k) > 512 || !utf8.ValidString(k) || strings.ContainsFunc(k, func(c rune) bool { return c < 0x20 || c == 0x7f }) {
-		return "", errStatus(400, "key must be 1-512 bytes of printable UTF-8")
+		return errStatus(400, "key must be 1-512 bytes of printable UTF-8")
 	}
-	return k, nil
+	return nil
 }
 
 func kvAAD(collID int64, key string) []byte { return []byte(fmt.Sprintf("kv/%d/%s", collID, key)) }
@@ -758,9 +762,10 @@ func (s *Server) handleKVList(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 {
 		limit = 100
 	}
+	limit = min(limit, 500)
 	withValues := q.Get("values") != "0"
 	sqlq := itemSelect + " WHERE k.coll_id = ? AND (k.expires_at IS NULL OR k.expires_at > ?)"
 	args := []any{c.ID, store.Now()}
@@ -1177,6 +1182,9 @@ func (s *Server) handleKVIncr(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		newVal = n + by
+		if (newVal > n) != (by > 0) && by != 0 {
+			return errStatus(409, "the result is too large for a 64-bit integer")
+		}
 		var raw json.RawMessage
 		if c.ValueType == "json" {
 			raw = json.RawMessage(strconv.FormatInt(newVal, 10))
@@ -1231,8 +1239,9 @@ func (s *Server) handleKVBatch(w http.ResponseWriter, r *http.Request) {
 	keys := make([]string, 0, len(in.Ops))
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
 		for i, op := range in.Ops {
-			if op.Key == "" || len(op.Key) > 512 {
-				return errStatus(400, "op %d: key is required", i)
+			// Deleting stays possible for odd keys that older versions let in.
+			if err := validKey(op.Key); err != nil && (op.Op != "delete" || op.Key == "") {
+				return fmt.Errorf("op %d: %w", i, err)
 			}
 			keys = append(keys, op.Key)
 			switch op.Op {

@@ -224,11 +224,7 @@ func (s *Server) handleListJWTKeys(w http.ResponseWriter, r *http.Request) {
 // POST /v1/auth/jwt-keys/rotate {"reason": "..."}: owners. Emergency
 // rotation: every published key is retired now and a new one signs.
 func (s *Server) handleRotateJWTKeys(w http.ResponseWriter, r *http.Request) {
-	if !principal(r).IsOwner() {
-		e := s.ev(r, "jwt.key.rotate", "jwt-keys", "")
-		e.Outcome, e.Reason = audit.OutcomeDeny, "owner only"
-		s.audit.Log(r.Context(), e)
-		problem(w, 403, "only an owner can rotate the JWT signing key")
+	if !s.ownerOnly(w, r, "jwt-keys", "only an owner can rotate the JWT signing key") {
 		return
 	}
 	var in struct {

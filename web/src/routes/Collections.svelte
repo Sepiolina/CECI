@@ -78,7 +78,7 @@
               <div class="row">
                 <Icon name="db" />
                 <b class="mono grow ellipsis">{c.name}</b>
-                <span class="num">{c.keys.toLocaleString()} <span class="faint small">keys</span></span>
+                <span class="num">{c.keys.toLocaleString()} <span class="faint small">key{c.keys === 1 ? '' : 's'}</span></span>
               </div>
               {#if c.description}<div class="muted small ellipsis">{c.description}</div>{/if}
               <div class="row wrap">

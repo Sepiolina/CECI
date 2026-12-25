@@ -19,16 +19,25 @@ async function language(format: string) {
 }
 
 async function base(dark: boolean) {
-  const [{ basicSetup }, { EditorView }, { oneDark }] = await Promise.all([
+  const [{ basicSetup }, { EditorView }, { Prec }, { oneDark }] = await Promise.all([
     import('codemirror'),
     import('@codemirror/view'),
+    import('@codemirror/state'),
     import('@codemirror/theme-one-dark'),
   ]);
   const theme = EditorView.theme({
     '&': { height: '100%', fontSize: '13px' },
     '.cm-scroller': { fontFamily: 'var(--mono)' },
   });
-  return [basicSetup, theme, dark ? oneDark : []];
+  // The app's own background instead of the theme's, so the editor looks like the other fields.
+  const ground = EditorView.theme(
+    {
+      '&': { backgroundColor: 'var(--bg)' },
+      '.cm-gutters': { backgroundColor: 'var(--bg)', color: 'var(--text-3)', borderRight: '1px solid var(--line)' },
+    },
+    { dark },
+  );
+  return [basicSetup, theme, Prec.highest(ground), EditorView.contentAttributes.of({ 'aria-label': 'File content' }), dark ? oneDark : []];
 }
 
 export async function createEditor(

@@ -111,7 +111,7 @@
     if (e.key === 'ArrowDown') { sel = Math.min(sel + 1, filtered.length - 1); e.preventDefault(); }
     else if (e.key === 'ArrowUp') { sel = Math.max(sel - 1, 0); e.preventDefault(); }
     else if (e.key === 'Enter') { run(filtered[sel]); e.preventDefault(); }
-    else if (e.key === 'Escape') ui.paletteOpen = false;
+    else if (e.key === 'Escape') { ui.paletteOpen = false; e.stopPropagation(); } // a dialog below stays open
   }
 </script>
 
@@ -121,7 +121,7 @@
     <div class="palette" role="dialog" aria-label="Command palette">
       <div class="search">
         <Icon name="search" />
-        <input use:autofocus bind:value={text} onkeydown={onkey} placeholder="Jump to a config, collection or action…" />
+        <input use:autofocus bind:value={text} onkeydown={onkey} aria-label="Search" placeholder="Jump to a config, collection or action…" />
         <kbd>esc</kbd>
       </div>
       <div class="list">

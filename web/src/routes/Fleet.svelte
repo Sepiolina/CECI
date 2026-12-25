@@ -248,7 +248,7 @@
         <button class="badge {badge(s)} chip" class:on={status === s} onclick={() => { status = status === s ? '' : s; loadHosts(); }}>{s} {counts[s as HostStatus] ?? 0}</button>
       {/each}
       <input class="input right" style="width:220px" placeholder="Search hostnames" bind:value={search} oninput={searchSoon} />
-      <select class="input" style="width:auto" bind:value={sort} onchange={() => loadHosts()}>
+      <select class="input" style="width:auto" aria-label="Sort by" bind:value={sort} onchange={() => loadHosts()}>
         <option value="hostname">by name</option>
         <option value="not_after">by expiry</option>
         <option value="last_seen">by last seen</option>
@@ -263,13 +263,13 @@
     <div class="card flush">
       <table class="t">
         <thead><tr>
-          {#if admin}<th><input type="checkbox" checked={allSelected} onchange={toggleAll} /></th>{/if}
+          {#if admin}<th><input type="checkbox" aria-label="Select all" checked={allSelected} onchange={toggleAll} /></th>{/if}
           <th>Host</th><th>System</th><th>Last seen</th><th>Certificate</th><th>Status</th><th></th>
         </tr></thead>
         <tbody>
           {#each hosts as h (h.id)}
             <tr>
-              {#if admin}<td>{#if !h.revoked_at}<input type="checkbox" checked={selected.has(h.id)} onchange={() => toggle(h.id)} />{/if}</td>{/if}
+              {#if admin}<td>{#if !h.revoked_at}<input type="checkbox" aria-label="Select this host" checked={selected.has(h.id)} onchange={() => toggle(h.id)} />{/if}</td>{/if}
               <td><b>{h.hostname}</b><div class="faint small">#{h.id} · {h.service}{h.fleet_token ? ` · ${h.fleet_token}` : ''}</div></td>
               <td class="small">{h.os}/{h.arch}<div class="faint">{h.agent_version}</div></td>
               <td class="small">{h.last_seen_at ? ago(h.last_seen_at) : 'never'}<div class="faint mono">{h.last_ip}</div></td>
