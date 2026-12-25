@@ -5,6 +5,7 @@
   import { can, envs, toast, toastError } from '../lib/state.svelte';
   import { ago, stamp } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
+  import Switch from '../lib/components/Switch.svelte';
   import EnvTag from '../lib/components/EnvTag.svelte';
 
   const qs = query();
@@ -63,7 +64,7 @@
     <h1>Audit log</h1>
     <span class="sub">Append-only and hash-chained. Writes, sign-ins, denials and reveals are always kept; service reads are sampled.</span>
     <div class="right row">
-      <label class="check"><input type="checkbox" bind:checked={live} /> Live</label>
+      <label class="check"><Switch size="sm" label="Live updates" checked={live} onchange={(on) => (live = on)} /> Live</label>
       <button class="btn" onclick={runVerify}><Icon name="shield" /> Verify chain</button>
       {#if can('admin')}<a class="btn" href="/settings/audit" use:link><Icon name="cog" /> Retention</a>{/if}
     </div>

@@ -6,6 +6,7 @@
   import { ago, copy, download, stamp } from '../lib/util';
   import { colonHex, date, expiresIn, fetchFile, profileLabel, statusClass, statusLabel, used } from '../lib/certs';
   import Icon from '../lib/components/Icon.svelte';
+  import Switch from '../lib/components/Switch.svelte';
   import Modal from '../lib/components/Modal.svelte';
   import DownloadPanel from '../lib/components/DownloadPanel.svelte';
   import CertImport from './CertImport.svelte';
@@ -166,11 +167,10 @@
     try {
       await api.patch(`/v1/certs/${enc(name)}`, body);
       toast(msg);
-      load();
     } catch (e) {
       toastError(e);
-      load();
     }
+    await load();
   }
 
   // ---- bindings ----
@@ -287,11 +287,11 @@
               {#if !isCA && admin}
                 {#if (c.source === 'issued' || c.source === 'acme') && !c.params.enrolled}
                   <label class="check small" title={c.has_key ? '' : 'Needs the private key on CECI'}>
-                    <input type="checkbox" checked={c.auto_renew} disabled={!c.has_key && !c.auto_renew} onchange={(e) => patch({ auto_renew: e.currentTarget.checked }, e.currentTarget.checked ? 'Auto-renew on' : 'Auto-renew off')} /> Auto-renew
+                    Auto-renew <Switch size="sm" label="Auto-renew" checked={c.auto_renew} disabled={!c.has_key && !c.auto_renew} onchange={(on) => patch({ auto_renew: on }, on ? 'Auto-renew on' : 'Auto-renew off')} />
                   </label>
                 {/if}
                 {#if c.source === 'issued' && !c.params.enrolled}
-                  <label class="check small"><input type="checkbox" checked={c.keep_key} onchange={(e) => patch({ keep_key: e.currentTarget.checked }, e.currentTarget.checked ? 'The key will be kept' : 'The key is dropped when nothing needs it')} /> Keep private key</label>
+                  <label class="check small">Keep private key <Switch size="sm" label="Keep private key" checked={c.keep_key} onchange={(on) => patch({ keep_key: on }, on ? 'The key will be kept' : 'The key is dropped when nothing needs it')} /></label>
                 {/if}
               {/if}
             </div>
