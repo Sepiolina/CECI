@@ -5,6 +5,7 @@
   import { ask, can, loadEnvs, toast, toastError, ui } from '../lib/state.svelte';
   import { ago, preview, remaining, stamp, copy } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
+  import Switch from '../lib/components/Switch.svelte';
   import EnvTag from '../lib/components/EnvTag.svelte';
   import Modal from '../lib/components/Modal.svelte';
 
@@ -249,7 +250,7 @@
     </div>
     <input class="input" style="width:220px" placeholder="Labels: team=web env=eu" bind:value={labelFilter} onchange={() => load()} />
     <button class="btn" onclick={() => load()} disabled={loading}><span class:spin={loading} style="display:inline-flex"><Icon name="refresh" size={14} /></span> Refresh</button>
-    <label class="check right" title={live ? 'Connected: changes appear as they happen' : 'Reconnecting…'}><input type="checkbox" bind:checked={auto} /> Live <span class="dot" style="background:{live && auto ? 'var(--ok, #22c55e)' : 'var(--text-3)'}"></span></label>
+    <label class="check right" title={live ? 'Connected: changes appear as they happen' : 'Reconnecting…'}><Switch size="sm" label="Live updates" checked={auto} onchange={(on) => (auto = on)} /> Live <span class="dot" style="background:{live && auto ? 'var(--ok, #22c55e)' : 'var(--text-3)'}"></span></label>
   </div>
 
   <div class="card flush" style="overflow:auto">
