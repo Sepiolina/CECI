@@ -6,6 +6,7 @@
   import { ask, can, envByName, loadEnvs, reasonFor, toast, toastError, ui } from '../lib/state.svelte';
   import { ago, bytes, copy, download, formats, shortcut, stamp } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
+  import Switch from '../lib/components/Switch.svelte';
   import EnvTag from '../lib/components/EnvTag.svelte';
 
   let { env, name }: { env: string; name: string } = $props();
@@ -342,9 +343,8 @@
         <section class="card">
           <h3>KV references</h3>
           <label class="row small">
-            <input type="checkbox" checked={cfg.interpolate} disabled={!writable}
-              onchange={(e) => { const on = e.currentTarget.checked; e.currentTarget.checked = cfg!.interpolate; setInterpolate(on); }} />
-            Render <code>{'${kv:collection/key}'}</code> when read
+            <Switch size="sm" label="Render KV references when read" checked={cfg.interpolate} disabled={!writable} onchange={setInterpolate} />
+            <span>Render <code>{'${kv:collection/key}'}</code> when read</span>
           </label>
           <p class="faint small" style="margin:8px 0">
             Values come from KV in {env}, read with the reader's own permissions; any refusal fails the whole read.

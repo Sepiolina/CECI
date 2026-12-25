@@ -5,6 +5,7 @@
   import { ask, can, currentProject, envs, featureOn, loadEnvs, loadProjects, projects, session, setMe, toast, toastError, toggleTheme, ui } from '../lib/state.svelte';
   import { ago, bytes, copy } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
+  import Switch from '../lib/components/Switch.svelte';
   import Modal from '../lib/components/Modal.svelte';
   import SettingsNotify from './SettingsNotify.svelte';
   import SettingsBackups from './SettingsBackups.svelte';
@@ -56,7 +57,7 @@
       if (r === null) return;
       reason = r;
     }
-    patchEnv(name, { protected: prot, reason });
+    await patchEnv(name, { protected: prot, reason });
   }
 
   // ---------- network policy ----------
@@ -97,10 +98,10 @@
     let reason = '';
     if (!on) {
       const r = await ask({ title: `Turn off four-eyes for ${name}?`, message: 'Config changes will apply without a second person.', confirm: 'Turn off', danger: true, input: { label: 'Reason', required: true } });
-      if (r === null) return loadEnvs();
+      if (r === null) return;
       reason = r;
     }
-    patchEnv(name, { four_eyes: on, reason });
+    await patchEnv(name, { four_eyes: on, reason });
   }
 
   async function resetTotp(p: PrincipalInfo) {
@@ -356,8 +357,8 @@
               </td>
               <td><span class="row"><span class="dot" style="background:{e.color || 'var(--text-3)'}"></span><b>{e.name}</b></span></td>
               <td><input type="color" value={e.color || '#888888'} disabled={!can('admin')} onchange={(ev) => patchEnv(e.name, { color: ev.currentTarget.value })} /></td>
-              <td><label class="check"><input type="checkbox" checked={e.protected} disabled={!can('admin')} onchange={(ev) => toggleProtected(e.name, ev.currentTarget.checked)} /> {e.protected ? 'reason required' : 'no'}</label></td>
-              <td><label class="check" title="Config changes wait until a second person approves them (Approvals)"><input type="checkbox" checked={!!e.four_eyes} disabled={!can('admin')} onchange={(ev) => toggleFourEyes(e.name, ev.currentTarget.checked)} /> {e.four_eyes ? 'on' : 'off'}</label></td>
+              <td><label class="check"><Switch size="sm" label="Protect {e.name}" checked={e.protected} disabled={!can('admin')} onchange={(on) => toggleProtected(e.name, on)} /> <span class:faint={!e.protected}>{e.protected ? 'reason required' : 'off'}</span></label></td>
+              <td><label class="check" title="Config changes wait until a second person approves them (Approvals)"><Switch size="sm" label="Four-eyes for {e.name}" checked={!!e.four_eyes} disabled={!can('admin')} onchange={(on) => toggleFourEyes(e.name, on)} /> <span class:faint={!e.four_eyes}>{e.four_eyes ? 'on' : 'off'}</span></label></td>
               <td>
                 {#if can('admin')}<button class="btn ghost sm" onclick={() => openNet(e)}><Icon name="lock" size={12} /> {netSummary(e)}</button>
                 {:else}<span class="faint small">{netSummary(e)}</span>{/if}
