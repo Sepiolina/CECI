@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"ceci/internal/backup"
 	"ceci/internal/store"
 )
 
@@ -80,5 +82,50 @@ func TestBackupRestore(t *testing.T) {
 	kept, _ := filepath.Glob(filepath.Join(dir, "data", "ceci.db.before-restore-*"))
 	if len(kept) != 1 {
 		t.Fatalf("previous database not kept: %v", kept)
+	}
+
+	// A password-protected copy, as the web app hands out.
+	marker("later")
+	plain, err := os.ReadFile(bk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := filepath.Join(dir, "bk.db.age")
+	out, _ := os.Create(enc)
+	w, err := backup.Protect(out, "a-long-backup-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write(plain)
+	if err := errors.Join(w.Close(), out.Close()); err != nil {
+		t.Fatal(err)
+	}
+	restore := func(pw string) error {
+		in := filepath.Join(dir, "stdin")
+		os.WriteFile(in, []byte(pw+"\n"), 0o600)
+		f, err := os.Open(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		old := os.Stdin
+		os.Stdin = f
+		defer func() { os.Stdin = old }()
+		return cmdRestore([]string{"--config", cfgPath, "--yes", enc})
+	}
+	if err := restore("not-the-password"); !errors.Is(err, backup.ErrPassword) {
+		t.Fatalf("wrong password: %v", err)
+	}
+	if v := read(); v != "later" {
+		t.Fatalf("a refused restore changed the data: %q", v)
+	}
+	if err := restore("a-long-backup-password"); err != nil {
+		t.Fatal(err)
+	}
+	if v := read(); v != "before" {
+		t.Fatalf("after the protected restore the marker is %q, want before", v)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "data", "*.decrypted*")); len(left) != 0 {
+		t.Fatalf("decrypted copy left behind: %v", left)
 	}
 }

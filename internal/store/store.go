@@ -115,6 +115,9 @@ func (s *Store) Compact(ctx context.Context) error {
 	return nil
 }
 
+// Path is the database file.
+func (s *Store) Path() string { return s.path }
+
 func (s *Store) Close() error {
 	_, _ = s.W.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	err1 := s.R.Close()

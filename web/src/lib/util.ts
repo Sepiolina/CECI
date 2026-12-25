@@ -53,7 +53,7 @@ export async function copy(text: string): Promise<boolean> {
   }
 }
 
-export function download(name: string, content: string, type = 'text/plain') {
+export function download(name: string, content: string | Blob, type = 'text/plain') {
   const url = URL.createObjectURL(new Blob([content], { type }));
   const a = document.createElement('a');
   a.href = url;

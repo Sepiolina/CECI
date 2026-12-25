@@ -34,7 +34,7 @@ export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn;
 }
 
-type Opts = { headers?: Record<string, string>; raw?: boolean; allProjects?: boolean };
+type Opts = { headers?: Record<string, string>; raw?: boolean; blob?: boolean; allProjects?: boolean };
 
 async function request<T = any>(method: string, path: string, body?: unknown, opts: Opts = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json', ...opts.headers };
@@ -62,6 +62,7 @@ async function request<T = any>(method: string, path: string, body?: unknown, op
     }
     throw new ApiError(res.status, msg, p);
   }
+  if (opts.blob) return (await res.blob()) as T;
   if (opts.raw) return (await res.text()) as T;
   if (res.status === 204) return undefined as T;
   const etag = res.headers.get('ETag');
