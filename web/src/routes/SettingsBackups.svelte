@@ -1,13 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, enc } from '../lib/api';
-  import { toast, toastError } from '../lib/state.svelte';
-  import { ago, bytes, download } from '../lib/util';
+  import { ask, toast, toastError } from '../lib/state.svelte';
+  import { ago, bytes, copy, download } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
   import Modal from '../lib/components/Modal.svelte';
 
-  type BackupStatus = { schedule: string; dir: string; keep: number; next_at?: number; last_at?: number; last_ok: boolean; last_file?: string; last_bytes?: number; last_error?: string; duration_ms?: number; stale: boolean };
-  type BackupFile = { name: string; bytes: number; created_at: number };
+  type BackupStatus = { schedule: string; dir: string; keep: number; next_at?: number; last_at?: number; last_ok: boolean; last_file?: string; last_bytes?: number; last_error?: string; duration_ms?: number; stale: boolean; password?: { id: string; since: number } };
+  type BackupFile = { name: string; bytes: number; created_at: number; protected: boolean };
 
   let status = $state<BackupStatus | null>(null);
   let files = $state<BackupFile[]>([]);
@@ -43,7 +43,16 @@
   let repeat = $state('');
   let fetching = $state(false);
 
-  function pick(f: BackupFile) {
+  async function pick(f: BackupFile) {
+    if (f.protected) {
+      try {
+        download(f.name, await api.post<Blob>(`/v1/backups/${enc(f.name)}/download`, {}, { blob: true }), 'application/octet-stream');
+        toast(`Downloaded ${f.name}. It opens with your backup password.`);
+      } catch (e) {
+        toastError(e);
+      }
+      return;
+    }
     picked = f;
     pw = repeat = '';
   }
@@ -68,6 +77,53 @@
     } finally {
       fetching = false;
       if (ok) close();
+    }
+  }
+
+  // ---- password for the backups in the folder ----
+  let made = $state<{ password: string; id: string } | null>(null);
+  let typed = $state('');
+  let saving = $state(false);
+
+  async function newPassword() {
+    try {
+      made = await api.post<{ password: string; id: string }>('/v1/backups/password');
+      typed = '';
+    } catch (e) {
+      toastError(e);
+    }
+  }
+  function closePassword() {
+    made = null;
+    typed = '';
+  }
+  async function usePassword(e: Event) {
+    e.preventDefault();
+    if (!made || typed.trim() !== made.password) return;
+    saving = true;
+    try {
+      await api.put('/v1/backups/password', { password: made.password });
+      toast('New backups now have a password');
+      closePassword();
+      load();
+    } catch (err) {
+      toastError(err);
+    } finally {
+      saving = false;
+    }
+  }
+  async function removePassword() {
+    const ok = await ask({
+      title: 'Stop using a password?',
+      message: 'New backups are made without one. The ones made until now still need the password.',
+      confirm: 'Stop using it', danger: true,
+    });
+    if (ok === null) return;
+    try {
+      await api.del('/v1/backups/password');
+      load();
+    } catch (e) {
+      toastError(e);
     }
   }
 </script>
@@ -106,12 +162,26 @@
       </p>
     </div>
   </div>
+  <div class="card" style="margin-top:14px">
+    <div class="row">
+      <div class="grow">
+        <h3>Password {#if status.password}<span class="badge ok">on</span>{:else}<span class="badge">off</span>{/if}</h3>
+        {#if status.password}
+          <p class="faint small" style="margin:0">Backups made since {new Date(status.password.since).toLocaleString()} open only with the password <code>{status.password.id}</code>. CECI cannot show it again.</p>
+        {:else}
+          <p class="faint small" style="margin:0">Optional. New backups, scheduled ones too, then open only with a password that you keep and CECI does not.</p>
+        {/if}
+      </div>
+      <button class="btn" onclick={newPassword}><Icon name="key" /> {status.password ? 'New password' : 'Set a password'}</button>
+      {#if status.password}<button class="btn" onclick={removePassword}>Stop using it</button>{/if}
+    </div>
+  </div>
   <div class="card flush" style="margin-top:14px">
     <table class="t">
       <thead><tr><th>Backup</th><th>Size</th><th>Made</th><th></th></tr></thead>
       <tbody>
         {#each files as f (f.name)}
-          <tr><td class="mono">{f.name}</td><td>{bytes(f.bytes)}</td><td class="faint" title={new Date(f.created_at).toLocaleString()}>{ago(f.created_at)}</td>
+          <tr><td class="mono">{f.name}{#if f.protected}&nbsp; <span class="badge ok">password</span>{/if}</td><td>{bytes(f.bytes)}</td><td class="faint" title={new Date(f.created_at).toLocaleString()}>{ago(f.created_at)}</td>
             <td style="text-align:right"><button class="btn sm" onclick={() => pick(f)} aria-label="Download {f.name}"><Icon name="download" size={13} /> Download</button></td></tr>
         {:else}
           <tr><td colspan="4" class="faint">No backups in this folder yet.</td></tr>
@@ -120,7 +190,31 @@
     </table>
   </div>
   <p class="faint small">To restore: stop CECI, then run <code>ceci restore {status.dir}/&lt;file&gt;</code>. The current database is kept as a copy first.
-    A downloaded file (<code>.db.age</code>) is restored the same way, and the command asks for its password.</p>
+    For a file with a password (<code>.db.age</code>) the command asks for it.</p>
+{/if}
+
+{#if made}
+  <Modal title="Backup password" onclose={closePassword} width={560}>
+    <form id="bkpw" class="form-grid" onsubmit={usePassword}>
+      <p class="muted full" style="margin:0">Save this in your password manager (Bitwarden, 1Password, …) now. CECI does not keep it and shows it only once.</p>
+      <div class="field full">
+        <span>Password <code>{made.id}</code></span>
+        <div class="row">
+          <pre class="code-block grow" style="margin:0;white-space:pre-wrap;word-break:break-all">{made.password}</pre>
+          <button type="button" class="btn icon" title="Copy" onclick={async () => toast((await copy(made!.password)) ? 'Password copied' : 'Copy failed', 'info')}><Icon name="copy" /></button>
+        </div>
+      </div>
+      <!-- A name and a password field, so that a password manager offers to save them. -->
+      <label class="field full">Name for your password manager <input class="input" name="username" autocomplete="username" readonly value="ceci-backup-{made.id}" /></label>
+      <label class="field full">Paste it back from there <input class="input" type="password" name="password" autocomplete="new-password" bind:value={typed} required /></label>
+      {#if typed && typed.trim() !== made.password}<p class="small full" style="margin:0;color:var(--err)">This is not the password above.</p>{/if}
+      <p class="faint small full" style="margin:0"><b>If you lose it, nobody can open these backups.</b> Backups already in the folder do not change{status?.password ? ' and still need the password they were made with' : ' and have no password'}. To restore you also need <code>master.key</code>.</p>
+    </form>
+    {#snippet footer()}
+      <button class="btn" onclick={closePassword} disabled={saving}>Cancel</button>
+      <button class="btn primary" form="bkpw" disabled={saving || typed.trim() !== made?.password}>Use this password</button>
+    {/snippet}
+  </Modal>
 {/if}
 
 {#if picked}

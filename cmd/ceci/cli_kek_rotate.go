@@ -302,6 +302,10 @@ func printRotated(ctx context.Context, cfg *config.Config, cur, next *crypto.Key
 			fmt.Println("  " + p)
 		}
 	}
+	if locked, _ := filepath.Glob(filepath.Join(cfg.Backup.Dir, "*.db"+backup.ProtectedExt)); len(locked) > 0 {
+		fmt.Printf("\nPassword-protected backups cannot be checked here. Those in %s (*.db%s) made before now need the old key too.\n",
+			cfg.Backup.Dir, backup.ProtectedExt)
+	}
 	fmt.Printf("\nBackups made before now need the old key (%s): ceci restore --backup-key file:OLDKEY BACKUP.db\n", cur.ID())
 	if oldFile != "" {
 		fmt.Printf("It is kept in %s: move it off this machine, or delete it with those backups.\n", oldFile)

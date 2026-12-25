@@ -51,25 +51,47 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, f)
 }
 
-// handleDownloadBackup sends one backup, encrypted with the password in the
-// body. Owners only: a backup holds every project. It is a POST so that the
-// password stays out of URLs and logs.
-func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
+// backupOwner lets only owners through: a backup holds every project. It
+// returns the audit event to log when the action is done.
+func (s *Server) backupOwner(w http.ResponseWriter, r *http.Request, action, what string, detail map[string]any) (audit.Event, bool) {
+	ev := s.ev(r, action, "database", "")
 	if !s.authorize(w, r, auth.PermAdmin, backupResource, "") {
-		return
+		return ev, false
 	}
-	name := chi.URLParam(r, "name")
-	ev := s.ev(r, "system.backup.download", "database", "")
-	ev.Detail = mergeDetail(ev.Detail, map[string]any{"file": name})
+	ev.Detail = mergeDetail(ev.Detail, detail)
 	if !principal(r).IsOwner() {
 		s.metrics.deny("permission")
 		ev.Outcome, ev.Reason = audit.OutcomeDeny, "not an owner"
 		s.audit.Log(r.Context(), ev)
-		problem(w, 403, "only an owner can download a backup")
-		return
+		problem(w, 403, "only an owner can "+what)
+		return ev, false
 	}
 	if s.backups == nil {
 		problem(w, 404, "backups are not available in this mode")
+		return ev, false
+	}
+	return ev, true
+}
+
+// handleNewBackupPassword makes a password for the backups in the folder. It
+// changes nothing: the client sends it back once the owner has saved it.
+func (s *Server) handleNewBackupPassword(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.backupOwner(w, r, "system.backup.password", "set the backup password", nil); !ok {
+		return
+	}
+	pw, id, err := backup.NewPassword()
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"password": pw, "id": id})
+}
+
+// handleSetBackupPassword encrypts backups from now on. Only the public half
+// of the password is stored.
+func (s *Server) handleSetBackupPassword(w http.ResponseWriter, r *http.Request) {
+	ev, ok := s.backupOwner(w, r, "system.backup.password", "set the backup password", map[string]any{"change": "set"})
+	if !ok {
 		return
 	}
 	var in struct {
@@ -79,8 +101,44 @@ func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if len(in.Password) < backup.MinPassword {
-		problem(w, 400, fmt.Sprintf("the password must be at least %d characters", backup.MinPassword))
+	p, err := s.backups.SetPassword(r.Context(), in.Password)
+	if err != nil {
+		problem(w, 400, err.Error())
+		return
+	}
+	ev.Detail["password_id"] = p.ID
+	s.audit.Log(r.Context(), ev)
+	writeJSON(w, 200, p)
+}
+
+// handleClearBackupPassword makes new backups without a password again.
+func (s *Server) handleClearBackupPassword(w http.ResponseWriter, r *http.Request) {
+	ev, ok := s.backupOwner(w, r, "system.backup.password", "remove the backup password", map[string]any{"change": "removed"})
+	if !ok {
+		return
+	}
+	if err := s.backups.ClearPassword(r.Context()); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.audit.Log(r.Context(), ev)
+	w.WriteHeader(204)
+}
+
+// handleDownloadBackup sends one backup, encrypted with the password in the
+// body. One that already has the backup password is sent as it is. It is a
+// POST so that the password stays out of URLs and logs.
+func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	ev, ok := s.backupOwner(w, r, "system.backup.download", "download a backup", map[string]any{"file": name})
+	if !ok {
+		return
+	}
+	var in struct {
+		Password string `json:"password"`
+	}
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
 		return
 	}
 	f, info, err := s.backups.Open(name)
@@ -93,16 +151,29 @@ func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	if !info.Protected && len(in.Password) < backup.MinPassword {
+		problem(w, 400, fmt.Sprintf("the password must be at least %d characters", backup.MinPassword))
+		return
+	}
+	file := info.Name
+	if !info.Protected {
+		file += backup.ProtectedExt
+	}
 
 	// Recorded before the first byte leaves, so no copy goes out unrecorded.
 	ev.Detail["bytes"] = info.Bytes
 	s.audit.Log(r.Context(), ev)
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
-	h.Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, info.Name+backup.ProtectedExt))
+	h.Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, file))
 	h.Set("Cache-Control", "no-store")
 	err = func() error {
-		enc, err := backup.Protect(&slowWriter{w: w, rc: http.NewResponseController(w)}, in.Password)
+		out := &slowWriter{w: w, rc: http.NewResponseController(w)}
+		if info.Protected { // it already opens only with the backup password
+			_, err := io.Copy(out, f)
+			return err
+		}
+		enc, err := backup.Protect(out, in.Password)
 		if err != nil {
 			return err
 		}

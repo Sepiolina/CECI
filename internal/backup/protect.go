@@ -88,14 +88,27 @@ func IsProtected(path string) (bool, error) {
 	return strings.HasPrefix(string(head[:n]), ageMagic), nil
 }
 
+// identity turns a password into what opens the file: a backup password made
+// by CECI, or one that was chosen for a download.
+func identity(password string) (age.Identity, error) {
+	if p := strings.TrimSpace(password); strings.HasPrefix(p, agePasswordPrefix) {
+		return age.ParseHybridIdentity(p)
+	}
+	id, err := age.NewScryptIdentity(password)
+	if err != nil {
+		return nil, err
+	}
+	id.SetMaxWorkFactor(maxScryptLogN)
+	return id, nil
+}
+
 // Unprotect decrypts the protected backup src into the new file dst, which
 // only its owner can read. It leaves no dst behind when it fails.
 func Unprotect(src, dst, password string) (err error) {
-	id, err := age.NewScryptIdentity(password)
+	id, err := identity(password)
 	if err != nil {
-		return ErrPassword // empty
+		return ErrPassword
 	}
-	id.SetMaxWorkFactor(maxScryptLogN)
 	in, err := os.Open(src)
 	if err != nil {
 		return err

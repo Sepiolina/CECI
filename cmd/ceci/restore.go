@@ -102,7 +102,14 @@ func cmdRestore(args []string) error {
 	}
 	saved := ""
 	if _, err := os.Stat(db); err == nil {
-		saved = db + ".before-restore-" + time.Now().Format("20060102-150405")
+		base := db + ".before-restore-" + time.Now().Format("20060102-150405")
+		saved = base
+		for i := 1; ; i++ { // two restores within a second
+			if _, err := os.Stat(saved); err != nil {
+				break
+			}
+			saved = fmt.Sprintf("%s-%d", base, i)
+		}
 		st, err := store.Open(ctx, db) // a clean copy, with anything still in the WAL
 		if err != nil {
 			return fmt.Errorf("open the current database: %w", err)

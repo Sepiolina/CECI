@@ -31,6 +31,8 @@ type File struct {
 	Name      string `json:"name"`
 	Bytes     int64  `json:"bytes"`
 	CreatedAt int64  `json:"created_at"`
+	// Protected: encrypted with the backup password that was set at the time.
+	Protected bool `json:"protected"`
 }
 
 // Status is the last backup and the next planned one.
@@ -48,6 +50,8 @@ type Status struct {
 	// Stale is true when backups are scheduled but none succeeded for more
 	// than twice the schedule's interval (or ever).
 	Stale bool `json:"stale"`
+	// Password is what new backups are encrypted with; nil without one.
+	Password *Password `json:"password,omitempty"`
 }
 
 type Manager struct {
@@ -131,12 +135,26 @@ func (m *Manager) make(ctx context.Context, now time.Time) (File, error) {
 	if err := os.MkdirAll(m.cfg.Dir, 0o700); err != nil {
 		return File{}, fmt.Errorf("backup folder: %w", err)
 	}
-	name := "ceci-" + now.Format("20060102-150405") + ".db"
+	// An unreadable setting fails the backup rather than skip the password.
+	pw, err := m.CurrentPassword(ctx)
+	if err != nil {
+		return File{}, err
+	}
+	ext := ".db"
+	if pw != nil {
+		ext += ProtectedExt
+	}
+	name := "ceci-" + now.Format("20060102-150405") + ext
 	for i := 1; fileExists(filepath.Join(m.cfg.Dir, name)); i++ {
-		name = fmt.Sprintf("ceci-%s-%d.db", now.Format("20060102-150405"), i)
+		name = fmt.Sprintf("ceci-%s-%d%s", now.Format("20060102-150405"), i, ext)
 	}
 	path := filepath.Join(m.cfg.Dir, name)
 	tmp := path + ".partial"
+	if pw != nil {
+		// The copy without a password stays beside the database: the backup
+		// folder may be synced to another machine.
+		tmp = m.st.Path() + ".backup.partial"
+	}
 	_ = os.Remove(tmp)
 	if err := m.st.Backup(ctx, tmp); err != nil {
 		os.Remove(tmp)
@@ -146,6 +164,18 @@ func (m *Manager) make(ctx context.Context, now time.Time) (File, error) {
 		os.Remove(tmp)
 		return File{}, fmt.Errorf("the copy failed its check: %w", err)
 	}
+	if pw != nil {
+		enc := path + ".partial"
+		err := encryptFile(tmp, enc, pw)
+		if rerr := os.Remove(tmp); err == nil {
+			err = rerr
+		}
+		if err != nil {
+			os.Remove(enc)
+			return File{}, fmt.Errorf("encrypt the copy: %w", err)
+		}
+		tmp = enc
+	}
 	if err := os.Rename(tmp, path); err != nil {
 		os.Remove(tmp)
 		return File{}, err
@@ -154,7 +184,7 @@ func (m *Manager) make(ctx context.Context, now time.Time) (File, error) {
 	if err != nil {
 		return File{}, err
 	}
-	return File{Name: name, Bytes: fi.Size(), CreatedAt: fi.ModTime().UnixMilli()}, nil
+	return File{Name: name, Bytes: fi.Size(), CreatedAt: fi.ModTime().UnixMilli(), Protected: pw != nil}, nil
 }
 
 // Verify opens a backup read-only and runs SQLite's integrity check.
@@ -218,14 +248,15 @@ func (m *Manager) List() ([]File, error) {
 	}
 	out := []File{}
 	for _, e := range ents {
-		if e.IsDir() || !strings.HasPrefix(e.Name(), "ceci-") || !strings.HasSuffix(e.Name(), ".db") {
+		protected := strings.HasSuffix(e.Name(), ".db"+ProtectedExt)
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "ceci-") || !protected && !strings.HasSuffix(e.Name(), ".db") {
 			continue
 		}
 		fi, err := e.Info()
 		if err != nil {
 			continue
 		}
-		out = append(out, File{Name: e.Name(), Bytes: fi.Size(), CreatedAt: fi.ModTime().UnixMilli()})
+		out = append(out, File{Name: e.Name(), Bytes: fi.Size(), CreatedAt: fi.ModTime().UnixMilli(), Protected: protected})
 	}
 	// Names hold the time, so they sort by age.
 	sort.Slice(out, func(i, j int) bool { return out[i].Name > out[j].Name })
@@ -257,6 +288,7 @@ func (m *Manager) Status(ctx context.Context) Status {
 		_ = json.Unmarshal([]byte(v), &st)
 	}
 	st.Dir, st.Keep = m.cfg.Dir, m.cfg.Keep
+	st.Password, _ = m.CurrentPassword(ctx) // a damaged one shows as a failed backup
 	if m.sched == nil {
 		return st
 	}

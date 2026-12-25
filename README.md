@@ -352,6 +352,9 @@ is checked with SQLite's integrity check before it counts. **Settings → Backup
 and has *Back up now*; the dashboard and `ceci doctor` warn when the last backup failed or none ran for
 longer than the schedule allows. An owner can download a copy there: the file is encrypted with a password
 chosen at download ([age](https://age-encryption.org) format, `.db.age`), and `ceci restore` asks for that password.
+The copies in the folder can have a password too (**Settings → Backups → Set a password**, optional). CECI makes it,
+shows it once for your password manager, and stores only a public key, which can encrypt backups but not open them.
+It does not cover `ceci backup --out FILE`.
 
 Restore with CECI stopped: `ceci restore <data_dir>/backups/ceci-….db`. It checks the file and that it
 was made with your master key, keeps the current database as `ceci.db.before-restore-…`, then swaps it.
