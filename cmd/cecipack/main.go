@@ -1,5 +1,5 @@
-// Command cecipack builds a ready-to-run CECI release (release/CECI.zip)
-// for Windows, Linux or macOS, and tests it.
+// Command cecipack builds a ready-to-run CECI release (release/CECI.zip
+// or CECI.tar.gz) for Windows, Linux or macOS, and tests it.
 package main
 
 import (
@@ -11,7 +11,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 
 	"ceci/internal/pack"
 )
@@ -25,9 +27,9 @@ func usage() {
 	fmt.Println(title.Render("cecipack") + faint.Render("  makes a ready-to-run CECI you can copy to any computer"))
 	fmt.Println()
 	fmt.Println(kv([][2]string{
-		{"cecipack", "answer a few questions, get release/CECI.zip (start here)"},
+		{"cecipack", "answer a few questions, get one file to copy to the server (start here)"},
 		{"cecipack build [flags]", "the same without questions (for scripts and CI)"},
-		{"cecipack test CECI.zip", "check a release; starts it if it was made for this computer"},
+		{"cecipack test FILE", "check a release; starts it if it was made for this computer"},
 		{"cecipack doctor", "check that this computer can make releases"},
 		{"cecipack version", "show the version"},
 	}))
@@ -95,12 +97,14 @@ func cmdBuild(ctx context.Context, args []string) error {
 	port := fs.Int("port", 0, "web app port (default 8080)")
 	mport := fs.Int("mtls-port", -1, "port for apps with certificates; 0 turns it off (default 8443)")
 	https := fs.Bool("https", false, "serve the web app over HTTPS")
-	prefilled := fs.Bool("prefilled", false, "create keys, admin, projects and apps now (the zip holds the keys)")
+	prefilled := fs.Bool("prefilled", false, "create keys, admin, projects and apps now (the archive holds the keys)")
 	admin := fs.String("admin", "", "admin user name (pre-filled)")
-	var projects, apps listFlag
+	var projects, apps, others, without listFlag
+	fs.Var(&others, "also", "another name or IP people use to reach CECI, repeatable or comma separated")
+	fs.Var(&without, "without", "optional feature to turn off, repeatable or comma separated: "+strings.Join(pack.FeatureNames(), ", "))
 	fs.Var(&projects, "project", "project to create, repeatable or comma separated (pre-filled)")
 	fs.Var(&apps, "app", "app to connect as name:project:env, repeatable (pre-filled)")
-	out := fs.String("out", "", "zip to write (default release/CECI.zip)")
+	out := fs.String("out", "", "file to write, .zip or .tar.gz (default release/CECI.tar.gz for Linux, release/CECI.zip otherwise)")
 	binary := fs.String("binary", "", "use this ceci binary instead of compiling")
 	test := fs.Bool("test", false, "test the release after building")
 	fs.Usage = func() {
@@ -143,6 +147,12 @@ func cmdBuild(ctx context.Context, args []string) error {
 	if *admin != "" {
 		o.Admin = *admin
 	}
+	if set["also"] {
+		o.OtherHosts = others
+	}
+	if set["without"] {
+		o.FeaturesOff = without
+	}
 	if len(projects) > 0 {
 		o.Projects = projects
 	}
@@ -163,7 +173,7 @@ func cmdBuild(ctx context.Context, args []string) error {
 	if *out != "" {
 		o.Out = *out
 	} else if *from == "" && rootErr == nil {
-		o.Out = filepath.Join(root, "release", "CECI.zip")
+		o.Out = filepath.Join(root, "release", pack.ArchiveName(o.OS))
 	}
 	if o.Binary == "" && rootErr != nil {
 		return rootErr
@@ -182,7 +192,7 @@ func cmdBuild(ctx context.Context, args []string) error {
 	}
 	printResult(res)
 	if *test {
-		if err := runTest(ctx, res.Zip, res.SecretsFile); err != nil {
+		if err := runTest(ctx, res.Archive, res.SecretsFile); err != nil {
 			return err
 		}
 	}
@@ -192,30 +202,43 @@ func cmdBuild(ctx context.Context, args []string) error {
 
 func cmdTest(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("test", flag.ExitOnError)
-	secrets := fs.String("secrets", "", "secrets file of a pre-filled release (default: <zip>-secrets.txt when it exists)")
+	secrets := fs.String("secrets", "", "secrets file of a pre-filled release (default: CECI-secrets.txt next to the release, when it exists)")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "cecipack test [--secrets FILE] CECI.zip\n\nChecks a release. If it was made for this computer it is started on free ports and used like a person would.")
+		fmt.Fprintln(os.Stderr, "cecipack test [--secrets FILE] RELEASE (default: the newest in release/)\n\nChecks a release. If it was made for this computer it is started on free ports and used like a person would.")
 		fs.PrintDefaults()
 	}
-	// Allow the zip before or after the flags.
-	var zip string
+	// Allow the file before or after the flags.
+	var file string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		zip, args = args[0], args[1:]
+		file, args = args[0], args[1:]
 	}
 	fs.Parse(args)
-	if zip == "" {
-		zip = fs.Arg(0)
+	if file == "" {
+		file = fs.Arg(0)
 	}
-	if zip == "" {
-		zip = filepath.Join("release", "CECI.zip")
+	if file == "" {
+		file = lastRelease("release")
 	}
 	if *secrets == "" {
-		guess := strings.TrimSuffix(zip, filepath.Ext(zip)) + "-secrets.txt"
+		guess := pack.ArchiveStem(file) + "-secrets.txt"
 		if _, err := os.Stat(guess); err == nil {
 			*secrets = guess
 		}
 	}
-	return runTest(ctx, zip, *secrets)
+	return runTest(ctx, file, *secrets)
+}
+
+// lastRelease is the newest release in dir under a usual name.
+func lastRelease(dir string) string {
+	best := filepath.Join(dir, pack.ArchiveName(runtime.GOOS))
+	var newest time.Time
+	for _, goos := range []string{"linux", "windows"} {
+		p := filepath.Join(dir, pack.ArchiveName(goos))
+		if st, err := os.Stat(p); err == nil && st.ModTime().After(newest) {
+			best, newest = p, st.ModTime()
+		}
+	}
+	return best
 }
 
 // gitVersion describes the source checkout, e.g. "v0.3.0-4-gabc123".

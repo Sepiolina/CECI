@@ -40,9 +40,9 @@ Apps (mTLS): {{.MTLSURL}}
 
 4. Sign in as "{{.Admin}}".
 {{- if .Seed}}
-   The password is in CECI-secrets.txt, which was saved NEXT TO the zip (not inside it).
+   The password is in CECI-secrets.txt, which was saved NEXT TO the archive (not inside it).
 {{- else}}
-   The password is created on the first start{{if eq .Runner "service"}} (install-service.bat shows it){{end}} and written to:
+   The password is created on the first start{{if eq .Runner "service"}} (install-service.bat shows it){{else if eq .Runner "systemd"}} (install-service.sh shows it){{end}} and written to:
      data{{.Sep}}initial-admin-password
    Delete that file after you have signed in (and changed the password if you like).
 {{- end}}

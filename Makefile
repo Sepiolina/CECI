@@ -33,7 +33,7 @@ dist: web       ## cross-compile release binaries into dist/
 cecipack:       ## build the release wizard (bin/cecipack)
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/cecipack ./cmd/cecipack
 
-release: web cecipack  ## start the release wizard: makes release/CECI.zip
+release: cecipack  ## start the release wizard: builds the web app when needed, makes release/CECI.zip or .tar.gz
 	bin/cecipack
 
 snapshot:       ## a full local release with GoReleaser, nothing published (dist/)

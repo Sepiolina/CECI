@@ -8,12 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/huh"
 	"github.com/charmbracelet/lipgloss"
 
+	"ceci/internal/config"
 	"ceci/internal/pack"
 )
 
@@ -44,7 +46,6 @@ func wizard(ctx context.Context) error {
 	answers := filepath.Join("release", "cecipack.yaml")
 	if rootErr == nil {
 		answers = filepath.Join(root, "release", "cecipack.yaml")
-		o.Out = filepath.Join(root, "release", "CECI.zip")
 	}
 	if !environmentCheck(root, rootErr, false) {
 		return errors.New("fix the items marked ✗ above, then run cecipack again")
@@ -62,7 +63,7 @@ func wizard(ctx context.Context) error {
 		}
 	}
 	if !reuse {
-		for _, ask := range []func(*pack.Options) error{askTarget, askRunner, askNetwork, askSecrets} {
+		for _, ask := range []func(*pack.Options) error{askTarget, suggest, askRunner, askNetwork, askFeatures, askSecrets} {
 			if err := ask(&o); err != nil {
 				return err
 			}
@@ -70,6 +71,9 @@ func wizard(ctx context.Context) error {
 	}
 
 	for {
+		if o.Out == "" {
+			o.Out = filepath.Join(root, "release", pack.ArchiveName(o.OS))
+		}
 		if err := o.Validate(); err != nil {
 			fmt.Println(errMark + " " + err.Error())
 			if err := askChange(&o); err != nil {
@@ -117,7 +121,7 @@ func wizard(ctx context.Context) error {
 		return err
 	}
 	if test {
-		if err := runTest(ctx, res.Zip, res.SecretsFile); err != nil {
+		if err := runTest(ctx, res.Archive, res.SecretsFile); err != nil {
 			return err
 		}
 	}
@@ -139,9 +143,29 @@ func askTarget(o *pack.Options) error {
 		Description("Pick the computer you will copy the release to.").Options(opts...).Value(&cur)))); err != nil {
 		return err
 	}
+	was := o.OS
 	o.OS, o.Arch, _ = strings.Cut(cur, "/")
+	if base := filepath.Base(o.Out); o.OS != was && o.Out != "" && base == pack.ArchiveName(was) {
+		o.Out = filepath.Join(filepath.Dir(o.Out), pack.ArchiveName(o.OS)) // the usual name follows the target
+	}
 	if (o.Runner == pack.RunSystemd && o.OS != "linux") || (o.Runner == pack.RunWinService && o.OS != "windows") {
 		o.Runner = pack.RunScript
+	}
+	return nil
+}
+
+// suggest picks starting answers for a release that is made for another kind
+// of computer: that is a server, so it runs as a service that others open.
+func suggest(o *pack.Options) error {
+	if o.OS == runtime.GOOS {
+		return nil
+	}
+	o.Host, o.HTTPS = "0.0.0.0", true
+	switch o.OS {
+	case "linux":
+		o.Runner = pack.RunSystemd
+	case "windows":
+		o.Runner = pack.RunWinService
 	}
 	return nil
 }
@@ -176,6 +200,7 @@ func askNetwork(o *pack.Options) error {
 	port := strconv.Itoa(o.Port)
 	if who == "local" {
 		o.Host, o.PublicHost, o.HTTPS = "127.0.0.1", "localhost", false
+		o.OtherHosts = nil
 	} else {
 		if o.Host != "0.0.0.0" {
 			o.HTTPS = true // suggested default when others connect
@@ -262,6 +287,45 @@ func askAddress(o *pack.Options) error {
 		choice = strings.TrimSpace(typed)
 	}
 	o.PublicHost = choice
+	others := strings.Join(o.OtherHosts, ", ")
+	if err := run(form(huh.NewGroup(huh.NewInput().Title("Other names or addresses people use for it (optional)").
+		Description("Separated by commas. Example: ceci.internal, 192.168.1.20\nThey go into CECI's certificate too. Passkeys work only at a name, not at an IP address.").
+		Value(&others).Validate(func(s string) error {
+		for _, h := range splitList(s) {
+			if strings.ContainsAny(h, " /") || strings.Contains(h, ":") && net.ParseIP(h) == nil {
+				return fmt.Errorf("%q: a name or IP address, without http:// or a port", h)
+			}
+		}
+		return nil
+	})))); err != nil {
+		return err
+	}
+	o.OtherHosts = splitList(others)
+	return nil
+}
+
+// askFeatures lets people leave out optional features. The answers become
+// `features` in ceci.yaml.
+func askFeatures(o *pack.Options) error {
+	var on []string
+	var opts []huh.Option[string]
+	for _, f := range pack.FeatureNames() {
+		opts = append(opts, huh.NewOption(config.Features[f], f))
+		if !slices.Contains(o.FeaturesOff, f) {
+			on = append(on, f)
+		}
+	}
+	if err := run(form(huh.NewGroup(huh.NewMultiSelect[string]().Title("Which optional features do you want?").
+		Description("Space or X changes one, Enter continues. Keep them all if you are not sure:\nyou can turn them off later in Settings → Features. One you leave out here\nis off until you change ceci.yaml.").
+		Options(opts...).Value(&on)))); err != nil {
+		return err
+	}
+	o.FeaturesOff = nil
+	for _, f := range pack.FeatureNames() {
+		if !slices.Contains(on, f) {
+			o.FeaturesOff = append(o.FeaturesOff, f)
+		}
+	}
 	return nil
 }
 
@@ -271,8 +335,8 @@ func askSecrets(o *pack.Options) error {
 		mode = "prefilled"
 	}
 	if err := run(form(huh.NewGroup(huh.NewSelect[string]().Title("Keys and passwords").Options(
-		huh.NewOption("Create them on the first start (recommended: the zip holds no secrets)", "first"),
-		huh.NewOption("Create them now (plug and play: the zip holds the keys)", "prefilled"),
+		huh.NewOption("Create them on the first start (recommended: the file holds no secrets)", "first"),
+		huh.NewOption("Create them now (plug and play: the file holds the keys)", "prefilled"),
 	).Value(&mode)))); err != nil {
 		return err
 	}
@@ -282,8 +346,9 @@ func askSecrets(o *pack.Options) error {
 		return nil
 	}
 	fmt.Println(warnBox.Render(lipgloss.NewStyle().Foreground(warnCol).Bold(true).Render("Heads up") + "\n" +
-		"This zip will contain CECI's master key: anyone who has it can read everything.\n" +
-		"Send it only to the computer it is for. The password goes in a separate file."))
+		"This release will contain CECI's master key: anyone who has it can read everything.\n" +
+		"Send it only to the computer it is for. The password goes in a separate file.\n" +
+		"Never unpack it over a CECI you already use: it would replace your data."))
 	projects := strings.Join(o.Projects, ", ")
 	if err := run(form(huh.NewGroup(
 		huh.NewInput().Title("Admin user name").Value(&o.Admin).Validate(func(s string) error {
@@ -315,7 +380,7 @@ func askSecrets(o *pack.Options) error {
 	o.Apps = nil
 	more := false
 	if err := run(form(huh.NewGroup(huh.NewConfirm().Title("Connect an app now?").
-		Description("It gets a token and a certificate, ready in the zip.").Affirmative("Yes").Negative("No").Value(&more)))); err != nil {
+		Description("It gets a token and a certificate, ready in the release.").Affirmative("Yes").Negative("No").Value(&more)))); err != nil {
 		return err
 	}
 	for more {
@@ -356,8 +421,9 @@ func askChange(o *pack.Options) error {
 		huh.NewOption("Where it runs", "target"),
 		huh.NewOption("How it keeps running", "runner"),
 		huh.NewOption("Who opens it, ports, HTTPS", "network"),
+		huh.NewOption("Optional features", "features"),
 		huh.NewOption("Keys, admin, projects, apps", "secrets"),
-		huh.NewOption("Where to save the zip", "out"),
+		huh.NewOption("Where to save it", "out"),
 	).Value(&what)))); err != nil {
 		return err
 	}
@@ -371,12 +437,14 @@ func askChange(o *pack.Options) error {
 		return askRunner(o)
 	case "network":
 		return askNetwork(o)
+	case "features":
+		return askFeatures(o)
 	case "secrets":
 		return askSecrets(o)
 	case "out":
-		return run(form(huh.NewGroup(huh.NewInput().Title("Save the zip as").Value(&o.Out).Validate(func(s string) error {
-			if !strings.HasSuffix(strings.ToLower(s), ".zip") {
-				return errors.New("the name must end in .zip")
+		return run(form(huh.NewGroup(huh.NewInput().Title("Save as").Description("A name ending in .zip or .tar.gz").Value(&o.Out).Validate(func(s string) error {
+			if l := strings.ToLower(s); !strings.HasSuffix(l, ".zip") && !strings.HasSuffix(l, ".tar.gz") {
+				return errors.New("the name must end in .zip or .tar.gz")
 			}
 			return nil
 		}))))
@@ -385,19 +453,23 @@ func askChange(o *pack.Options) error {
 }
 
 func summary(o *pack.Options) string {
-	mt := "off"
+	mt, web := "off", o.URL()
 	if u := o.MTLSURL(); u != "" {
 		mt = u
 	}
 	secrets := "created on the first start"
 	if o.Seed {
-		secrets = lipgloss.NewStyle().Foreground(warnCol).Render("created now (the zip holds the keys)")
+		secrets = lipgloss.NewStyle().Foreground(warnCol).Render("created now (the file holds the keys)")
+	}
+	if len(o.OtherHosts) > 0 {
+		web += faint.Render("  also " + strings.Join(o.OtherHosts, ", "))
 	}
 	rows := [][2]string{
 		{"Runs on", targetName(o)},
 		{"Keeps running with", runnerName(o.Runner)},
-		{"Web app", o.URL()},
+		{"Web app", web},
 		{"Apps (mTLS)", mt},
+		{"Features", featureSummary(o)},
 		{"Keys and passwords", secrets},
 	}
 	if o.Seed {
@@ -413,10 +485,21 @@ func summary(o *pack.Options) string {
 	return kv(rows)
 }
 
+func featureSummary(o *pack.Options) string {
+	if len(o.FeaturesOff) == 0 {
+		return "all on"
+	}
+	var off []string
+	for _, f := range o.FeaturesOff {
+		off = append(off, config.Features[f])
+	}
+	return "off: " + strings.Join(off, ", ")
+}
+
 func printResult(res *pack.Result) {
 	rows := [][2]string{
-		{"File", fmt.Sprintf("%s  %s", res.Zip, faint.Render("("+pack.HumanSize(res.Size)+")"))},
-		{"SHA-256", res.SHA256[:16] + "…  " + faint.Render("full value in "+filepath.Base(res.Zip)+".sha256")},
+		{"File", fmt.Sprintf("%s  %s", res.Archive, faint.Render("("+pack.HumanSize(res.Size)+")"))},
+		{"SHA-256", res.SHA256[:16] + "…  " + faint.Render("full value in "+filepath.Base(res.Archive)+".sha256")},
 		{"Answers", res.Answers + "  " + faint.Render("(next time: cecipack build --from it)")},
 	}
 	if res.SecretsFile != "" {
@@ -430,13 +513,13 @@ func testDescription(o *pack.Options) string {
 	if o.OS == runtime.GOOS && o.Arch == runtime.GOARCH {
 		return "Starts it here on free ports, signs in, saves a config and stops it again. Takes a few seconds."
 	}
-	return "Checks the files. To start it for real, run `cecipack test CECI.zip` on the " + targetName(o) + " computer."
+	return "Checks the files. To start it for real, run `cecipack test` with this file on the " + targetName(o) + " computer."
 }
 
-func runTest(ctx context.Context, zip, secrets string) error {
+func runTest(ctx context.Context, file, secrets string) error {
 	fmt.Println()
-	fmt.Println(bold.Render("Testing " + filepath.Base(zip)))
-	tr, err := pack.Test(ctx, zip, secrets, printCheck)
+	fmt.Println(bold.Render("Testing " + filepath.Base(file)))
+	tr, err := pack.Test(ctx, file, secrets, printCheck)
 	if err != nil {
 		return err
 	}
@@ -472,12 +555,29 @@ func printNextSteps(o *pack.Options, res *pack.Result) {
 		start = "Start it:  ./start.sh"
 	}
 	login := "the password is in data" + sep(o) + "initial-admin-password after the first start"
+	if o.Runner == pack.RunSystemd || o.Runner == pack.RunWinService {
+		login = "the installer shows the password"
+	}
 	if o.Seed {
 		login = "the password is in " + filepath.Base(res.SecretsFile)
 	}
+	file := filepath.Base(res.Archive)
+	copyIt, unpack := "Copy "+file+" to the "+targetName(o)+" computer", "Unpack it: you get a CECI folder"
+	if o.OS == "linux" {
+		if o.Host == "0.0.0.0" {
+			copyIt = fmt.Sprintf("Copy it to the server, with your user name there:\n   scp \"%s\" YOU@%s:", res.Archive, o.PublicHost)
+		}
+		if strings.HasSuffix(file, ".tar.gz") {
+			unpack = "On the server, unpack it:  tar -xzf " + file + "  then  cd CECI"
+			if o.Runner == pack.RunSystemd {
+				unpack = "On the server, unpack it:  sudo tar -xzf " + file + " -C /opt"
+				start = "Install it:  sudo /opt/CECI/install-service.sh"
+			}
+		}
+	}
 	steps := []string{
-		"Copy " + filepath.Base(res.Zip) + " to the " + targetName(o) + " computer",
-		"Unzip it: you get a CECI folder",
+		copyIt,
+		unpack,
 		start,
 		"Open " + bold.Render(o.URL()),
 		"Sign in as " + bold.Render(o.Admin) + ": " + login,

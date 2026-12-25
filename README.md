@@ -277,14 +277,19 @@ own to trace a call across services in the audit log.
 
 ## Make a release (plug and play zip)
 
-`cecipack` is a friendly wizard that builds `release/CECI.zip` for Windows or Linux:
+`cecipack` is a friendly wizard that compiles CECI and packs it with your settings into one file, ready to copy to the
+server: `release/CECI.tar.gz` for Linux, `release/CECI.zip` for Windows. It needs Go and Node.js, and it can build for Linux on
+a Windows PC. Start it from this folder:
 
-```bash
-make release          # = build the web app, build bin/cecipack, start the wizard
-```
+| On | Run |
+|---|---|
+| Windows | double-click `build.bat`, or `.\build.bat` in PowerShell |
+| Linux, macOS | `./build.sh` (or `make release`) |
 
-It asks a few questions (which computer, how to keep CECI running, who can reach it, set up now
-or on first start), shows a summary, builds the zip and offers to test it. The zip contains a
+The web app is built first when it is missing or older than its source.
+
+It asks a few questions (which computer, how to keep CECI running, the address and ports, HTTPS, which optional
+features, set up now or on first start), shows a summary, builds the file and offers to test it. The file contains a
 `CECI/` folder with everything needed:
 
 | File | What it is |
@@ -303,15 +308,15 @@ or on first start), shows a summary, builds the zip and offers to test it. The z
 By default the secrets are created on the first start, and the admin password is shown in the
 terminal and saved to `data/initial-admin-password`. In **prefilled** mode the projects, apps,
 tokens and certificates are created at build time. Their secrets go to `release/CECI-secrets.txt`,
-which is kept outside the zip.
+which is kept outside the file.
 
 Scripted use:
 
 ```bash
 bin/cecipack build --target windows/amd64 --runner pm2 --host 0.0.0.0 --address 192.168.1.20 --https
 CECIPACK_PASSWORD='long-password' bin/cecipack build --target linux/amd64 --runner systemd \
-  --prefilled --project shop --app shop-api:shop:prod --test
-bin/cecipack test release/CECI.zip   # unpack, check, start it, sign in, try a config, a token and mTLS
+  --also ceci.internal --without fleet,acme --prefilled --project shop --app shop-api:shop:prod --test
+bin/cecipack test                    # the newest release: unpack, check, start it, sign in, try a config, a token and mTLS
 bin/cecipack doctor                  # can this computer make releases? (Go, Node.js, git, folders)
 ```
 
@@ -344,7 +349,8 @@ CECI folder). Running `install` again updates the service.
 ### CI and published releases
 
 `.github/workflows/ci.yml` runs vet, the Go tests and a live release test on Linux and Windows, and
-on Windows also installs, checks and removes the real service. It also builds the Docker image,
+on Windows also installs, checks and removes the real service. A Linux release made on Windows with `build.bat` is
+installed as a real systemd service, signed in to and updated. It also builds the Docker image,
 starts it until its health check passes, and checks the GoReleaser configuration.
 
 Pushing a `v*` tag (`git tag v1.2.0 && git push origin v1.2.0`) runs `.github/workflows/release.yml`.

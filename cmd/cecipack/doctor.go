@@ -65,13 +65,12 @@ func environmentCheck(root string, rootErr error, full bool) bool {
 		npm = "npm.cmd"
 	}
 	_, npmErr := lookPath(npm)
-	dist := filepath.Join(root, "internal", "webui", "dist", "index.html")
-	if _, err := os.Stat(dist); err == nil {
-		line(okMark, "Web app is built", "")
+	if pack.WebBuilt(root) {
+		line(okMark, "Web app is built and up to date", "")
 	} else if npmErr == nil {
-		line(okMark, "Node.js is installed (the web app is built on the first release)", "")
+		line(okMark, "Node.js is installed (the web app will be built first)", "")
 	} else {
-		line(errMark, "Node.js is installed (to build the web app)", "get it from https://nodejs.org, or run `make web` once")
+		line(errMark, "Node.js is installed (to build the web app)", "get it from https://nodejs.org")
 	}
 	if !full {
 		fmt.Println()
@@ -93,7 +92,7 @@ func environmentCheck(root string, rootErr error, full bool) bool {
 		os.Remove(f.Name())
 		line(okMark, "Can write the release folder", rel)
 	}
-	if info, err := pack.ReadInfo(filepath.Join(rel, "CECI.zip")); err == nil {
+	if info, err := pack.ReadInfo(lastRelease(rel)); err == nil {
 		made := info.Made
 		if t, err := time.Parse(time.RFC3339, made); err == nil {
 			made = t.Local().Format("2006-01-02 15:04")

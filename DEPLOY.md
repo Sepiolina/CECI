@@ -6,7 +6,11 @@ later: nothing here has to be done before you deploy.
 **The idea:** you build one program file on your PC, copy it to the server, and an install script turns it into a
 service. The server doesn't need Go, Node.js or Docker.
 
-**Contents:** [Before you start](#before-you-start) · [1. Build](#1-build-ceci-on-your-pc) ·
+**There are two ways.** The [quick way](#the-quick-way) uses a helper that asks for your address, port and features and
+makes one file with everything filled in. [Steps 1 to 4](#1-build-ceci-on-your-pc) do the same by hand. Pick one and stay
+with it, because they keep CECI in different places.
+
+**Contents:** [Before you start](#before-you-start) · [The quick way](#the-quick-way) · [1. Build](#1-build-ceci-on-your-pc) ·
 [2. Copy](#2-copy-it-to-the-server) · [3. Install](#3-install-it) · [4. Open it to your network](#4-open-it-to-your-network) ·
 [5. Sign in](#5-sign-in) · [6. Backups](#6-set-up-backups) · [7. License](#7-add-a-license-optional) ·
 [Update](#updating-ceci-later) · [Restore](#restoring-a-backup) · [Problems](#when-something-goes-wrong)
@@ -33,6 +37,69 @@ In the commands below, replace these with your own:
 
 Each block says where to run it: **PC** means PowerShell in the CECI folder, **server** means a terminal on the server
 (`ssh YOU@192.168.1.20`).
+
+## The quick way
+
+1. **PC:** double-click `build.bat` in the CECI folder and answer the questions. For a normal server:
+
+   | Question | Answer |
+   |---|---|
+   | Where will CECI run? | *Linux · Intel/AMD 64-bit*, or *ARM* if `uname -m` on the server says `aarch64` |
+   | How should CECI keep running? | *systemd service* |
+   | Who will open CECI? | *Other computers too* |
+   | Address of the CECI computer | the name or address you will type in the browser. Passkeys need a name: [how to give it one](#use-a-name-needed-for-passkeys) |
+   | Other names or addresses | the server's IP address, if you typed a name above |
+   | Port, HTTPS, mTLS | 8080, yes, yes |
+   | Optional features | keep what you need ([what they are](#choose-your-features)) |
+   | Keys and passwords | *Create them on the first start* |
+
+   You get `release\CECI.tar.gz`. There are no secrets in it.
+
+2. **PC:** copy it to the server.
+
+   ```powershell
+   scp release/CECI.tar.gz YOU@192.168.1.20:
+   ```
+
+3. **Server:** unpack and install it. The last command shows the first password.
+
+   ```bash
+   sudo tar -xzf CECI.tar.gz -C /opt
+   sudo /opt/CECI/install-service.sh
+   ```
+
+4. **Save the master key** in your password manager. Without it, your data and all backups are unreadable:
+
+   ```bash
+   sudo cat /opt/CECI/data/master.key
+   ```
+
+5. Allow the port in the firewall and make your PC trust the certificate, as in [step 4](#4-open-it-to-your-network). Then
+   go on with [step 5](#5-sign-in).
+
+**The rest of this guide** uses the places of steps 1 to 4. With the quick way, use these instead:
+
+| In this guide | With the quick way |
+|---|---|
+| `/etc/ceci/ceci.yaml` | `/opt/CECI/ceci.yaml` |
+| `/var/lib/ceci` | `/opt/CECI/data` |
+| `sudo -u ceci ceci doctor` | `sudo /opt/CECI/check.sh` |
+| `sudo -u ceci ceci …` (other commands) | `cd /opt/CECI`, then `sudo -u ceci ./ceci …` |
+
+**To update later:** run `build.bat` again, choose *Yes, same again*, and copy the new file to the server. Then make a
+backup, keep the old program, and unpack over the old one. **Server:**
+
+```bash
+cd /opt/CECI
+sudo -u ceci ./ceci backup --out data/before-update-$(date +%F).db
+sudo cp ceci ceci.old
+sudo tar -xzf ~/CECI.tar.gz -C /opt
+sudo ./install-service.sh
+```
+
+Your data stays. `ceci.yaml` and `.env` are replaced by the answers you gave the helper, so if you changed them on the
+server, copy them first and put them back. Never do this with a release whose keys were *created now*: it would replace
+your data.
 
 ## 1. Build CECI on your PC
 
