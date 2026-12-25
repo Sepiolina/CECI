@@ -251,8 +251,7 @@ func (s *Server) handleRevokeArtifact(w http.ResponseWriter, r *http.Request) {
 
 // POST /v1/pki/rotate-codesign: owner only, like the mTLS intermediate.
 func (s *Server) handleRotateCodesign(w http.ResponseWriter, r *http.Request) {
-	if !principal(r).IsOwner() {
-		problem(w, 403, "only an owner can rotate the code-signing CA")
+	if !s.ownerOnly(w, r, "pki", "only an owner can rotate the code-signing CA") {
 		return
 	}
 	in, err := s.certs.RotateCodesign(r.Context(), s.ev(r, "", "", ""))
@@ -521,8 +520,10 @@ func (s *Server) handleReleaseKeyChange(withdraw bool) http.HandlerFunc {
 }
 
 // ownerOnly refuses (and audits) callers that are not owners.
+// ownerOnly lets owners through. An owner's API token with scopes also needs
+// admin on resource, so a token for one project cannot do an owner's work.
 func (s *Server) ownerOnly(w http.ResponseWriter, r *http.Request, resource, msg string) bool {
-	if principal(r).IsOwner() {
+	if p := principal(r); p.IsOwner() && p.ScopesAllow(auth.PermAdmin, resource) {
 		return true
 	}
 	s.metrics.deny("permission")

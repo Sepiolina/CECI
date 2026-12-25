@@ -101,3 +101,15 @@ func rehash(t *testing.T, l *Logger, st *store.Store) {
 		}
 	}
 }
+
+// Someone who hangs up right after a refused request is still in the log.
+func TestLogAfterHangUp(t *testing.T) {
+	l, st := newLogger(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	l.Log(ctx, Event{Action: "authz.admin", Outcome: OutcomeDeny})
+	var n int
+	if err := st.R.QueryRow("SELECT COUNT(*) FROM audit").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("%d events, %v", n, err)
+	}
+}

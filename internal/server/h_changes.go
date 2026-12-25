@@ -18,6 +18,7 @@ import (
 
 	"ceci/internal/audit"
 	"ceci/internal/auth"
+	"ceci/internal/configs"
 	"ceci/internal/store"
 )
 
@@ -178,6 +179,12 @@ func (s *Server) fourEyes(w http.ResponseWriter, r *http.Request, action string)
 	if cur != nil {
 		base = cur.HeadVersion
 	}
+	if action == "put" { // tell the requester now, not the person who approves it
+		if err := checkPut(cur, name, in.Format, in.Content, in.Interpolate); err != nil {
+			s.fail(w, r, err)
+			return true
+		}
+	}
 	// What would change, by key name only (values stay in the encrypted payload).
 	summary := map[string][]string{}
 	if action == "put" && in.Content != nil {
@@ -236,6 +243,33 @@ func (s *Server) fourEyes(w http.ResponseWriter, r *http.Request, action string)
 	writeJSON(w, 202, map[string]any{"pending_approval": true, "change_request": cr,
 		"message": fmt.Sprintf("%s needs a second person's approval: change request #%d waits for them", envName, id)})
 	return true
+}
+
+// checkPut finds what would make a config change fail when it is applied. cur
+// is nil for a new config.
+func checkPut(cur *ConfigFile, name, format string, content *string, interpolate *bool) error {
+	interp := cur != nil && cur.Interpolate
+	if interpolate != nil {
+		interp = *interpolate
+	}
+	if format == "" {
+		if format = configs.GuessFormat(name); cur != nil {
+			format = cur.Format
+		}
+	}
+	if !configs.ValidFormat(format) {
+		return errStatus(400, "format must be one of %s", strings.Join(configs.Formats, ", "))
+	}
+	if content == nil {
+		if cur == nil {
+			return errStatus(400, "content is required")
+		}
+		return nil
+	}
+	if len(*content) > maxConfigSize {
+		return errStatus(413, "config is larger than %d bytes", maxConfigSize)
+	}
+	return checkConfigContent(format, []byte(*content), interp)
 }
 
 func (s *Server) getChange(ctx context.Context, id int64) (*ChangeRequest, error) {

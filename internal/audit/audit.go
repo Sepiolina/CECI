@@ -272,8 +272,12 @@ func (l *Logger) anchor(ctx context.Context, q store.Querier, class string) (str
 
 // Log appends an event in its own transaction. Errors are logged, not returned,
 // because the caller's action has already happened.
+//
+// It is written even when ctx is cancelled: a caller who hangs up right after
+// a refused request must not get out of the log that way.
 func (l *Logger) Log(ctx context.Context, e Event) {
-	err := l.st.Tx(context.WithoutCancel(ctx), func(tx *store.Tx) error { return l.LogTx(ctx, tx, e) })
+	ctx = context.WithoutCancel(ctx)
+	err := l.st.Tx(ctx, func(tx *store.Tx) error { return l.LogTx(ctx, tx, e) })
 	if err != nil {
 		l.log.Error("audit write failed", "err", err, "action", e.Action)
 	}

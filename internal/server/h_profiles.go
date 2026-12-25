@@ -6,6 +6,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"ceci/internal/audit"
+	"ceci/internal/auth"
 	"ceci/internal/certs"
 	"ceci/internal/store"
 )
@@ -21,7 +22,7 @@ type profileView struct {
 }
 
 func (s *Server) profileOwner(w http.ResponseWriter, r *http.Request, action, name string) bool {
-	if principal(r).IsOwner() {
+	if p := principal(r); p.IsOwner() && p.ScopesAllow(auth.PermAdmin, "cert-profile/"+name) {
 		return true
 	}
 	s.metrics.deny("permission")

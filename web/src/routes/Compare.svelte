@@ -197,7 +197,7 @@
                       {@const id = c.env + '\u0000' + r.key}
                       <span class="row" style="gap:6px">
                         {#if id in revealed}<span class="reveal">{revealed[id]}</span>{:else}<span class="faint">••••••</span>{/if}
-                        <span class="faint small" title="SHA-256 prefix: equal hashes mean equal values">#{cell.hash}</span>
+                        <span class="faint small" title="Equal marks mean equal values. They change each time you compare">#{cell.hash}</span>
                         {#if can('reveal')}
                           <button class="btn ghost icon sm" onclick={() => reveal(c.env, r.key)} title={id in revealed ? 'Hide' : 'Reveal (audited)'}>
                             <Icon name={id in revealed ? 'eyeoff' : 'eye'} size={13} />
@@ -216,7 +216,7 @@
           </tbody>
         </table>
       </div>
-      <p class="faint small">Secret values are never sent to the browser unless you reveal them; every reveal is written to the audit log. The <code>#hash</code> tells you whether masked values match.</p>
+      <p class="faint small">Secret values are never sent to the browser unless you reveal them; every reveal is written to the audit log. The <code>#mark</code> tells you whether masked values match.</p>
     {:else}
       <div class="row" style="margin-bottom:10px">
         <select class="input" bind:value={left}>{#each cols.filter((c) => c.exists) as c}<option>{c.env}</option>{/each}</select>
