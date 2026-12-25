@@ -185,7 +185,9 @@ see [the ACME guide](docs/guides/acme.md).
 ## 6. Set up backups
 
 CECI backs itself up every night at 03:00 (server time) and keeps the newest 14 copies in `/var/lib/ceci/backups`.
-**Settings → Backups** shows the last one and has a *Back up now* button.
+**Settings → Backups** shows the last one and has a *Back up now* button. An owner can also
+press *Download* beside a backup to save it to their own computer. You choose a password for the file at that moment;
+CECI does not keep it, so store it somewhere safe.
 
 Those copies are on the same disk as CECI, so a broken disk loses both. Send them to another disk if you have one. This
 example uses one mounted at `/mnt/backup`. **Server:**
@@ -325,6 +327,9 @@ sudo systemctl start ceci
    ```
 
 3. Do step 4 again, because the settings file is not part of the backup. Your old passwords work again.
+
+**From a downloaded file** (`NAME.db.age`): copy it to the server and restore it the same way, with `NAME.db.age` in
+place of `NAME.db`. The command asks for the password you chose. You still need the master key the backup was made with.
 
 ## Changing the master key
 

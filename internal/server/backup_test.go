@@ -1,10 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,6 +63,45 @@ func TestBackups(t *testing.T) {
 	pa.must(403, "GET", "/v1/backups", nil)
 	pa.must(403, "POST", "/v1/backups", nil)
 
+	// Downloads are encrypted with the chosen password, for owners only.
+	const pw = "a-long-backup-password"
+	name := files[0].(map[string]any)["name"].(string)
+	dl := "/v1/backups/" + name + "/download"
+	code, hdr, body := c.do("POST", dl, map[string]any{"password": pw}, nil)
+	if code != 200 || !strings.Contains(hdr.Get("Content-Disposition"), name+".age") {
+		t.Fatalf("download: %d %v", code, hdr)
+	}
+	enc, dec := filepath.Join(t.TempDir(), "dl.db.age"), filepath.Join(t.TempDir(), "dl.db")
+	os.WriteFile(enc, body, 0o600)
+	if err := backup.Unprotect(enc, dec, pw); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := os.ReadFile(newest)
+	if got, _ := os.ReadFile(dec); len(want) == 0 || !bytes.Equal(got, want) {
+		t.Fatal("the downloaded backup differs from the one in the folder")
+	}
+	c.must(400, "POST", dl, map[string]any{"password": "short"})
+	c.must(400, "POST", dl, map[string]any{})
+	os.WriteFile(filepath.Join(env.cfg.Backup.Dir, "secret.txt"), []byte("x"), 0o600)
+	for _, n := range []string{"ceci-none.db", "secret.txt", "..%2Fmaster.key", "..%2Fceci.db"} {
+		c.must(404, "POST", "/v1/backups/"+n+"/download", map[string]any{"password": pw})
+	}
+	pa.must(403, "POST", dl, map[string]any{"password": pw})
+	// An admin of the whole instance can list backups but is not an owner.
+	ad := c.must(201, "POST", "/v1/principals", map[string]any{"kind": "service", "name": "all-admin",
+		"bindings": []map[string]string{{"role": "admin", "scope": "**"}}})
+	tok = c.must(201, "POST", "/v1/tokens", map[string]any{"principal_id": ad["id"], "name": "t"})
+	aa := &client{t: t, base: c.base, hc: &http.Client{}, token: tok["token"].(string)}
+	aa.must(200, "GET", "/v1/backups", nil)
+	aa.must(403, "POST", dl, map[string]any{"password": pw})
+	dls := c.must(200, "GET", "/v1/audit?action=system.backup.download", nil)["items"].([]any)
+	if len(dls) != 2 { // the download and the refused admin
+		t.Fatalf("downloads in the audit log: %v", dls)
+	}
+	if b, _ := json.Marshal(dls); bytes.Contains(b, []byte(pw)) || !bytes.Contains(b, []byte(name)) {
+		t.Fatalf("audit detail: %s", b)
+	}
+
 	// A failing backup is recorded and shows on the dashboard numbers.
 	os.RemoveAll(env.cfg.Backup.Dir)
 	os.WriteFile(env.cfg.Backup.Dir, []byte("a file where the folder should be"), 0o600)
@@ -69,7 +111,7 @@ func TestBackups(t *testing.T) {
 		t.Fatalf("failed backup not reported: %v", b)
 	}
 	au := c.must(200, "GET", "/v1/audit?action=system.backup", nil)
-	if n := len(au["items"].([]any)); n != 5 {
-		t.Fatalf("backups in the audit log: %d, want 5", n)
+	if n := len(au["items"].([]any)); n != 7 { // the filter is a prefix: 5 backups and the 2 download events above
+		t.Fatalf("backups in the audit log: %d, want 7", n)
 	}
 }

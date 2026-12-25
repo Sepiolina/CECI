@@ -350,7 +350,8 @@ CECI backs itself up: by default every night at 03:00 into `<data_dir>/backups`,
 (`backup.schedule`, `backup.dir`, `backup.keep` in `ceci.yaml`; `schedule: off` turns it off). Each copy
 is checked with SQLite's integrity check before it counts. **Settings → Backups** shows the last result
 and has *Back up now*; the dashboard and `ceci doctor` warn when the last backup failed or none ran for
-longer than the schedule allows.
+longer than the schedule allows. An owner can download a copy there: the file is encrypted with a password
+chosen at download ([age](https://age-encryption.org) format, `.db.age`), and `ceci restore` asks for that password.
 
 Restore with CECI stopped: `ceci restore <data_dir>/backups/ceci-….db`. It checks the file and that it
 was made with your master key, keeps the current database as `ceci.db.before-restore-…`, then swaps it.
@@ -411,7 +412,7 @@ ceci service  install|start|stop|status|remove      # Windows
 ceci admin    reset-password NAME | reset-totp NAME
 ceci audit    verify | prune
 ceci backup   --out FILE
-ceci restore  [--yes] BACKUP.db                     # with CECI stopped
+ceci restore  [--yes] BACKUP.db[.age]               # with CECI stopped
 ceci ca       show | rotate-intermediate | rotate-codesign
 ceci license  show | apply FILE | verify FILE | reset-clock
 ceci kek      split | combine | seal | unseal       # master key: backup shares, sealing to this machine

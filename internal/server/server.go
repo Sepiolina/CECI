@@ -319,6 +319,7 @@ func (s *Server) Handler() http.Handler {
 			r.Delete("/enroll-tokens/{id}", s.handleDeleteEnrollToken)
 			r.Get("/backups", s.handleListBackups)
 			r.Post("/backups", s.handleRunBackup)
+			r.Post("/backups/{name}/download", s.handleDownloadBackup)
 			r.Get("/license", s.handleGetLicense)
 			r.Put("/license", s.handlePutLicense)
 			r.Delete("/license", s.handleDeleteLicense)

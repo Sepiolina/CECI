@@ -31,7 +31,7 @@ func cmdRestore(args []string) error {
 	yes := fs.Bool("yes", false, "do not ask for confirmation")
 	pos := parseFlags(fs, args)
 	if len(pos) != 1 {
-		return errors.New("usage: ceci restore [--config FILE] [--yes] [--backup-key SPEC] BACKUP.db")
+		return errors.New("usage: ceci restore [--config FILE] [--yes] [--backup-key SPEC] BACKUP.db[.age]")
 	}
 	src := pos[0]
 	ctx := context.Background()
@@ -42,8 +42,28 @@ func cmdRestore(args []string) error {
 	if _, err := os.Stat(src); err != nil {
 		return err
 	}
+	from := src
+	protected, err := backup.IsProtected(src)
+	if err != nil {
+		return err
+	}
+	if protected { // downloaded from the web app
+		pw, err := readBackupPassword()
+		if err != nil {
+			return err
+		}
+		plain := cfg.DBPath() + ".decrypted"
+		if err := os.Remove(plain); err != nil && !errors.Is(err, os.ErrNotExist) { // left by an interrupted restore
+			return err
+		}
+		if err := backup.Unprotect(src, plain, pw); err != nil {
+			return fmt.Errorf("%s: %w", src, err)
+		}
+		defer os.Remove(plain)
+		src = plain
+	}
 	if err := backup.Verify(ctx, src); err != nil {
-		return fmt.Errorf("%s: %w", src, err)
+		return fmt.Errorf("%s: %w", from, err)
 	}
 	kr, err := crypto.LoadKEK(cfg.MasterKey)
 	if err != nil {
@@ -69,7 +89,7 @@ func cmdRestore(args []string) error {
 		ln.Close()
 	}
 	db := cfg.DBPath()
-	fmt.Printf("This replaces %s with %s.\nThe current database is kept as a copy first.\n", db, src)
+	fmt.Printf("This replaces %s with %s.\nThe current database is kept as a copy first.\n", db, from)
 	if !*yes {
 		if !term.IsTerminal(int(os.Stdin.Fd())) {
 			return errors.New("pass --yes to restore without a prompt")
@@ -118,7 +138,7 @@ func cmdRestore(args []string) error {
 		return fmt.Errorf("the restored database does not open: %w (the previous one is %s)", err, saved)
 	}
 	e := auditCLI("system.restore", "database")
-	e.Detail = map[string]any{"from": src, "previous_saved_as": saved}
+	e.Detail = map[string]any{"from": from, "previous_saved_as": saved}
 	if srcKey.ID() != kr.ID() {
 		e.Detail["backup_master_key"] = srcKey.ID()
 	}
@@ -129,6 +149,22 @@ func cmdRestore(args []string) error {
 		fmt.Println("The previous database is kept as", saved)
 	}
 	return nil
+}
+
+// readBackupPassword asks for the password of a protected backup, or reads
+// it from the first line of stdin.
+func readBackupPassword() (string, error) {
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprint(os.Stderr, "Password of this backup: ")
+		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		return string(b), err
+	}
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && line == "" {
+		return "", errors.New("this backup is password-protected: run the command in a terminal, or pass the password on stdin")
+	}
+	return strings.TrimRight(line, "\r\n"), nil
 }
 
 // rekeyFile moves a database that is not in use from one master key to another.

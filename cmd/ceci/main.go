@@ -35,7 +35,7 @@ Usage:
   ceci admin    reset-password NAME | reset-totp NAME [--config FILE]               new password, or remove two-factor sign-in (lost phone)
   ceci audit    verify|prune [--config FILE]                      check the audit hash chains / apply retention
   ceci backup   --out FILE [--config FILE]                        write a consistent copy of the database
-  ceci restore  [--config FILE] [--yes] [--backup-key SPEC] BACKUP.db   replace the database with a backup (CECI stopped)
+  ceci restore  [--config FILE] [--yes] [--backup-key SPEC] BACKUP.db[.age]   replace the database with a backup (CECI stopped)
   ceci agent    [--config agent.yaml] [--once]                    keep this host's certificates up to date (--example for a settings file)
   ceci health   [--config FILE]                                   exit 0 when the CECI on this machine is ready (Docker HEALTHCHECK)
   ceci ca       show|rotate-intermediate|rotate-codesign [--config FILE]  internal certificate authority
