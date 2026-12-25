@@ -2,8 +2,8 @@
   import { onMount } from 'svelte';
   import { api, setUnauthorizedHandler } from './lib/api';
   import { href, isProjectPath, link, match, navigate, route } from './lib/router.svelte';
-  import { can, currentProject, envByName, envs, featureOn, license, loadEnvs, loadFeatures, loadLicense, loadMe, loadProjects, projects, session, setLicense, setMe, setProject, toastError, toggleTheme, ui } from './lib/state.svelte';
-  import { shortcut } from './lib/util';
+  import { can, currentProject, envByName, envs, featureOn, license, loadEnvs, loadFeatures, loadLicense, loadMe, loadProjects, projects, projectTitle, session, setLicense, setMe, setProject, toastError, toggleTheme, ui } from './lib/state.svelte';
+  import { keyLabel, shortcut } from './lib/util';
   import Icon from './lib/components/Icon.svelte';
   import Toasts from './lib/components/Toasts.svelte';
   import Dialog from './lib/components/Dialog.svelte';
@@ -120,6 +120,9 @@
     if (session.me && shortcut(e, 'k')) {
       e.preventDefault();
       ui.paletteOpen = !ui.paletteOpen;
+    } else if (e.key === 'Escape' && menuOpen) {
+      menuOpen = false;
+      menuBtn?.focus();
     }
   }
 
@@ -143,6 +146,24 @@
   }
   const inProject = $derived(!!route.project);
 
+  // On phones the menu is a drawer; going anywhere closes it.
+  let menuOpen = $state(false);
+  let menuBtn = $state<HTMLButtonElement>();
+  $effect(() => {
+    void [route.path, route.project];
+    menuOpen = false;
+  });
+
+  $effect(() => {
+    document.title = [...pageTitle(route.path), 'CECI'].filter(Boolean).join(' · ');
+  });
+  function pageTitle(path: string): string[] {
+    if (!session.me || path === '/') return [];
+    const one = match('/:kind/:env/:name', path) ?? match('/certificates/:name', path);
+    const nav = [...projectNav, ...globalNav].find((n) => path === n.href || path.startsWith(n.href + '/'));
+    return [one?.name ?? '', one?.env ?? '', one ? '' : (nav?.label ?? ''), route.project ? projectTitle(route.project) : ''];
+  }
+
   const tint = $derived(ui.activeEnv ? envByName(ui.activeEnv) : undefined);
   const p = $derived(route.path);
 </script>
@@ -163,13 +184,20 @@
   </div>
 {:else}
   <div class="shell">
-    <aside class="side">
+    <header class="topbar">
+      <button class="btn ghost icon" bind:this={menuBtn} onclick={() => (menuOpen = !menuOpen)} aria-label="Menu" aria-expanded={menuOpen}><Icon name="list" size={18} /></button>
+      <a class="grow ellipsis" href={projects.current && inProject ? href('/overview', projects.current) : '/'} use:link>{inProject ? (currentProject()?.title ?? 'CECI') : 'CECI'}</a>
+      <button class="btn ghost icon" onclick={() => (ui.paletteOpen = true)} aria-label="Search"><Icon name="search" size={17} /></button>
+    </header>
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    {#if menuOpen}<div class="shade" onclick={() => (menuOpen = false)}></div>{/if}
+    <aside class="side" class:open={menuOpen}>
       <a class="brand" href="/" use:link>
         <img src="/favicon.svg" alt="" width="26" height="26" />
         <span>CECI</span>
       </a>
-      <button class="search-btn" onclick={() => (ui.paletteOpen = true)}>
-        <Icon name="search" size={14} /> <span class="grow">Search…</span> <kbd>⌘K</kbd>
+      <button class="search-btn" onclick={() => { menuOpen = false; ui.paletteOpen = true; }}>
+        <Icon name="search" size={14} /> <span class="grow">Search…</span> <kbd>{keyLabel('K')}</kbd>
       </button>
       <nav>
         <a href="/" use:link class:on={route.path === '/'}><Icon name="grid" /> <span class="grow">All projects</span></a>
@@ -179,14 +207,14 @@
       {#if projects.current}
         <nav>
           {#each projectNav.filter((n) => n.show !== false) as n}
-            <a href={n.href} use:link class:on={inProject && active(n.href)}><Icon name={n.icon} /> <span class="grow">{n.label}</span></a>
+            <a href={href(n.href, projects.current)} use:link aria-current={inProject && active(n.href) ? 'page' : undefined} class:on={inProject && active(n.href)}><Icon name={n.icon} /> <span class="grow">{n.label}</span></a>
           {/each}
         </nav>
       {/if}
       <div class="section-label">Shared by all projects</div>
       <nav>
         {#each globalNav.filter((n) => n.show) as n}
-          <a href={n.href} use:link class:on={active(n.href)}><Icon name={n.icon} /> <span class="grow">{n.label}</span></a>
+          <a href={n.href} use:link aria-current={active(n.href) ? 'page' : undefined} class:on={active(n.href)}><Icon name={n.icon} /> <span class="grow">{n.label}</span></a>
         {/each}
       </nav>
       <div class="side-foot">
@@ -194,8 +222,8 @@
           <Icon name="user" size={14} />
           <span class="grow ellipsis">{session.me.principal.display_name || session.me.principal.name}</span>
         </div>
-        <button class="btn ghost icon sm" onclick={toggleTheme} title="Toggle theme"><Icon name={ui.theme === 'dark' ? 'sun' : 'moon'} size={15} /></button>
-        <button class="btn ghost icon sm" onclick={logout} title="Sign out"><Icon name="logout" size={15} /></button>
+        <button class="btn ghost icon sm" onclick={toggleTheme} title="Toggle theme" aria-label="Toggle theme"><Icon name={ui.theme === 'dark' ? 'sun' : 'moon'} size={15} /></button>
+        <button class="btn ghost icon sm" onclick={logout} title="Sign out" aria-label="Sign out"><Icon name="logout" size={15} /></button>
       </div>
     </aside>
 
@@ -211,7 +239,7 @@
         <div class="envbar">
           <span class="dot" style="background:var(--tint)"></span>
           Working in <b>{currentProject()?.title ?? projects.current}</b> › <b>{tint.name}</b>
-          {#if tint.protected}<span class="badge err"><Icon name="lock" size={11} /> protected — changes need a reason</span>{/if}
+          {#if tint.protected}<span class="badge err"><Icon name="lock" size={11} /> protected: changes need a reason</span>{/if}
         </div>
       {/if}
       {#key route.project + p}
@@ -265,17 +293,19 @@
 <style>
   .setup-2fa { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
   .boot { height: 100vh; display: grid; place-items: center; }
-  .shell { display: grid; grid-template-columns: 228px 1fr; min-height: 100vh; }
+  .shell { display: grid; grid-template-columns: 228px minmax(0, 1fr); min-height: 100vh; }
   .side {
     position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 6px;
     padding: 14px 10px; background: var(--bg-2); border-right: 1px solid var(--line);
+    overflow-y: auto;
   }
   .brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px 10px; color: var(--text); font-weight: 700; letter-spacing: 0.06em; }
   .brand:hover { text-decoration: none; }
   .search-btn {
     display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; margin-bottom: 8px;
-    border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--text-3); cursor: pointer; font-size: 13px;
+    border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--text-3); cursor: pointer; font-size: 13px; text-align: left; flex: none;
   }
+  .topbar { display: none; }
   nav { display: flex; flex-direction: column; gap: 2px; }
   nav a { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 7px; color: var(--text-2); font-size: 13.5px; }
   nav a:hover { background: var(--bg-hover); color: var(--text); text-decoration: none; }
@@ -296,9 +326,23 @@
   .licbar.info { background: color-mix(in srgb, var(--info) 12%, transparent); }
   .licbar .grow { flex: 1; }
   @media (max-width: 820px) {
-    .shell { grid-template-columns: 1fr; }
-    .side { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; }
-    .side nav { flex-direction: row; flex-wrap: wrap; }
-    .search-btn, .side-foot { display: none; }
+    .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+    .topbar {
+      position: sticky; top: 0; z-index: 30; display: flex; align-items: center; gap: 6px; height: 48px; padding: 0 8px;
+      background: var(--bg-2); border-bottom: 1px solid var(--line);
+    }
+    .topbar a { color: var(--text); font-weight: 650; }
+    .topbar .btn { width: 40px; height: 40px; }
+    .shade { position: fixed; inset: 0; z-index: 44; background: rgba(5, 7, 12, 0.5); }
+    .side {
+      position: fixed; inset: 0 auto 0 0; z-index: 45; width: min(290px, 84vw); height: 100dvh;
+      visibility: hidden; transform: translateX(-100%); transition: transform 0.18s ease-out, visibility 0.18s;
+    }
+    .side.open { visibility: visible; transform: none; box-shadow: var(--shadow); }
+    .side nav a { padding: 10px; }
+    .envbar, .licbar { padding: 8px 14px; flex-wrap: wrap; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .side { transition: none; }
   }
 </style>

@@ -275,8 +275,8 @@ Built-in roles, plus custom roles (M5, RFC-005 10.2):
 
 | Role | Permissions |
 |---|---|
-| `owner` | everything, including CA and auth settings |
-| `admin` | manage envs, collections, certs, principals; not the root CA |
+| `owner` | everything, including CA and auth settings. An owner's token with scopes does owner-only actions only where its scopes give `admin` |
+| `admin` | manage envs, collections, certs, principals; not the root CA, and no tokens, certificates or keys that act as an owner |
 | `editor` | read/write configs and KV |
 | `viewer` | read; secrets stay masked |
 | `service` | read configs; KV per binding; fetch own certs |
@@ -295,6 +295,7 @@ A principal sees a project, or an environment in it, only when one of its bindin
 - Project lists, a project's environment list and its counts include only the environments the caller can see.
 - `/v1/stats` counts only visible projects and environments. Instance-wide numbers (audit events, certificates) and the recent audit trail are only for principals with `audit` on `audit` or `read` on `cert/*`.
 - Being admin of one project does not make a principal an instance admin: listing or revoking other principals' tokens, and seeing the master key ID and data folder in `/v1/info`, need `admin` on `principals`.
+- Comparing configs shows masked secrets with a mark instead of the value: an HMAC with a random key made for each answer. Equal marks mean equal values in that answer, and a mark cannot be used to guess a weak secret.
 
 ### 6.2b Private KV rows
 
@@ -468,7 +469,7 @@ GET    /healthz  /readyz  /metrics
 - **Encrypted**: config versions marked secret (default: all config content), KV values in `encrypted` collections, private keys (CA and leaf), OIDC client secret, webhook secrets.
 - **Not encrypted** (needed for queries): KV keys, labels, expiry, cert metadata.
 - **Changing the master key** ✅: `ceci kek rotate`, with CECI stopped, makes a new key and re-wraps every DEK in one transaction; the records themselves are untouched. It needs the database to itself (a running CECI makes it refuse), refuses if any record does not open or if it finds encrypted data it does not know, and reads every DEK back with the new key before it commits. It then compacts the file, so no DEK wrapped by the old key stays in free pages or the WAL, and adds a `system.master_key.rotate` audit event. A `file:` key is replaced where it is, and the old one is kept as `master.key.old-<id>`; `env:`, `cred:` and `dpapi:` keys need `--out FILE`, and the operator then switches (or seals) the new key. The new key is on disk before the database needs it and the key file is replaced last, so an interrupted run is finished by running the command again. Backups made before the change stay under the old key: `ceci restore --backup-key SPEC` opens one with it and moves the copy to the current key. A new key does not undo a leak: whoever has the old key and an old copy of the database can still read that copy.
-- **Hardening**: TLS 1.2+ (1.3 preferred), HSTS, CSRF tokens on UI forms, `SameSite=Strict` cookies, strict CSP (no inline scripts), a limit on failed sign-ins and fleet enrollments (10 in 15 minutes). General per-IP and per-principal rate limits are *not built*.
+- **Hardening**: TLS 1.2+ (1.3 preferred), HSTS, CSRF tokens on UI forms, `SameSite=Strict` cookies, strict CSP (no inline scripts), a limit on failed sign-ins, wrong passwords or codes in the account settings, and fleet enrollments (10 in 15 minutes), and on passkey sign-ins started per address. General per-IP and per-principal rate limits are *not built*.
 - **Backups** ✅: `VACUUM INTO` a `.partial` file, `PRAGMA integrity_check` plus a master-key-check row, then rename; on `backup.schedule` (cron) into `backup.dir`, keeping `backup.keep`. The result is stored in `settings` (`backup.last`) and shown in Settings → Backups, `/v1/stats`, `/metrics` and `ceci doctor` (stale = no good copy for twice the schedule's gap). `ceci restore` refuses while CECI listens, verifies the file and that the current master key opens it, keeps the current database, then swaps. `POST /v1/backups/{name}/download` (owners only, audited as `system.backup.download`) sends a copy encrypted with a password from the request body (age format, scrypt), which `ceci restore` asks for. The password is not stored. `PUT /v1/backups/password` (owners only, `system.backup.password`) turns on a password for the copies in `backup.dir`: an age post-quantum hybrid key that `POST /v1/backups/password` generates. Only its public half is kept (`settings`, `backup.password`), so scheduled backups can be encrypted unattended and the server cannot open them. The unencrypted copy is made beside the database, never in `backup.dir`. Backups stay encrypted with the same KEK, so **back up the KEK separately**.
 
 ### 9.1 Post-quantum baseline

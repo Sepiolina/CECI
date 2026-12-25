@@ -131,7 +131,7 @@
 <div class="page wide">
   <div class="page-head">
     <h1>Compare</h1>
-    <select class="input mono" bind:value={name} onchange={() => (selected = [])}>
+    <select class="input mono" aria-label="Config file" bind:value={name} onchange={() => (selected = [])}>
       {#each names as n}<option>{n}</option>{/each}
     </select>
     <div class="seg">
@@ -153,12 +153,12 @@
         </button>
       {/each}
       {#if mode === 'keys'}
-        <span class="right row">
+        <span class="right row wrap">
           <span class="badge warn">{counts.differs} differ</span>
           <span class="badge err">{counts.missing} missing</span>
           <span class="badge">{counts.same} same</span>
           <label class="check"><input type="checkbox" bind:checked={onlyDiff} /> Only differences</label>
-          <input class="input" placeholder="Filter keys…" bind:value={search} style="width:180px" />
+          <input class="input" placeholder="Filter keys…" aria-label="Filter keys" bind:value={search} style="width:180px" />
         </span>
       {/if}
     </div>
@@ -168,7 +168,7 @@
         <table class="t matrix">
           <thead>
             <tr>
-              <th style="width:22%">Key</th>
+              <th style="width:22%;min-width:150px">Key</th>
               {#each cols as c}
                 <th>
                   <div class="row">
@@ -219,9 +219,9 @@
       <p class="faint small">Secret values are never sent to the browser unless you reveal them; every reveal is written to the audit log. The <code>#mark</code> tells you whether masked values match.</p>
     {:else}
       <div class="row" style="margin-bottom:10px">
-        <select class="input" bind:value={left}>{#each cols.filter((c) => c.exists) as c}<option>{c.env}</option>{/each}</select>
+        <select class="input" aria-label="Left side" bind:value={left}>{#each cols.filter((c) => c.exists) as c}<option>{c.env}</option>{/each}</select>
         <Icon name="columns" />
-        <select class="input" bind:value={right}>{#each cols.filter((c) => c.exists && c.env !== left) as c}<option>{c.env}</option>{/each}</select>
+        <select class="input" aria-label="Right side" bind:value={right}>{#each cols.filter((c) => c.exists && c.env !== left) as c}<option>{c.env}</option>{/each}</select>
         <span class="faint small">Opening the text view reveals both files (audited).</span>
       </div>
       {#if left && right}

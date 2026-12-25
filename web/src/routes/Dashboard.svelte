@@ -4,7 +4,7 @@
   import { date, expiresIn, statusClass } from '../lib/certs';
   import { link } from '../lib/router.svelte';
   import { can, loadProjects, projects, toastError, ui } from '../lib/state.svelte';
-  import { ago } from '../lib/util';
+  import { ago, keyLabel } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
 
   let stats = $state<Record<string, any> | null>(null);
@@ -116,7 +116,7 @@
                   <td class="nowrap faint small">{ago(e.ts)}</td>
                   <td class="nowrap">{e.actor_name || '—'}</td>
                   <td><code>{e.action}</code></td>
-                  <td class="ellipsis faint small" style="max-width:240px">{e.resource}</td>
+                  <td class="ellipsis faint small fill" title={e.resource}>{e.resource}</td>
                   <td><span class="badge {outcomeClass(e)}">{e.outcome}</span></td>
                 </tr>
               {:else}
@@ -131,7 +131,7 @@
 
   <div class="card tip">
     <Icon name="command" />
-    <span>Press <kbd>⌘K</kbd> / <kbd>Ctrl K</kbd> anywhere to jump to a config, collection or action.</span>
+    <span>Press <kbd>{keyLabel('K')}</kbd> anywhere to jump to a config, collection or action.</span>
   </div>
 </div>
 
@@ -161,5 +161,5 @@
   .project.new :global(svg) { color: var(--accent-2); }
   .cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 20px; }
   .tip { margin-top: 20px; display: flex; gap: 10px; align-items: center; color: var(--text-2); font-size: 13px; }
-  @media (max-width: 1000px) { .cols { grid-template-columns: 1fr; } }
+  @media (max-width: 1000px) { .cols { grid-template-columns: minmax(0, 1fr); } }
 </style>

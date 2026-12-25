@@ -356,7 +356,7 @@
                 {/if}
               </td>
               <td><span class="row"><span class="dot" style="background:{e.color || 'var(--text-3)'}"></span><b>{e.name}</b></span></td>
-              <td><input type="color" value={e.color || '#888888'} disabled={!can('admin')} onchange={(ev) => patchEnv(e.name, { color: ev.currentTarget.value })} /></td>
+              <td><input type="color" aria-label="Color of {e.name}" value={e.color || '#888888'} disabled={!can('admin')} onchange={(ev) => patchEnv(e.name, { color: ev.currentTarget.value })} /></td>
               <td><label class="check"><Switch size="sm" label="Protect {e.name}" checked={e.protected} disabled={!can('admin')} onchange={(on) => toggleProtected(e.name, on)} /> <span class:faint={!e.protected}>{e.protected ? 'reason required' : 'off'}</span></label></td>
               <td><label class="check" title="Config changes wait until a second person approves them (Approvals)"><Switch size="sm" label="Four-eyes for {e.name}" checked={!!e.four_eyes} disabled={!can('admin')} onchange={(on) => toggleFourEyes(e.name, on)} /> <span class:faint={!e.four_eyes}>{e.four_eyes ? 'on' : 'off'}</span></label></td>
               <td>
@@ -367,7 +367,7 @@
               <td style="text-align:right" class="nowrap">
                 {#if can('admin')}
                   <button class="btn sm" onclick={() => renameEnv(e.name)}><Icon name="edit" size={13} /> Rename</button>
-                  <button class="btn sm danger" onclick={() => deleteEnv(e.name, e.protected)}><Icon name="trash" size={13} /></button>
+                  <button class="btn sm danger" aria-label="Delete {e.name}" title="Delete" onclick={() => deleteEnv(e.name, e.protected)}><Icon name="trash" size={13} /></button>
                 {/if}
               </td>
             </tr>
@@ -378,8 +378,8 @@
     {#if can('admin')}
       <form class="card row wrap" style="margin-top:14px" onsubmit={createEnv}>
         <b>New environment</b>
-        <input class="input mono" placeholder="name (e.g. test, eu-prod)" bind:value={newEnv.name} required pattern="[a-z0-9][a-z0-9\-]*" />
-        <input type="color" bind:value={newEnv.color} />
+        <input class="input mono" placeholder="name (e.g. test, eu-prod)" aria-label="Name" bind:value={newEnv.name} required pattern="[a-z0-9][a-z0-9\-]*" />
+        <input type="color" aria-label="Color" bind:value={newEnv.color} />
         <label class="check"><input type="checkbox" bind:checked={newEnv.protected} /> Protected</label>
         <button class="btn primary"><Icon name="plus" /> Create</button>
       </form>
@@ -407,7 +407,7 @@
                     <button class="btn sm" onclick={() => openTok(p.id, `${p.name}-token`)}><Icon name="key" size={13} /> New token</button>
                     <a class="btn sm" href="/certificates?issue={enc(p.name)}" use:link title="Issue an mTLS client certificate"><Icon name="cert" size={13} /> Certificate</a>
                     <button class="btn sm" onclick={() => togglePrincipal(p)}>{p.disabled ? 'Enable' : 'Disable'}</button>
-                    <button class="btn sm danger" onclick={() => deletePrincipal(p)}><Icon name="trash" size={13} /></button>
+                    <button class="btn sm danger" aria-label="Delete {p.name}" title="Delete" onclick={() => deletePrincipal(p)}><Icon name="trash" size={13} /></button>
                   </td>
                 </tr>
               {:else}
@@ -449,7 +449,7 @@
       <section>
         <div class="row" style="margin-bottom:8px">
           <h2 style="margin:0">Users</h2>
-          <span class="faint small">Only needed when someone else joins you. Sign-in with your own OAuth/OIDC server arrives in milestone 3.</span>
+          <span class="faint small">Only needed when someone else joins you. People can also sign in through your own OIDC server: set it up under <code>auth.oidc</code> in <code>ceci.yaml</code>.</span>
           <button class="btn right" onclick={() => openSvc('user')}><Icon name="plus" /> Add user</button>
         </div>
         <div class="card flush">
@@ -465,7 +465,7 @@
                         <button class="btn sm" title="Lost phone: remove their two-factor sign-in so they can set it up again" onclick={() => resetTotp(p)}>Reset 2FA</button>
                       {/if}
                       <button class="btn sm" onclick={() => togglePrincipal(p)}>{p.disabled ? 'Enable' : 'Disable'}</button>
-                      <button class="btn sm danger" onclick={() => deletePrincipal(p)}><Icon name="trash" size={13} /></button>
+                      <button class="btn sm danger" aria-label="Delete {p.name}" title="Delete" onclick={() => deletePrincipal(p)}><Icon name="trash" size={13} /></button>
                     {/if}
                   </td>
                 </tr>
@@ -495,7 +495,7 @@
                   <td style="text-align:right" class="nowrap">
                     {#if !r.builtin}
                       <button class="btn sm" onclick={() => openRole(r)}><Icon name="edit" size={13} /> Edit</button>
-                      <button class="btn sm danger" onclick={() => deleteRole(r)} title={r.bindings ? 'Remove its bindings first' : 'Delete'}><Icon name="trash" size={13} /></button>
+                      <button class="btn sm danger" aria-label="Delete {r.name}" onclick={() => deleteRole(r)} title={r.bindings ? 'Remove its bindings first' : 'Delete'}><Icon name="trash" size={13} /></button>
                     {/if}
                   </td>
                 </tr>

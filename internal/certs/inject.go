@@ -403,22 +403,7 @@ func writeFiles(bc BindingConfig, files []outFile, force bool) (bool, error) {
 			return false, err
 		}
 		todo = append(todo, pending{tmp.Name(), dst})
-		if err := tmp.Chmod(mode); err == nil {
-			_, err = tmp.Write(f.body)
-			if err == nil {
-				err = tmp.Sync()
-			}
-			if cerr := tmp.Close(); err == nil {
-				err = cerr
-			}
-			if err == nil && (uid >= 0 || gid >= 0) {
-				if e := os.Chown(tmp.Name(), uid, gid); e != nil {
-					err = fmt.Errorf("chown: %w (CECI must run as root to change owners)", e)
-				}
-			}
-		}
-		if err != nil {
-			tmp.Close()
+		if err := writeTemp(tmp, f.body, mode, uid, gid); err != nil {
 			cleanup()
 			return false, err
 		}
@@ -432,6 +417,30 @@ func writeFiles(bc BindingConfig, files []outFile, force bool) (bool, error) {
 		}
 	}
 	return len(todo) > 0, nil
+}
+
+// writeTemp fills and closes tmp. Any error, a full disk for example, must stop
+// the caller from renaming the file over the one in use.
+func writeTemp(tmp *os.File, body []byte, mode os.FileMode, uid, gid int) error {
+	defer tmp.Close() // after an error; closing twice is harmless
+	if err := tmp.Chmod(mode); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(body); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if uid >= 0 || gid >= 0 {
+		if err := os.Chown(tmp.Name(), uid, gid); err != nil {
+			return fmt.Errorf("chown: %w (CECI must run as root to change owners)", err)
+		}
+	}
+	return nil
 }
 
 func lookupOwner(owner, group string) (int, int, error) {

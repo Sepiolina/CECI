@@ -113,3 +113,30 @@ func TestLogAfterHangUp(t *testing.T) {
 		t.Fatalf("%d events, %v", n, err)
 	}
 }
+
+func TestListFilters(t *testing.T) {
+	ctx := context.Background()
+	l, _ := newLogger(t)
+	for _, e := range []Event{
+		{Action: "a", Resource: "r_1", Env: "shop/dev"},
+		{Action: "a", Resource: "rx1", Env: "blog/dev"},
+		{Action: "a", Resource: "r_1", Env: "shop/predev"},
+		{Action: "a", Resource: "r_1", Env: "dev"}, // written before there were projects
+	} {
+		l.Log(ctx, e)
+	}
+	for _, c := range []struct {
+		q    Query
+		want int
+	}{
+		{Query{Env: "dev"}, 3},
+		{Query{Env: "shop/dev"}, 1},
+		{Query{Env: "%dev"}, 0},
+		{Query{Resource: "r_"}, 3},
+	} {
+		got, err := l.List(ctx, c.q)
+		if err != nil || len(got) != c.want {
+			t.Errorf("%+v: %d events, want %d (%v)", c.q, len(got), c.want, err)
+		}
+	}
+}
