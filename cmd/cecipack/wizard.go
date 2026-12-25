@@ -62,7 +62,14 @@ func wizard(ctx context.Context) error {
 			o = prev
 		}
 	}
+	easy := false
 	if !reuse {
+		var err error
+		if easy, err = askEasy(&o); err != nil {
+			return err
+		}
+	}
+	if !reuse && !easy {
 		for _, ask := range []func(*pack.Options) error{askTarget, suggest, askRunner, askNetwork, askFeatures, askSecrets} {
 			if err := ask(&o); err != nil {
 				return err
@@ -71,6 +78,7 @@ func wizard(ctx context.Context) error {
 	}
 
 	for {
+		o.PublicHost = strings.TrimSpace(o.PublicHost)
 		if o.Out == "" {
 			o.Out = filepath.Join(root, "release", pack.ArchiveName(o.OS))
 		}
@@ -155,19 +163,38 @@ func askTarget(o *pack.Options) error {
 }
 
 // suggest picks starting answers for a release that is made for another kind
-// of computer: that is a server, so it runs as a service that others open.
+// of computer: that is a server.
 func suggest(o *pack.Options) error {
-	if o.OS == runtime.GOOS {
-		return nil
-	}
-	o.Host, o.HTTPS = "0.0.0.0", true
-	switch o.OS {
-	case "linux":
-		o.Runner = pack.RunSystemd
-	case "windows":
-		o.Runner = pack.RunWinService
+	if o.OS != runtime.GOOS {
+		o.SuggestServer()
 	}
 	return nil
+}
+
+// askEasy asks where CECI will live and, for another computer, its address.
+// Everything else gets a good answer. It reports false when the person wants
+// to choose everything.
+func askEasy(o *pack.Options) (bool, error) {
+	place := pack.PlaceLinux
+	if err := run(form(huh.NewGroup(huh.NewSelect[string]().Title("Where will CECI live?").
+		Description("Move with the arrow keys, then press Enter. Not sure? Just press Enter.").Options(
+		huh.NewOption("On a Linux server", pack.PlaceLinux),
+		huh.NewOption("On this computer", pack.PlaceHere),
+		huh.NewOption("On another Windows computer", pack.PlaceWindows),
+		huh.NewOption("Let me choose everything", "all"),
+	).Value(&place)))); err != nil {
+		return false, err
+	}
+	if place == "all" {
+		return false, nil
+	}
+	*o = pack.Easy(place)
+	if place == pack.PlaceHere {
+		return true, nil
+	}
+	return true, run(form(huh.NewGroup(huh.NewInput().Title("What is that computer's address?").
+		Description("What you will type in the browser to open CECI. A name works too.").
+		Placeholder("192.168.1.20").Value(&o.PublicHost).Validate(validAddress))))
 }
 
 func askRunner(o *pack.Options) error {
@@ -267,7 +294,7 @@ func askAddress(o *pack.Options) error {
 		desc += " Use the address of the computer CECI will run on."
 	}
 	if err := run(form(huh.NewGroup(huh.NewSelect[string]().Title("Address of the CECI computer").Description(desc).
-		Options(opts...).Value(&choice)))); err != nil {
+		Value(&choice).Options(opts...)))); err != nil {
 		return err
 	}
 	if choice == "" {
@@ -276,12 +303,7 @@ func askAddress(o *pack.Options) error {
 			typed = ""
 		}
 		if err := run(form(huh.NewGroup(huh.NewInput().Title("Name or IP address").Placeholder("e.g. 192.168.1.20 or ceci.example.com").
-			Value(&typed).Validate(func(s string) error {
-			if strings.TrimSpace(s) == "" || strings.ContainsAny(s, " /:") {
-				return errors.New("enter a host name or IP address, without http:// or a port")
-			}
-			return nil
-		})))); err != nil {
+			Value(&typed).Validate(validAddress)))); err != nil {
 			return err
 		}
 		choice = strings.TrimSpace(typed)
@@ -541,51 +563,18 @@ func runTest(ctx context.Context, file, secrets string) error {
 }
 
 func printNextSteps(o *pack.Options, res *pack.Result) {
-	var start string
-	switch {
-	case o.Runner == pack.RunPM2:
-		start = "Start it:  pm2 start ecosystem.config.js  then  pm2 save"
-	case o.Runner == pack.RunSystemd:
-		start = "Install it:  sudo ./install-service.sh"
-	case o.Runner == pack.RunWinService:
-		start = "Double-click install-service.bat and click Yes"
-	case o.OS == "windows":
-		start = "Double-click start.bat"
-	default:
-		start = "Start it:  ./start.sh"
-	}
-	login := "the password is in data" + sep(o) + "initial-admin-password after the first start"
-	if o.Runner == pack.RunSystemd || o.Runner == pack.RunWinService {
-		login = "the installer shows the password"
-	}
-	if o.Seed {
-		login = "the password is in " + filepath.Base(res.SecretsFile)
-	}
-	file := filepath.Base(res.Archive)
-	copyIt, unpack := "Copy "+file+" to the "+targetName(o)+" computer", "Unpack it: you get a CECI folder"
-	if o.OS == "linux" {
-		if o.Host == "0.0.0.0" {
-			copyIt = fmt.Sprintf("Copy it to the server, with your user name there:\n   scp \"%s\" YOU@%s:", res.Archive, o.PublicHost)
-		}
-		if strings.HasSuffix(file, ".tar.gz") {
-			unpack = "On the server, unpack it:  tar -xzf " + file + "  then  cd CECI"
-			if o.Runner == pack.RunSystemd {
-				unpack = "On the server, unpack it:  sudo tar -xzf " + file + " -C /opt"
-				start = "Install it:  sudo /opt/CECI/install-service.sh"
-			}
-		}
-	}
-	steps := []string{
-		copyIt,
-		unpack,
-		start,
-		"Open " + bold.Render(o.URL()),
-		"Sign in as " + bold.Render(o.Admin) + ": " + login,
-	}
 	var b strings.Builder
 	b.WriteString(title.Render("Next steps") + "\n")
-	for i, s := range steps {
-		b.WriteString(fmt.Sprintf("\n%s  %s", lipgloss.NewStyle().Foreground(accent).Bold(true).Render(strconv.Itoa(i+1)), s))
+	placeholder := false
+	for i, s := range nextSteps(o, res) {
+		b.WriteString(fmt.Sprintf("\n%s  %s", lipgloss.NewStyle().Foreground(accent).Bold(true).Render(strconv.Itoa(i+1)), s.Text))
+		if c := s.Command + s.Link; c != "" {
+			b.WriteString("\n   " + bold.Render(c))
+		}
+		placeholder = placeholder || strings.Contains(s.Command, userPlaceholder+"@")
+	}
+	if placeholder {
+		b.WriteString("\n\n" + userPlaceholder + " is your user name on the server.")
 	}
 	b.WriteString("\n\n" + faint.Render("Everything is explained again in CECI"+sep(o)+"START-HERE.txt"))
 	fmt.Println()
@@ -612,6 +601,17 @@ func validPort(s string) error {
 	n, err := strconv.Atoi(s)
 	if err != nil || n < 1 || n > 65535 {
 		return errors.New("a number from 1 to 65535")
+	}
+	return nil
+}
+
+// validAddress accepts a host name or IPv4 address, as pack.Options does.
+func validAddress(s string) error {
+	s = strings.TrimSpace(s)
+	o := pack.Defaults()
+	o.PublicHost = s
+	if s == "" || o.Validate() != nil {
+		return errors.New("only a name or numbers like 192.168.1.20, without http:// or a port")
 	}
 	return nil
 }

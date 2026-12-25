@@ -283,12 +283,19 @@ a Windows PC. Start it from this folder:
 
 | On | Run |
 |---|---|
-| Windows | double-click `build.bat`, or `.\build.bat` in PowerShell |
-| Linux, macOS | `./build.sh` (or `make release`) |
+| Windows | double-click `build.bat` |
+| Linux, macOS | `./build.sh` |
+
+**In the browser** (what you get by default): pick where CECI will live, type its address, press *Build it*. Every other
+choice has a good answer already and is under *More choices*. The page is served to this computer only and needs the
+secret in its address. `build.bat` offers to install Go and Node.js when they are missing.
+
+**In the terminal:** `build.bat cli` or `./build.sh cli` asks the same two questions; *Let me choose everything* asks them all.
+On a Linux computer without a desktop, `./build.sh` starts this one.
 
 The web app is built first when it is missing or older than its source.
 
-It asks a few questions (which computer, how to keep CECI running, the address and ports, HTTPS, which optional
+With *Let me choose everything* it asks more (which computer, how to keep CECI running, the address and ports, HTTPS, which optional
 features, set up now or on first start), shows a summary, builds the file and offers to test it. The file contains a
 `CECI/` folder with everything needed:
 
@@ -306,7 +313,7 @@ features, set up now or on first start), shows a summary, builds the file and of
 | `release.json`, `SHA256SUMS` | what was built, and file checksums |
 
 By default the secrets are created on the first start, and the admin password is shown in the
-terminal and saved to `data/initial-admin-password`. In **prefilled** mode the projects, apps,
+terminal and saved to `data/initial-admin-password`. In **prefilled** mode (terminal only) the projects, apps,
 tokens and certificates are created at build time. Their secrets go to `release/CECI-secrets.txt`,
 which is kept outside the file.
 

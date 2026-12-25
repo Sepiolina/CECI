@@ -40,32 +40,27 @@ Each block says where to run it: **PC** means PowerShell in the CECI folder, **s
 
 ## The quick way
 
-1. **PC:** double-click `build.bat` in the CECI folder and answer the questions. For a normal server:
-
-   | Question | Answer |
-   |---|---|
-   | Where will CECI run? | *Linux · Intel/AMD 64-bit*, or *ARM* if `uname -m` on the server says `aarch64` |
-   | How should CECI keep running? | *systemd service* |
-   | Who will open CECI? | *Other computers too* |
-   | Address of the CECI computer | the name or address you will type in the browser. Passkeys need a name: [how to give it one](#use-a-name-needed-for-passkeys) |
-   | Other names or addresses | the server's IP address, if you typed a name above |
-   | Port, HTTPS, mTLS | 8080, yes, yes |
-   | Optional features | keep what you need ([what they are](#choose-your-features)) |
-   | Keys and passwords | *Create them on the first start* |
+1. **PC:** double-click `build.bat` in the CECI folder. A page opens in your browser.
+   - Choose **On a server**.
+   - Type the server's address: the name or number you will type in the browser. Passkeys need a name:
+     [how to give it one](#use-a-name-needed-for-passkeys). If you type a name, add the server's IP address under
+     *More choices → Other names or addresses*.
+   - Press **Build it**. *More choices* has the port, the kind of processor (`uname -m` on the server says `aarch64` for
+     ARM) and the [features](#choose-your-features). You can skip it.
 
    You get `release\CECI.tar.gz`. There are no secrets in it.
 
-2. **PC:** copy it to the server.
+2. **PC:** type your user name on the server into the page. It then shows two commands, each with a *Copy* button. Paste
+   each one into PowerShell. The first sends the file:
 
    ```powershell
-   scp release/CECI.tar.gz YOU@192.168.1.20:
+   scp "release/CECI.tar.gz" YOU@192.168.1.20:CECI.tar.gz
    ```
 
-3. **Server:** unpack and install it. The last command shows the first password.
+3. **PC:** the second installs it. At the end it shows the first password: save it.
 
-   ```bash
-   sudo tar -xzf CECI.tar.gz -C /opt
-   sudo /opt/CECI/install-service.sh
+   ```powershell
+   ssh -t YOU@192.168.1.20 "sudo tar -xzf CECI.tar.gz -C /opt && sudo /opt/CECI/install-service.sh"
    ```
 
 4. **Save the master key** in your password manager. Without it, your data and all backups are unreadable:
@@ -86,7 +81,7 @@ Each block says where to run it: **PC** means PowerShell in the CECI folder, **s
 | `sudo -u ceci ceci doctor` | `sudo /opt/CECI/check.sh` |
 | `sudo -u ceci ceci …` (other commands) | `cd /opt/CECI`, then `sudo -u ceci ./ceci …` |
 
-**To update later:** run `build.bat` again, choose *Yes, same again*, and copy the new file to the server. Then make a
+**To update later:** open `build.bat` again, choose *Same as last time*, and copy the new file to the server. Then make a
 backup, keep the old program, and unpack over the old one. **Server:**
 
 ```bash

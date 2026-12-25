@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Build CECI</title>
+  <link rel="icon" href="favicon.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <img src="favicon.svg" alt="" width="36" height="36"><b>Build CECI</b>
+    <ol id="dots" aria-hidden="true"><li></li><li></li><li></li></ol>
+    <button id="quit" class="plain" type="button">Close</button>
+  </header>
+
+  <main>
+    <section id="s-where" hidden>
+      <h1 tabindex="-1">Where will CECI live?</h1>
+      <p id="problem" class="alert" hidden><span></span> <a target="_blank" rel="noreferrer">Get it here</a></p>
+      <div class="cards">
+        <button class="card" type="button" data-place="linux">
+          <svg viewBox="0 0 64 64" aria-hidden="true"><rect x="12" y="8" width="40" height="14" rx="4"/><rect x="12" y="25" width="40" height="14" rx="4"/><rect x="12" y="42" width="40" height="14" rx="4"/><path d="M20 15h.1M20 32h.1M20 49h.1M30 15h14M30 32h14M30 49h14"/></svg>
+          <b>On a server</b><span>A Linux computer that is always on</span>
+        </button>
+        <button class="card" type="button" data-place="here">
+          <svg viewBox="0 0 64 64" aria-hidden="true"><rect x="14" y="12" width="36" height="26" rx="4"/><path d="M6 50h52l-6-9H12z"/><path d="M25 25l5 5 9-9"/></svg>
+          <b>On this computer</b><span>Just for me, or to try it</span>
+        </button>
+        <button class="card" type="button" data-place="windows">
+          <svg viewBox="0 0 64 64" aria-hidden="true"><rect x="8" y="10" width="48" height="32" rx="4"/><path d="M24 54h16M32 42v12M32 18v16M24 26h16"/></svg>
+          <b>On another Windows PC</b><span>I will copy it there</span>
+        </button>
+      </div>
+      <button id="last" class="wide" type="button" hidden><b>Same as last time</b><span></span></button>
+    </section>
+
+    <section id="s-address" hidden>
+      <h1 tabindex="-1">What is its address?</h1>
+      <p class="lead">This is what you will type in the browser to open CECI.</p>
+      <form id="address-form" novalidate>
+        <input id="address" class="big" aria-label="Address" placeholder="192.168.1.20" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="address-error">
+        <p id="address-error" class="error" role="alert"></p>
+        <details>
+          <summary>How do I find it?</summary>
+          <p data-for="linux">On the server, type <code>hostname -I</code> and press Enter. Use the first number it shows.</p>
+          <p data-for="windows">On that PC, open <i>Settings → Network &amp; internet → Properties</i> and look for <i>IPv4 address</i>.</p>
+          <p>If your network has a name for it, like <code>ceci.internal</code>, use the name. Signing in with a passkey works only with a name.</p>
+        </details>
+        <div class="actions"><button class="plain back" type="button">Back</button><button class="go" type="submit">Next</button></div>
+      </form>
+    </section>
+
+    <section id="s-ready" hidden>
+      <h1 tabindex="-1">Ready!</h1>
+      <p class="lead">CECI will run on <b id="r-target"></b>. You will open it at <b id="r-url"></b>.</p>
+      <p id="ready-error" class="error" role="alert"></p>
+      <button id="build" class="go huge" type="button">Build it</button>
+      <details id="more">
+        <summary>More choices (you can skip this)</summary>
+        <div class="grid">
+          <label data-show="chip">Kind of computer
+            <select id="arch"><option value="amd64">Normal (Intel or AMD)</option><option value="arm64">ARM (Raspberry Pi, some cloud servers)</option></select></label>
+          <label>How it keeps running <select id="runner"></select></label>
+          <label>Port <input id="port" type="number" min="1" max="65535" inputmode="numeric"></label>
+          <label>Port for apps with a certificate <small>0 turns it off</small><input id="mtls" type="number" min="0" max="65535" inputmode="numeric"></label>
+        </div>
+        <label class="switch"><input id="network" type="checkbox"><span>Other computers can open it</span></label>
+        <div id="net">
+          <label>Address <input id="address2" list="addresses" autocomplete="off" spellcheck="false"></label>
+          <datalist id="addresses"></datalist>
+          <label>Other names or addresses for it <small>with commas between them</small><input id="others" placeholder="ceci.internal, 192.168.1.20" autocomplete="off" spellcheck="false"></label>
+          <label class="switch"><input id="https" type="checkbox"><span>Encrypt the connection (HTTPS)</span></label>
+        </div>
+        <fieldset><legend>Features</legend><div id="features"></div></fieldset>
+        <p class="hint">Not sure about a feature? Leave it on. You can turn it off later inside CECI.</p>
+      </details>
+      <div class="actions"><button class="plain back" type="button">Back</button></div>
+    </section>
+
+    <section id="s-build" hidden>
+      <h1 tabindex="-1">Building…</h1>
+      <p class="lead">The first time takes a few minutes. You don't have to do anything.</p>
+      <div class="bar" aria-hidden="true"><i></i></div>
+      <ul id="steps" aria-live="polite"></ul>
+      <div class="actions"><button id="stop" class="plain" type="button">Stop</button></div>
+    </section>
+
+    <section id="s-failed" hidden>
+      <h1 tabindex="-1">That did not work</h1>
+      <p class="lead">Nothing is broken. You can try again.</p>
+      <pre id="why" tabindex="0"></pre>
+      <div class="actions"><button class="plain" id="copy-why" type="button">Copy the message</button><button class="go" id="again" type="button">Try again</button></div>
+    </section>
+
+    <section id="s-done" hidden>
+      <h1 tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11"/><path d="M7 12.5l3.5 3.5L17 9"/></svg> Your CECI is ready</h1>
+      <p class="lead"><b id="file"></b> <span id="size"></span><br><span id="tested"></span></p>
+      <button id="show" class="wide" type="button"><b>Show me the file</b></button>
+      <h2>What to do now</h2>
+      <label id="who">Your user name on the server <input id="user" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <p id="terminal" class="hint">Copy each line into <b id="term-name">PowerShell</b> on this computer and press Enter.</p>
+      <ol id="next"></ol>
+      <div class="actions"><button id="restart" class="plain" type="button">Build another one</button></div>
+    </section>
+
+    <section id="s-bye" hidden>
+      <h1 tabindex="-1">The builder is closed</h1>
+      <p class="lead">You can close this page. To use it again, open <b id="opener">build.bat</b>.</p>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

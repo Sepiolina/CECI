@@ -12,6 +12,16 @@ if [ "$1" = remove ]; then
   echo "CECI service removed. Your data is still in $DIR/data"
   exit 0
 fi
+case "$(uname -m)" in
+  x86_64|amd64) HERE=amd64 ;;
+  aarch64|arm64) HERE=arm64 ;;
+  *) HERE=$(uname -m) ;;
+esac
+if [ "$HERE" != {{.Arch}} ]; then
+  echo "This CECI was made for another processor ({{.Arch}}; this computer has $HERE)."
+  echo "Build it again and choose the other kind of Linux computer."
+  exit 1
+fi
 id ceci >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$DIR" --shell /usr/sbin/nologin ceci
 chown -R ceci:ceci "$DIR/data"
 chmod 700 "$DIR/data"

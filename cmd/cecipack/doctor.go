@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -60,11 +59,7 @@ func environmentCheck(root string, rootErr error, full bool) bool {
 		line(okMark, "Go is installed", v)
 	}
 
-	npm := "npm"
-	if runtime.GOOS == "windows" {
-		npm = "npm.cmd"
-	}
-	_, npmErr := lookPath(npm)
+	_, npmErr := lookPath(npmName())
 	if pack.WebBuilt(root) {
 		line(okMark, "Web app is built and up to date", "")
 	} else if npmErr == nil {

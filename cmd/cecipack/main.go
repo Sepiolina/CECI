@@ -27,8 +27,9 @@ func usage() {
 	fmt.Println(title.Render("cecipack") + faint.Render("  makes a ready-to-run CECI you can copy to any computer"))
 	fmt.Println()
 	fmt.Println(kv([][2]string{
-		{"cecipack", "answer a few questions, get one file to copy to the server (start here)"},
-		{"cecipack build [flags]", "the same without questions (for scripts and CI)"},
+		{"cecipack gui", "click through it in your browser (easiest)"},
+		{"cecipack", "the same in the terminal"},
+		{"cecipack build [flags]", "without questions (for scripts and CI)"},
 		{"cecipack test FILE", "check a release; starts it if it was made for this computer"},
 		{"cecipack doctor", "check that this computer can make releases"},
 		{"cecipack version", "show the version"},
@@ -47,13 +48,21 @@ func main() {
 	}
 	var err error
 	switch cmd {
-	case "":
+	case "", "cli":
 		if !isTTY() {
 			usage()
 			err = errors.New("the questions need a terminal; use `cecipack build` with flags instead")
 			break
 		}
 		err = wizard(ctx)
+	case "gui":
+		err = cmdGUI(ctx, args)
+	case "start": // what build.bat and build.sh run
+		if hasDesktop() {
+			err = cmdGUI(ctx, args)
+		} else {
+			err = wizard(ctx)
+		}
 	case "build":
 		err = cmdBuild(ctx, args)
 	case "test":
