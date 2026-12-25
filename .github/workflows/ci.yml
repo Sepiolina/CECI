@@ -126,7 +126,7 @@ jobs:
           $m = $null
           foreach ($i in 1..120) {
             Start-Sleep 1
-            $m = [regex]::Match([string](Get-Content gui.log -Raw), '(http://127\.0\.0\.1:\d+/)#(\w+)')
+            $m = [regex]::Match("$(Get-Content gui.log -Raw)", '(http://127\.0\.0\.1:\d+/)#(\w+)')
             if ($m.Success -or $p.HasExited) { break }
           }
           if (-not $m.Success) { Get-Content gui.log; throw 'the builder did not start' }
