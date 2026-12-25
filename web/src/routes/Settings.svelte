@@ -11,6 +11,7 @@
   import SettingsLicense from './SettingsLicense.svelte';
   import SettingsACME from './SettingsACME.svelte';
   import TwoFactor from '../lib/components/TwoFactor.svelte';
+  import Passkeys from '../lib/components/Passkeys.svelte';
 
   let { tab }: { tab: string } = $props();
 
@@ -565,6 +566,7 @@
       </form>
       {#if session.me?.totp}
         <div class="card"><TwoFactor /></div>
+        <div class="card"><Passkeys /></div>
       {/if}
       <div class="card col">
         <h2>Appearance</h2>

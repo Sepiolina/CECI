@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, ApiError, type Me } from '../lib/api';
+  import Icon from '../lib/components/Icon.svelte';
+  import { passkeyProblem, signInWithPasskey } from '../lib/passkey';
   import { setMe } from '../lib/state.svelte';
 
   let { onlogin }: { onlogin: () => void } = $props();
@@ -10,7 +12,7 @@
   let needCode = $state(false);
   let error = $state('');
   let busy = $state(false);
-  let methods = $state<{ local: boolean; oidc: { name: string; start: string } | null }>({ local: true, oidc: null });
+  let methods = $state<{ local: boolean; oidc: { name: string; start: string } | null; passkeys: boolean }>({ local: true, oidc: null, passkeys: false });
   let showPassword = $state(true);
 
   onMount(() => {
@@ -21,6 +23,21 @@
       showPassword = m.local || !m.oidc;
     }, () => {});
   });
+
+  async function passkey() {
+    busy = true;
+    error = '';
+    try {
+      const me = await signInWithPasskey();
+      if (!me) return; // cancelled
+      setMe(me);
+      onlogin();
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
 
   async function submit(e: Event) {
     e.preventDefault();
@@ -65,6 +82,9 @@
         <label class="field">Code from your authenticator app <input class="input mono" bind:value={totp} inputmode="numeric" autocomplete="one-time-code" placeholder="123456 or a recovery code" required autofocus /></label>
       {/if}
       <button class={methods.oidc ? 'btn' : 'btn primary'} style="justify-content:center;height:36px" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
+      {#if methods.passkeys && !passkeyProblem()}
+        <button type="button" class="btn" style="justify-content:center;height:36px" disabled={busy} onclick={passkey}><Icon name="key" /> Sign in with a passkey</button>
+      {/if}
       {#if !methods.oidc}
         <p class="faint small" style="margin:4px 0 0">
           First run? The generated password is in <code>data/initial-admin-password</code> or was printed by <code>ceci init</code>.

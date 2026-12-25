@@ -176,10 +176,40 @@ Then restart the browser.
 If your server has a public domain name, CECI can get a certificate that every browser already trusts:
 see [the ACME guide](docs/guides/acme.md).
 
+### Use a name (needed for passkeys)
+
+CECI works fine at an IP address, but browsers allow passkeys (sign-in with a fingerprint, face or PIN) only at a name.
+A private name is enough: no public domain and no internet needed. This guide uses `ceci.internal`.
+
+1. Point the name at the server. The best place is your router or your network's DNS server, because then every device
+   finds it. To try it on one PC only, add this line to its hosts file (`C:\Windows\System32\drivers\etc\hosts`, opened
+   with an editor that runs as administrator):
+
+   ```
+   192.168.1.20 ceci.internal
+   ```
+
+2. Change two settings in `/etc/ceci/ceci.yaml`, then restart CECI with `sudo systemctl restart ceci`:
+
+   ```yaml
+   public_url: https://ceci.internal:8080
+
+   tls:
+     internal: true
+     hosts: [ceci.internal, 192.168.1.20]
+   ```
+
+3. Open `https://ceci.internal:8080`. Every device that uses a passkey must trust the certificate, as above: browsers
+   refuse passkeys on a page with a certificate warning. A PC that already trusts it needs nothing new.
+
+A passkey belongs to the address it was added at. If you change the name or port later, sign in with your password and
+add it again.
+
 ## 5. Sign in
 
-1. Open `https://192.168.1.20:8080` and sign in as `admin` with the password from step 3.
+1. Open `https://192.168.1.20:8080` (or your name for it) and sign in as `admin` with the password from step 3.
 2. In **Settings → Account**, change the password and turn on two-factor sign-in. Save the recovery codes.
+   If you use a name, you can add passkeys there too.
 3. Click **New project**, then **Connect an app**. CECI shows what to copy into your app.
 
 ## 6. Set up backups
@@ -380,6 +410,8 @@ sudo journalctl -u ceci -n 50
 |---|---|
 | Lost the admin password | `sudo -u ceci ceci admin reset-password admin` |
 | Lost the phone with the two-factor codes | `sudo -u ceci ceci admin reset-totp admin` |
+| Lost a device with a passkey | Sign in with the password and remove it in **Settings → Account**, or remove all of them: `sudo -u ceci ceci admin reset-passkeys admin` |
+| No *Sign in with a passkey* button | It shows once someone has added a passkey, and only at a name over HTTPS (step 4), not at an IP address. |
 | CECI doesn't start after a settings change | `doctor` names the mistake. It is often a missing space in `ceci.yaml`. |
 | The browser can't connect at all | Check `listen` in step 4, then the firewall. |
 | The browser warns about the certificate | Check that the address you typed is in `hosts`, then trust the certificate (step 4). |

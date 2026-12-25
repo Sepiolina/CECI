@@ -104,7 +104,12 @@ func (s *Server) oauthConfig(r *http.Request, p *oidc.Provider) (*oauth2.Config,
 
 // handleAuthMethods tells the login page which ways to sign in exist.
 func (s *Server) handleAuthMethods(w http.ResponseWriter, r *http.Request) {
-	out := map[string]any{"local": s.cfg.Auth.LocalLoginEnabled(), "oidc": nil}
+	var passkeys bool // whether anyone added one: no button that cannot work
+	if err := s.st.R.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM passkeys)").Scan(&passkeys); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	out := map[string]any{"local": s.cfg.Auth.LocalLoginEnabled(), "oidc": nil, "passkeys": passkeys}
 	if o := s.cfg.Auth.OIDC; o.Enabled {
 		out["oidc"] = map[string]string{"name": o.Name, "start": "/v1/auth/oidc/start"}
 	}
