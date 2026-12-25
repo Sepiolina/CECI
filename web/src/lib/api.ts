@@ -48,7 +48,7 @@ async function request<T = any>(method: string, path: string, body?: unknown, op
     credentials: 'same-origin',
     body: body === undefined ? undefined : form ? (body as FormData) : JSON.stringify(body),
   });
-  if (res.status === 401 && !path.startsWith('/v1/auth/login')) {
+  if (res.status === 401 && !path.startsWith('/v1/auth/login') && !path.startsWith('/v1/auth/passkey/login/')) {
     onUnauthorized();
   }
   if (!res.ok) {
@@ -101,6 +101,7 @@ export type Project = { id: number; name: string; title: string; description: st
 export type Binding = { role: string; scope: string };
 export type Principal = { id: number; kind: string; name: string; display_name: string; auth_method: string; bindings: Binding[]; setup_only?: boolean };
 export type Me = { principal: Principal; csrf?: string; can: Record<string, boolean>; totp?: { enabled: boolean; required: boolean } };
+export type Passkey = { id: number; name: string; origin: string; synced: boolean; created_at: number; last_used_at: number | null };
 export type NetPolicy = { allow_cidrs: string[]; deny_cidrs: string[]; require_mtls: boolean; auto_map_cidrs?: string[] };
 export type Env = { id: number; name: string; color: string; protected: boolean; position: number; created_at: number; configs: number; collections: number; network_policy?: NetPolicy; four_eyes?: boolean };
 export type ConfigFile = { id: number; project: string; env: string; name: string; format: string; secret_keys: string[]; interpolate: boolean; head_version: number; size: number; sha256: string; created_at: number; updated_at: number; updated_by: string };

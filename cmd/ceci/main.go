@@ -33,6 +33,7 @@ Usage:
   ceci doctor   [--config FILE] [--env-file FILE]                 check this installation and explain what to fix
   ceci service  install|remove|start|stop|status                  Windows: run CECI as a service
   ceci admin    reset-password NAME | reset-totp NAME [--config FILE]               new password, or remove two-factor sign-in (lost phone)
+  ceci admin    reset-passkeys NAME [--config FILE]                                 remove all passkeys of a user
   ceci audit    verify|prune [--config FILE]                      check the audit hash chains / apply retention
   ceci backup   --out FILE [--config FILE]                        write a consistent copy of the database
   ceci restore  [--config FILE] [--yes] [--backup-key SPEC] BACKUP.db[.age]   replace the database with a backup (CECI stopped)
@@ -209,8 +210,8 @@ func cmdAdmin(args []string) error {
 	fs := flag.NewFlagSet("admin", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "config file")
 	pos := parseFlags(fs, args)
-	if len(pos) != 2 || (pos[0] != "reset-password" && pos[0] != "reset-totp") {
-		return errors.New("usage: ceci admin reset-password NAME | reset-totp NAME")
+	if len(pos) != 2 || (pos[0] != "reset-password" && pos[0] != "reset-totp" && pos[0] != "reset-passkeys") {
+		return errors.New("usage: ceci admin reset-password NAME | reset-totp NAME | reset-passkeys NAME")
 	}
 	ctx := context.Background()
 	a, err := openApp(ctx, *cfgPath)
@@ -238,6 +239,27 @@ func cmdAdmin(args []string) error {
 			return a.Audit.LogTx(ctx, tx, auditCLI("auth.totp.reset", "principal/"+pos[1]))
 		})
 	}
+	if pos[0] == "reset-passkeys" {
+		return a.Store.Tx(ctx, func(tx *store.Tx) error {
+			var id int64
+			if err := tx.QueryRowContext(ctx, "SELECT id FROM principals WHERE name = ? AND kind = 'user'", pos[1]).Scan(&id); err != nil {
+				return fmt.Errorf("user %q not found", pos[1])
+			}
+			res, err := tx.ExecContext(ctx, "DELETE FROM passkeys WHERE principal_id = ?", id)
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			if n == 0 {
+				return fmt.Errorf("%s has no passkeys", pos[1])
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE principal_id = ?", id); err != nil {
+				return err
+			}
+			fmt.Printf("removed %d passkey(s) of %s and signed them out - they can sign in with the password\n", n, pos[1])
+			return a.Audit.LogTx(ctx, tx, auditCLI("auth.passkey.reset", "principal/"+pos[1]))
+		})
+	}
 	pw, err := readPassword()
 	if err != nil {
 		return err
@@ -251,6 +273,13 @@ func cmdAdmin(args []string) error {
 			return err
 		}
 		fmt.Println("password updated; existing sessions were signed out")
+		var keys int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM passkeys WHERE principal_id = ?", id).Scan(&keys); err != nil {
+			return err
+		}
+		if keys > 0 {
+			fmt.Printf("%d passkey(s) of %s still work; remove them with: ceci admin reset-passkeys %s\n", keys, pos[1], pos[1])
+		}
 		return a.Audit.LogTx(ctx, tx, auditCLI("auth.password.reset", "principal/"+pos[1]))
 	})
 }

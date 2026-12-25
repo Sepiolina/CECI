@@ -166,7 +166,8 @@ func TestFleetEnrollment(t *testing.T) {
 	if len(ts) != 1 || ts[0]["uses"].(float64) != 0 || ts[0]["status"] != "active" || ts[0]["secret_hash"] != nil {
 		t.Fatalf("tokens: %v", ts)
 	}
-	if b, _ := json.Marshal(ts); strings.Contains(string(b), strings.Split(tok, "_")[3]) {
+	// SplitN: the secret itself may contain "_", and a short first piece of it could match anything.
+	if b, _ := json.Marshal(ts); strings.Contains(string(b), strings.SplitN(tok, "_", 4)[3]) {
 		t.Fatal("the token list shows the secret")
 	}
 	far := c.must(201, "POST", tp, tokenIn(func(m map[string]any) { m["name"] = "far"; m["allow_cidrs"] = []string{"10.9.0.0/16", "fd00::/8"} }))["token"].(string)

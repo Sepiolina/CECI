@@ -32,7 +32,7 @@ See [DESIGN.md](DESIGN.md) for the full design and roadmap.
 |---|---|
 | M1 core: configs, compare, KV, encryption, local auth, tokens, audit, web app, pm2/systemd | **done** |
 | M2 certificates: internal CA, tracking + expiry alerts, bundle download, mTLS, file injection | **done** |
-| M3 access: IP allow-lists per env, OIDC sign-in, row-level security, IP auto-map, four-eyes approval, TOTP | **done**. Not built: custom IP rules written in CEL, and services signing in with a token from another OIDC provider |
+| M3 access: IP allow-lists per env, OIDC sign-in, row-level security, IP auto-map, four-eyes approval, TOTP, passkeys | **done**. Not built: custom IP rules written in CEL, and services signing in with a token from another OIDC provider |
 | M4 polish: scheduled backups + restore, Prometheus metrics, live updates (SSE), `ceci agent`, GoReleaser + Docker image | **done** |
 | M5 zero-trust control plane: license, short-lived JWTs for services, code signing, fleet enrollment, custom roles, `${kv:…}` references, master key backup shares | **done** |
 
@@ -166,6 +166,7 @@ Access rules follow the same shape: `proj/<project>/env/<env>/config/<name>`; an
 | `GET /v1/config/{name}`, `/v1/kv/{coll}[/{key}]`, `GET /v1/env` | the same, environment picked from the caller's address |
 | `GET /v1/changes`, `GET .../{id}`, `POST .../{id}/approve\|reject` | four-eyes change requests |
 | `GET /v1/auth/totp`, `POST /v1/auth/totp/setup\|enable\|disable\|recovery-codes` | two-factor sign-in |
+| `GET /v1/auth/passkeys`, `POST .../start\|finish`, `PATCH/DELETE .../{id}`; `POST /v1/auth/passkey/login/start\|finish` | your passkeys; signing in with one |
 | `GET /v1/auth/methods`, `GET /v1/auth/oidc/start`, `.../callback` | sign-in options, single sign-on |
 | `POST .../collections/{coll}/rls/test` | try a row-level security policy |
 | `GET/PUT/DELETE /v1/envs/{env}/configs/{name}` | config content (`?format=raw\|json\|yaml\|dotenv\|export`, `?version=N`) |
@@ -231,6 +232,15 @@ an authenticator app (QR code) and get 10 one-time recovery codes. `auth.totp: r
 set it up right after signing in. An owner can reset it for someone who lost their phone (Settings →
 Services & tokens → Reset 2FA), or from the server: `ceci admin reset-totp NAME`. Single sign-on users
 use their provider's two-factor sign-in.
+
+**Passkeys.** Under Settings → Account, users who have a CECI password can add up to 20 passkeys and then
+sign in with a fingerprint, face or PIN: from a password manager such as Bitwarden, a phone, Windows
+Hello or a security key. A passkey counts as both steps, so it asks for no authenticator code; adding one
+needs the password, and a code when two-factor sign-in is on. The password keeps working. Browsers allow
+passkeys only at a name with a trusted HTTPS certificate, or at `http://localhost`, never at an IP address:
+[DEPLOY.md](DEPLOY.md#use-a-name-needed-for-passkeys) shows how to give an on-premises server a name. A
+passkey works only at the exact address (name and port) it was added at. `ceci admin reset-passkeys NAME`
+removes all of a user's passkeys. With `auth.local_login: false`, only owners can use them.
 
 **Single sign-on (OIDC).** Any OpenID Connect provider works (Keycloak, Authentik, Zitadel, Dex,
 Google, Entra ID). Register CECI with the redirect URL `<public_url>/v1/auth/oidc/callback`, then set
@@ -412,7 +422,7 @@ ceci init     [--data-dir DIR] [--admin NAME] [--password PW]
 ceci serve    [--config FILE] [--env-file FILE]
 ceci doctor   [--config FILE] [--env-file FILE]
 ceci service  install|start|stop|status|remove      # Windows
-ceci admin    reset-password NAME | reset-totp NAME
+ceci admin    reset-password NAME | reset-totp NAME | reset-passkeys NAME
 ceci audit    verify | prune
 ceci backup   --out FILE
 ceci restore  [--yes] BACKUP.db[.age]               # with CECI stopped

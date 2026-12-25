@@ -57,6 +57,7 @@ type Server struct {
 	refs           *refIndex // KV keys → configs that interpolate them
 	oidc           oidcClient
 	oidcHTTPClient *http.Client // tests: reach a fake provider
+	passkeys       passkeyFlows
 }
 
 type Deps struct {
@@ -73,7 +74,7 @@ type Deps struct {
 
 func New(d Deps) (*Server, error) {
 	s := &Server{cfg: d.Config, st: d.Store, kr: d.Keyring, audit: d.Audit, certs: d.Certs, backups: d.Backups, license: d.License, log: d.Log, version: d.Version,
-		started: time.Now(), auth: auth.NewService(d.Store, d.Config.Auth.SessionTTL.D()), oidc: oidcClient{flows: map[string]oidcFlow{}}, metrics: newMetrics(), bus: newBus()}
+		started: time.Now(), auth: auth.NewService(d.Store, d.Config.Auth.SessionTTL.D()), oidc: oidcClient{flows: map[string]oidcFlow{}}, passkeys: passkeyFlows{m: map[string]passkeyFlow{}}, metrics: newMetrics(), bus: newBus()}
 	if d.Certs != nil {
 		d.Certs.SetTrustSink(s)
 		d.Certs.SetCapabilityResolver(s.serviceCapabilities)
@@ -227,6 +228,8 @@ func (s *Server) Handler() http.Handler {
 		r.Get("/auth/methods", s.handleAuthMethods)
 		r.Get("/auth/oidc/start", s.handleOIDCStart)
 		r.Get("/auth/oidc/callback", s.handleOIDCCallback)
+		r.Post("/auth/passkey/login/start", s.handlePasskeyLoginStart)
+		r.Post("/auth/passkey/login/finish", s.handlePasskeyLoginFinish)
 		r.Post("/enroll", s.handleEnroll)
 		r.Get("/download/{token}", s.handleDownload)
 		r.Group(func(r chi.Router) {
@@ -238,6 +241,11 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/auth/totp/enable", s.handleTOTPEnable)
 			r.Post("/auth/totp/disable", s.handleTOTPDisable)
 			r.Post("/auth/totp/recovery-codes", s.handleTOTPRecovery)
+			r.Get("/auth/passkeys", s.handleListPasskeys)
+			r.Post("/auth/passkeys/start", s.handlePasskeyAddStart)
+			r.Post("/auth/passkeys/finish", s.handlePasskeyAddFinish)
+			r.Patch("/auth/passkeys/{id}", s.handleRenamePasskey)
+			r.Delete("/auth/passkeys/{id}", s.handleDeletePasskey)
 			r.Post("/auth/password", s.handleChangePassword)
 			r.Get("/info", s.handleInfo)
 			r.Get("/trust/events", s.handleTrustEvents)
