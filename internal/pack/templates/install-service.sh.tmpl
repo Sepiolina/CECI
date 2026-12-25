@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs CECI as a service that starts with the computer.
-#   sudo ./install-service.sh            install and start
+#   sudo ./install-service.sh            install and start; run it again after unpacking a new version
 #   sudo ./install-service.sh remove     stop and remove (keeps this folder and its data)
 set -e
 DIR=$(cd "$(dirname "$0")" && pwd)
@@ -11,6 +11,16 @@ if [ "$1" = remove ]; then
   systemctl daemon-reload
   echo "CECI service removed. Your data is still in $DIR/data"
   exit 0
+fi
+case "$(uname -m)" in
+  x86_64|amd64) HERE=amd64 ;;
+  aarch64|arm64) HERE=arm64 ;;
+  *) HERE=$(uname -m) ;;
+esac
+if [ "$HERE" != {{.Arch}} ]; then
+  echo "This CECI was made for another processor ({{.Arch}}; this computer has $HERE)."
+  echo "Build it again and choose the other kind of Linux computer."
+  exit 1
 fi
 id ceci >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$DIR" --shell /usr/sbin/nologin ceci
 chown -R ceci:ceci "$DIR/data"
@@ -25,9 +35,35 @@ if ! runuser -u ceci -- test -x "$DIR/ceci"; then
 fi
 sed "s#@DIR@#$DIR#g" "$DIR/ceci.service" > /etc/systemd/system/ceci.service
 systemctl daemon-reload
-systemctl enable --now ceci
+systemctl enable ceci
+systemctl restart ceci   # not only 'start': a new version replaces the running one
+
+# Wait until it answers, with the settings of ceci.yaml and .env.
+ready() { runuser -u ceci -- sh -c 'cd "$1" && set -a && { [ ! -f .env ] || . ./.env; } && ./ceci health --config ceci.yaml' sh "$DIR" >/dev/null 2>&1; }
+tries=0
+until ready; do
+  tries=$((tries + 1))
+  if [ "$tries" -ge 30 ]; then
+    echo
+    echo "CECI is installed but does not answer. Its last messages:"
+    journalctl -u ceci -n 20 --no-pager || true
+    echo
+    echo "To find out what to fix:  sudo $DIR/check.sh"
+    exit 1
+  fi
+  sleep 1
+done
+
 echo
 echo "CECI is running and starts with the computer."
 echo "  Open:    {{.URL}}"
 echo "  Status:  systemctl status ceci"
 echo "  Logs:    journalctl -u ceci -f"
+{{- if not .Seed}}
+if [ -f "$DIR/data/initial-admin-password" ]; then
+  echo
+  echo "First sign-in: user \"{{.Admin}}\", password:"
+  echo "  $(cat "$DIR/data/initial-admin-password")"
+  echo "Change it after signing in, then delete $DIR/data/initial-admin-password"
+fi
+{{- end}}

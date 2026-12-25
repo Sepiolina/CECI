@@ -1,14 +1,22 @@
 package pack
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"compress/gzip"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"ceci/internal/config"
 )
 
 func TestValidate(t *testing.T) {
@@ -23,6 +31,8 @@ func TestValidate(t *testing.T) {
 		func(o *Options) { o.Host = "my-pc" },
 		func(o *Options) { o.MTLSPort = o.Port },
 		func(o *Options) { o.Projects = []string{"shop"} }, // not pre-filled
+		func(o *Options) { o.FeaturesOff = []string{"flet"} },
+		func(o *Options) { o.OtherHosts = []string{`x"]`} },
 		func(o *Options) { o.Seed, o.Projects = true, []string{"Bad Name"} },
 	}
 	for i, f := range bad {
@@ -119,9 +129,9 @@ func TestRender(t *testing.T) {
 	}
 }
 
-// TestZipModes: permissions in the zip do not depend on the computer that
+// TestArchiveModes: permissions in the archive do not depend on the computer that
 // builds it (a private temp folder, or Windows without an executable bit).
-func TestZipModes(t *testing.T) {
+func TestArchiveModes(t *testing.T) {
 	base := t.TempDir()
 	want := map[string]os.FileMode{
 		"CECI/":                   os.ModeDir | 0o755,
@@ -151,8 +161,26 @@ func TestZipModes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	tgz := filepath.Join(t.TempDir(), "CECI.tar.gz")
+	if _, err := packDir(base, "CECI", tgz); err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	if err := readArchive(tgz, func(name string, mode os.FileMode, r io.Reader) error {
+		seen++
+		if mode != want[name] {
+			t.Errorf("tar.gz: %s: mode %v, want %v", name, mode, want[name])
+		}
+		if b, _ := io.ReadAll(r); !mode.IsDir() && string(b) != "x" {
+			t.Errorf("tar.gz: %s holds %q", name, b)
+		}
+		return nil
+	}); err != nil || seen != len(want) {
+		t.Errorf("tar.gz: %d entries, want %d (%v)", seen, len(want), err)
+	}
+
 	out := filepath.Join(t.TempDir(), "CECI.zip")
-	if _, err := zipDir(base, "CECI", out); err != nil {
+	if _, err := packDir(base, "CECI", out); err != nil {
 		t.Fatal(err)
 	}
 	zr, err := zip.OpenReader(out)
@@ -167,6 +195,86 @@ func TestZipModes(t *testing.T) {
 		if f.Mode() != want[f.Name] {
 			t.Errorf("%s: mode %v, want %v", f.Name, f.Mode(), want[f.Name])
 		}
+	}
+}
+
+// TestChoices: features and extra names end up in a ceci.yaml that CECI accepts.
+func TestChoices(t *testing.T) {
+	o := Defaults()
+	o.PublicHost, o.OtherHosts, o.FeaturesOff = "ceci.internal", []string{"192.168.1.20", "ceci.internal"}, []string{"acme", "fleet"}
+	if err := o.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Render(&o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "ceci.yaml")
+	if err := os.WriteFile(path, f["ceci.yaml"], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, f["ceci.yaml"])
+	}
+	if !slices.Equal(cfg.TLS.Hosts, []string{"ceci.internal", "192.168.1.20"}) {
+		t.Errorf("hosts: %v", cfg.TLS.Hosts)
+	}
+	if len(cfg.Features) != 2 || cfg.Features["acme"] || cfg.Features["fleet"] {
+		t.Errorf("features: %v", cfg.Features)
+	}
+}
+
+// TestUnpackRefuses: a release cannot write outside its folder or plant links.
+func TestUnpackRefuses(t *testing.T) {
+	for _, h := range []tar.Header{
+		{Name: "../evil", Typeflag: tar.TypeReg, Mode: 0o644},
+		{Name: "CECI/link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd", Mode: 0o777},
+	} {
+		p := filepath.Join(t.TempDir(), "x.tar.gz")
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gz := gzip.NewWriter(f)
+		tw := tar.NewWriter(gz)
+		if err := errors.Join(tw.WriteHeader(&h), tw.Close(), gz.Close(), f.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if err := Unpack(p, t.TempDir()); !errors.Is(err, os.ErrPermission) {
+			t.Errorf("%s: %v", h.Name, err)
+		}
+	}
+}
+
+// TestWebBuilt: a web app older than its source is built again.
+func TestWebBuilt(t *testing.T) {
+	root := t.TempDir()
+	old, now := time.Now().Add(-time.Hour), time.Now()
+	put := func(name string, at time.Time) {
+		p := filepath.Join(root, filepath.FromSlash(name))
+		if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, nil, 0o644), os.Chtimes(p, at, at)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []string{"index.html", "package.json", "package-lock.json", "svelte.config.js", "vite.config.ts", "tsconfig.json", "src/lib/a.ts", "public/x"} {
+		put("web/"+n, old)
+	}
+	for _, d := range []string{"src", "src/lib", "public"} {
+		if err := os.Chtimes(filepath.Join(root, "web", filepath.FromSlash(d)), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if WebBuilt(root) {
+		t.Error("nothing is built yet")
+	}
+	put("internal/webui/dist/index.html", now)
+	if !WebBuilt(root) {
+		t.Error("the build is newer than its source")
+	}
+	put("web/src/lib/a.ts", now.Add(time.Minute))
+	if WebBuilt(root) {
+		t.Error("a source file changed after the build")
 	}
 }
 
@@ -199,7 +307,8 @@ func TestBuildAndTest(t *testing.T) {
 		o.Binary, o.Runner, o.Out = bin, RunPM2, filepath.Join(tmp, "release", "CECI.zip")
 		if seeded {
 			o.Seed, o.Projects, o.Apps = true, []string{"shop"}, []App{{Name: "shop-api", Project: "shop", Env: "prod"}}
-			o.Out = filepath.Join(tmp, "release2", "CECI.zip")
+			o.Out = filepath.Join(tmp, "release2", "CECI.tar.gz")
+			o.FeaturesOff, o.OtherHosts = []string{"fleet"}, []string{"ceci.internal"}
 		}
 		var steps []string
 		res, err := (&Builder{}).Build(context.Background(), o, func(s Step, done bool, err error) {
@@ -210,15 +319,13 @@ func TestBuildAndTest(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seeded=%v build: %v (steps %v)", seeded, err, steps)
 		}
-		zr, err := zip.OpenReader(res.Zip)
-		if err != nil {
+		modes := map[string]os.FileMode{}
+		if err := readArchive(res.Archive, func(name string, mode os.FileMode, _ io.Reader) error {
+			modes[name] = mode
+			return nil
+		}); err != nil {
 			t.Fatal(err)
 		}
-		modes := map[string]os.FileMode{}
-		for _, f := range zr.File {
-			modes[f.Name] = f.Mode()
-		}
-		zr.Close()
 		if runtime.GOOS != "windows" && modes["CECI/ceci"].Perm()&0o100 == 0 {
 			t.Fatalf("ceci not executable in zip: %v", modes["CECI/ceci"])
 		}
@@ -237,7 +344,7 @@ func TestBuildAndTest(t *testing.T) {
 		}
 
 		var checks []Check
-		tr, err := Test(context.Background(), res.Zip, res.SecretsFile, func(c Check) { checks = append(checks, c) })
+		tr, err := Test(context.Background(), res.Archive, res.SecretsFile, func(c Check) { checks = append(checks, c) })
 		if err != nil {
 			t.Fatal(err)
 		}

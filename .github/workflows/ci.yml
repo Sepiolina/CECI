@@ -113,6 +113,85 @@ jobs:
             .\ceci.exe service remove
           }
 
+      # What a double-click on build.bat starts: the page answers, knows its
+      # token, and Close ends the program.
+      - name: Open and close the graphical builder
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Content nothing.txt ''
+          $p = Start-Process cmd -ArgumentList '/c build.bat' -PassThru -NoNewWindow -RedirectStandardOutput gui.log -RedirectStandardInput nothing.txt
+          $null = $p.Handle   # keeps ExitCode readable after it ends
+          $m = $null
+          foreach ($i in 1..120) {
+            Start-Sleep 1
+            $m = [regex]::Match("$(Get-Content gui.log -Raw)", '(http://127\.0\.0\.1:\d+/)#(\w+)')
+            if ($m.Success -or $p.HasExited) { break }
+          }
+          if (-not $m.Success) { Get-Content gui.log; throw 'the builder did not start' }
+          $base = $m.Groups[1].Value; $h = @{ 'X-Token' = $m.Groups[2].Value }
+          if ((Invoke-WebRequest $base).Content -notmatch 'Where will CECI live') { throw 'the page is missing' }
+          $start = Invoke-RestMethod ($base + 'api/start') -Headers $h
+          if ($start.problem) { throw $start.problem }
+          $null = Invoke-RestMethod ($base + 'api/quit') -Method Post -Headers $h
+          if (-not $p.WaitForExit(20000)) { throw 'Close did not end the builder' }
+          if ($p.ExitCode -ne 0) { Get-Content gui.log; throw "exit code $($p.ExitCode)" }
+
+      # The way CECI is really deployed: built on Windows with build.bat, for a
+      # Linux server. The deploy job installs this file.
+      - name: Build a Linux release on Windows
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: >-
+          build.bat build --target linux/amd64 --runner systemd --host 0.0.0.0 --address 127.0.0.1
+          --also ceci.internal --https --port 18080 --mtls-port 18443 --without fleet --out deploy-out/CECI.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: linux-release-from-windows
+          path: deploy-out/CECI.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  # Installs the release that the Windows job made as a real systemd service,
+  # signs in, then unpacks it again over itself, as an update does.
+  deploy:
+    name: install the Windows-made release on Linux
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-release-from-windows
+
+      - name: Install, sign in, update
+        run: |
+          set -euo pipefail
+          sudo tar -xzf CECI.tar.gz -C /opt
+          sudo /opt/CECI/install-service.sh
+          curl -fsS https://127.0.0.1:18080/readyz --cacert <(curl -fsSk https://127.0.0.1:18080/pki/ca.pem)
+          sudo /opt/CECI/check.sh
+          login() {
+            sudo cat /opt/CECI/data/initial-admin-password | tr -d '\r\n' |
+              jq -Rc '{username: "admin", password: .}' |
+              curl -fsSk -o /dev/null -H 'Content-Type: application/json' -d @- https://127.0.0.1:18080/v1/auth/login
+          }
+          login
+          before=$(systemctl show -p MainPID --value ceci)
+          sudo tar -xzf CECI.tar.gz -C /opt
+          sudo /opt/CECI/install-service.sh
+          [ "$(systemctl show -p MainPID --value ceci)" != "$before" ] || { echo "the update did not restart CECI"; exit 1; }
+          login
+          sudo -u ceci sh -c 'cd /opt/CECI && ./ceci backup --out data/before-update.db'
+          sudo test -s /opt/CECI/data/before-update.db
+          sudo /opt/CECI/install-service.sh remove
+
+      - name: Log
+        if: always()
+        run: sudo journalctl -u ceci --no-pager | tail -50
+
   # Invariant 1: one pure-Go binary that cross-compiles with CGO_ENABLED=0
   # for Linux and Windows on amd64 and arm64.
   cross:

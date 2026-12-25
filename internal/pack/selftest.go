@@ -41,10 +41,10 @@ type TestResult struct {
 	LogFile string // server output, kept when something failed
 }
 
-// Test checks a release zip. When it was made for this computer it is
-// unzipped to a temporary folder, started on free ports and used like a
+// Test checks a release archive. When it was made for this computer it is
+// unpacked to a temporary folder, started on free ports and used like a
 // person would; otherwise only its files are checked.
-func Test(ctx context.Context, zipPath, secretsPath string, report Report) (*TestResult, error) {
+func Test(ctx context.Context, archive, secretsPath string, report Report) (*TestResult, error) {
 	res := &TestResult{}
 	check := func(name string, err error, okDetail string) bool {
 		c := Check{Name: name, OK: err == nil, Detail: okDetail}
@@ -56,8 +56,8 @@ func Test(ctx context.Context, zipPath, secretsPath string, report Report) (*Tes
 		return err == nil
 	}
 
-	info, err := ReadInfo(zipPath)
-	if !check("Open the zip", err, filepath.Base(zipPath)) {
+	info, err := ReadInfo(archive)
+	if !check("Open the archive", err, filepath.Base(archive)) {
 		return res, nil
 	}
 	res.Info = info
@@ -71,7 +71,7 @@ func Test(ctx context.Context, zipPath, secretsPath string, report Report) (*Tes
 			os.RemoveAll(work)
 		}
 	}()
-	if !check("Unpack it", Unzip(zipPath, work), "") {
+	if !check("Unpack it", Unpack(archive, work), "") {
 		return res, nil
 	}
 	dir := filepath.Join(work, "CECI")

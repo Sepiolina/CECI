@@ -10,7 +10,12 @@ trusted_proxies: ["127.0.0.1/32", "::1/128"]
 
 tls:
   internal: {{.HTTPS}}{{if .HTTPS}}                 # the web app uses HTTPS with CECI's own certificate{{end}}
-  hosts: ["{{.PublicHost}}"]     # names in CECI's own certificate
+  hosts: [{{range $i, $h := .CertHosts}}{{if $i}}, {{end}}"{{$h}}"{{end}}]     # names in CECI's own certificate
   client_auth: optional          # optional: apps may use a token or a certificate; require: certificates only
 
-log_level: info
+{{if .FeaturesOff}}features:                        # turned off when this was made; delete a line to choose in Settings -> Features
+{{- range .FeaturesOff}}
+  {{.}}: false
+{{- end}}
+
+{{end}}log_level: info

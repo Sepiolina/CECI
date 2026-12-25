@@ -2,6 +2,8 @@
 # to CRLF, which breaks go.mod detection and the shell scripts cecipack ships
 # (Windows .bat files get their CRLF when cecipack renders them).
 * text=auto eol=lf
+# cmd.exe needs CRLF to find labels.
+*.bat text eol=crlf
 *.png binary
 *.ico binary
 *.woff2 binary
