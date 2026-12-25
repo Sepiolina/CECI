@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { api, ApiError, enc, type AcmeOrder, type AcmeRenewal, type AuditEvent, type CertBinding, type CertDetail, type DownloadLink, type PKIInfo, scoped } from '../lib/api';
   import { link, navigate } from '../lib/router.svelte';
-  import { ask, can, toast, toastError } from '../lib/state.svelte';
+  import { ask, can, featureOn, toast, toastError } from '../lib/state.svelte';
   import { ago, copy, download, stamp } from '../lib/util';
   import { colonHex, date, expiresIn, fetchFile, profileLabel, statusClass, statusLabel, used } from '../lib/certs';
   import Icon from '../lib/components/Icon.svelte';
@@ -261,7 +261,7 @@
       {#if admin && !isCA}
         <div class="right row">
           {#if c.has_key}<button class="btn" onclick={getBundle}><Icon name="download" /> Bundle</button>{/if}
-          {#if c.source === 'imported' && c.info.dns.length && !c.info.ips.length}<button class="btn" onclick={() => (converting = true)}><Icon name="refresh" /> Convert to ACME</button>{/if}
+          {#if featureOn('acme') && c.source === 'imported' && c.info.dns.length && !c.info.ips.length}<button class="btn" onclick={() => (converting = true)}><Icon name="refresh" /> Convert to ACME</button>{/if}
           {#if c.source === 'imported'}<button class="btn" onclick={() => (replacing = true)}><Icon name="upload" /> Replace</button>{/if}
           {#if renewable}<button class="btn primary" onclick={renew} disabled={renewing}><Icon name="refresh" /> {renewing ? 'Renewing…' : 'Renew'}</button>{/if}
         </div>

@@ -31,20 +31,21 @@ const featureCodesign = "feature:codesign"
 func signingResource(project string) string { return projectResource(project) + "/signing" }
 
 func (s *Server) signingRoutes(r chi.Router) {
+	on := r.With(s.ifFeature("code_signing")) // listing and revoking always work
 	r.Get("/signing/policy", s.handleGetSigningPolicy)
 	r.Put("/signing/policy", s.handlePutSigningPolicy)
 	r.Get("/signing/certs", s.handleListSigners)
-	r.Post("/signing/certs", s.handleIssueSigner)
+	on.Post("/signing/certs", s.handleIssueSigner)
 	r.Post("/signing/certs/{serial}/revoke", s.handleRevokeSigner)
 	r.Get("/signing/artifacts", s.handleListArtifacts)
-	r.Post("/signing/artifacts", s.handleRecordArtifact)
+	on.Post("/signing/artifacts", s.handleRecordArtifact)
 	r.Get("/signing/artifacts/{id}", s.handleGetArtifact)
 	r.Post("/signing/artifacts/{id}/revoke", s.handleRevokeArtifact)
 	r.Get("/signing/artifacts/{id}/attestation", s.handleGetAttestation)
-	r.Post("/signing/digests", s.handleSignDigest)
+	on.Post("/signing/digests", s.handleSignDigest)
 	r.Get("/signing/requests", s.handleListSigningRequests)
 	r.Get("/signing/requests/{id}", s.handleGetSigningRequest)
-	r.Post("/signing/requests/{id}/approve", s.handleDecideSigningRequest("approve"))
+	on.Post("/signing/requests/{id}/approve", s.handleDecideSigningRequest("approve"))
 	r.Post("/signing/requests/{id}/reject", s.handleDecideSigningRequest("reject"))
 	r.Post("/signing/requests/{id}/cancel", s.handleDecideSigningRequest("cancel"))
 }

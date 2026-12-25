@@ -109,7 +109,8 @@ func (s *Server) handleAuthMethods(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	out := map[string]any{"local": s.cfg.Auth.LocalLoginEnabled(), "oidc": nil, "passkeys": passkeys}
+	passkeysOn, _ := s.feature("passkeys")
+	out := map[string]any{"local": s.cfg.Auth.LocalLoginEnabled(), "oidc": nil, "passkeys": passkeys && passkeysOn}
 	if o := s.cfg.Auth.OIDC; o.Enabled {
 		out["oidc"] = map[string]string{"name": o.Name, "start": "/v1/auth/oidc/start"}
 	}

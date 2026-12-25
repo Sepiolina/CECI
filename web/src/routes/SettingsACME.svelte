@@ -2,9 +2,10 @@
   import { onMount } from 'svelte';
   import { api, enc, type AcmeAccount, type AcmeDirectory, type AcmeOrder, type AcmeSolver } from '../lib/api';
   import { followOrder, solverKinds, type OrderResult } from '../lib/acme';
-  import { ask, toast, toastError } from '../lib/state.svelte';
+  import { ask, featureOn, toast, toastError } from '../lib/state.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import Modal from '../lib/components/Modal.svelte';
+  import FeatureOff from '../lib/components/FeatureOff.svelte';
 
   let accounts = $state<AcmeAccount[]>([]);
   let solvers = $state<AcmeSolver[]>([]);
@@ -170,13 +171,14 @@
   }
 </script>
 
+<FeatureOff name="acme">Ordering public certificates is turned off. The ones you have keep renewing, and their solvers can still be edited here.</FeatureOff>
 {#if loaded}
   <div class="col" style="max-width:860px;gap:16px">
     <div class="card">
       <div class="row head">
         <div class="grow"><h2>Accounts at public CAs</h2>
           <p class="faint small">Certificates that browsers trust are ordered through an account, for example at Let's Encrypt. Its key is stored encrypted and never shown.</p></div>
-        <button class="btn sm" onclick={() => { af = { ...emptyAccount }; dir = null; agreed = false; }}><Icon name="plus" size={13} /> Add account</button>
+        <button class="btn sm" disabled={!featureOn('acme')} onclick={() => { af = { ...emptyAccount }; dir = null; agreed = false; }}><Icon name="plus" size={13} /> Add account</button>
       </div>
       {#each accounts as a (a.id)}
         <div class="item row">
@@ -196,7 +198,7 @@
       <div class="row head">
         <div class="grow"><h2>Solvers</h2>
           <p class="faint small">How CECI proves to the CA that you control a name. Without a solver, CECI answers over HTTP on port 80. A DNS solver also works for internal names and wildcards.</p></div>
-        <button class="btn sm" onclick={() => { sf = { ...emptySolver }; sfEnvKeys = []; }}><Icon name="plus" size={13} /> Add solver</button>
+        <button class="btn sm" disabled={!featureOn('acme')} onclick={() => { sf = { ...emptySolver }; sfEnvKeys = []; }}><Icon name="plus" size={13} /> Add solver</button>
       </div>
       {#each solvers as s (s.id)}
         <div class="item row">

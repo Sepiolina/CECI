@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { api, ApiError, enc, type AuditSettings, type Env, type Me, type Perm, type PrincipalInfo, type RoleInfo, type TokenInfo, scoped } from '../lib/api';
   import { link } from '../lib/router.svelte';
-  import { ask, can, currentProject, envs, loadEnvs, loadProjects, projects, session, setMe, toast, toastError, toggleTheme, ui } from '../lib/state.svelte';
+  import { ask, can, currentProject, envs, featureOn, loadEnvs, loadProjects, projects, session, setMe, toast, toastError, toggleTheme, ui } from '../lib/state.svelte';
   import { ago, bytes, copy } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
   import Modal from '../lib/components/Modal.svelte';
@@ -10,6 +10,7 @@
   import SettingsBackups from './SettingsBackups.svelte';
   import SettingsLicense from './SettingsLicense.svelte';
   import SettingsACME from './SettingsACME.svelte';
+  import SettingsFeatures from './SettingsFeatures.svelte';
   import TwoFactor from '../lib/components/TwoFactor.svelte';
   import Passkeys from '../lib/components/Passkeys.svelte';
 
@@ -20,7 +21,8 @@
     { id: 'access', label: 'Services & tokens', show: true },
     { id: 'audit', label: 'Audit & retention', show: can('audit') },
     { id: 'notifications', label: 'Notifications', show: can('admin') },
-    { id: 'acme', label: 'ACME', show: can('owner') },
+    { id: 'features', label: 'Features', show: can('owner') },
+    { id: 'acme', label: 'ACME', show: can('owner') && (featureOn('acme') || tab === 'acme') },
     { id: 'backups', label: 'Backups', show: can('owner') },
     { id: 'license', label: 'License', show: true },
     { id: 'account', label: 'Account', show: true },
@@ -547,6 +549,9 @@
   {:else if tab === 'notifications'}
     <SettingsNotify />
 
+  {:else if tab === 'features'}
+    <SettingsFeatures />
+
   {:else if tab === 'acme'}
     <SettingsACME />
 
@@ -566,7 +571,7 @@
       </form>
       {#if session.me?.totp}
         <div class="card"><TwoFactor /></div>
-        <div class="card"><Passkeys /></div>
+        <Passkeys />
       {/if}
       <div class="card col">
         <h2>Appearance</h2>

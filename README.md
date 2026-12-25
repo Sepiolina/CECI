@@ -186,6 +186,7 @@ Access rules follow the same shape: `proj/<project>/env/<env>/config/<name>`; an
 | `GET/POST .../bindings`, `PUT/DELETE .../bindings/{id}`, `POST .../apply` | files on this server |
 | `GET/POST/DELETE /v1/enroll-tokens`, `POST /v1/enroll`, `POST /v1/pki/renew` | enrollment, CSR renewal |
 | `GET /v1/pki`, `POST /v1/pki/rotate-intermediate`, `GET /pki/ca.pem\|chain.pem\|crl.pem` | CA |
+| `GET /v1/features`, `PUT /v1/features/{name}` | optional features: what is on; turn one on or off (owner) |
 | `GET/PUT /v1/settings/notify`, `POST .../test` | expiry alerts |
 
 **Isolation.** A client of one project cannot see another project. Its routes answer 404 as if the
@@ -241,6 +242,12 @@ passkeys only at a name with a trusted HTTPS certificate, or at `http://localhos
 [DEPLOY.md](DEPLOY.md#use-a-name-needed-for-passkeys) shows how to give an on-premises server a name. A
 passkey works only at the exact address (name and port) it was added at. `ceci admin reset-passkeys NAME`
 removes all of a user's passkeys. With `auth.local_login: false`, only owners can use them.
+
+**Optional features.** In Settings → Features, an owner turns off what this CECI does not need: `passkeys`,
+`backup_downloads`, `acme` (ordering public certificates), `code_signing` and `fleet`. All are on at first. Off means
+the web app hides it and the API answers 403 to new use. Nothing is deleted, and what exists keeps working: public
+certificates and fleet machines still renew and can be revoked. To fix a switch so that the web app cannot change it,
+name it in `ceci.yaml` (`features: {backup_downloads: false}`) or set `CECI_FEATURES_BACKUP_DOWNLOADS=false`.
 
 **Single sign-on (OIDC).** Any OpenID Connect provider works (Keycloak, Authentik, Zitadel, Dex,
 Google, Entra ID). Register CECI with the redirect URL `<public_url>/v1/auth/oidc/callback`, then set

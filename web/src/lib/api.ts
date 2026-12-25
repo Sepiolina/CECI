@@ -110,6 +110,9 @@ export type Collection = { id: number; project: string; env: string; name: strin
 export type RLS = { read?: string; create?: string; write?: string; delete?: string };
 export type Item = { key: string; value?: any; rev: number; labels: Record<string, string>; owner: string; access: 'shared' | 'private'; expires_at: number | null; created_at: number; updated_at: number };
 export type AuditEvent = { id: number; ts: number; class: string; request_id: string; actor_id: number; actor_name: string; actor_kind: string; auth_method: string; ip: string; user_agent: string; action: string; resource: string; env: string; outcome: string; reason: string; detail?: Record<string, any>; count: number; prev_hash: string; hash: string };
+export type FeatureName = 'passkeys' | 'backup_downloads' | 'acme' | 'code_signing' | 'fleet';
+export type Feature = { on: boolean; fixed: boolean; in_use?: number };
+export type FeaturesResponse = { features: Record<FeatureName, Feature>; config?: Record<'oidc' | 'totp_required' | 'mtls' | 'backups' | 'metrics', boolean> };
 export type LicenseState = 'unlicensed' | 'not_yet_valid' | 'active' | 'grace' | 'expired';
 export type LicenseStatus = {
   state: LicenseState; reason?: string; license_id?: string; customer?: string; customer_id?: string;

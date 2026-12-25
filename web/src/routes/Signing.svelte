@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, ApiError, type SigningPolicy, type SigningRequest, type SignerCert, type SigningReceipt } from '../lib/api';
-  import { ask, currentProject, session, toast, toastError } from '../lib/state.svelte';
+  import { ask, currentProject, featureOn, session, toast, toastError } from '../lib/state.svelte';
   import { ago, download, stamp } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
+  import FeatureOff from '../lib/components/FeatureOff.svelte';
 
   // Code signing for the current project (RFC-005 section 7): the policy,
   // four-eyes requests waiting for a second person, signer certificates
@@ -112,6 +113,7 @@
 
 <div class="page">
   <div class="row" style="margin-bottom:6px"><h1>Code signing</h1></div>
+  <FeatureOff name="code_signing">Code signing is turned off: nothing new can be signed. You can still look things up, reject requests and revoke.</FeatureOff>
   <p class="faint small">
     Signer certificates (the key stays with the signer) and release attestations (CECI signs the digest) for
     <b>{currentProject()?.title ?? ''}</b>. Verify offline with <span class="mono">ceci verify-bundle</span> against
@@ -156,7 +158,7 @@
               </td>
               <td style="text-align:right" class="nowrap">
                 {#if can_decide}
-                  <button class="btn sm primary" onclick={() => decide(r, 'approve')}><Icon name="check" size={13} /> Approve</button>
+                  <button class="btn sm primary" disabled={!featureOn('code_signing')} onclick={() => decide(r, 'approve')}><Icon name="check" size={13} /> Approve</button>
                   <button class="btn sm" onclick={() => decide(r, 'reject')}>Reject</button>
                 {:else if r.status === 'pending' && mine(r)}
                   <button class="btn sm" onclick={() => decide(r, 'cancel')}>Withdraw</button>

@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { api, setUnauthorizedHandler } from './lib/api';
   import { href, isProjectPath, link, match, navigate, route } from './lib/router.svelte';
-  import { can, currentProject, envByName, envs, license, loadEnvs, loadLicense, loadMe, loadProjects, projects, session, setLicense, setMe, setProject, toastError, toggleTheme, ui } from './lib/state.svelte';
+  import { can, currentProject, envByName, envs, featureOn, license, loadEnvs, loadFeatures, loadLicense, loadMe, loadProjects, projects, session, setLicense, setMe, setProject, toastError, toggleTheme, ui } from './lib/state.svelte';
   import { shortcut } from './lib/util';
   import Icon from './lib/components/Icon.svelte';
   import Toasts from './lib/components/Toasts.svelte';
@@ -56,6 +56,11 @@
 
   $effect(() => {
     document.documentElement.dataset.theme = ui.theme;
+  });
+
+  // What is turned off is left out of the menus.
+  $effect(() => {
+    if (session.me && !session.me.principal.setup_only) loadFeatures().catch(toastError);
   });
 
   // License banner: checked at sign-in and every 5 minutes. Nothing is shown
@@ -118,15 +123,15 @@
     }
   }
 
-  const projectNav = [
+  const projectNav = $derived([
     { href: '/overview', label: 'Overview', icon: 'home' },
     { href: '/configs', label: 'Config files', icon: 'file' },
     { href: '/compare', label: 'Compare', icon: 'columns' },
     { href: '/collections', label: 'Key-value data', icon: 'db' },
     { href: '/approvals', label: 'Approvals', icon: 'check' },
-    { href: '/signing', label: 'Code signing', icon: 'key' },
-    { href: '/fleet', label: 'Fleet', icon: 'server' },
-  ];
+    { href: '/signing', label: 'Code signing', icon: 'key', show: featureOn('code_signing') },
+    { href: '/fleet', label: 'Fleet', icon: 'server', show: featureOn('fleet') },
+  ]);
   const globalNav = $derived([
     { href: '/certificates', label: 'Certificates', icon: 'cert', show: true },
     { href: '/audit', label: 'Audit log', icon: 'list', show: can('audit') },
@@ -173,7 +178,7 @@
       <ProjectSwitcher />
       {#if projects.current}
         <nav>
-          {#each projectNav as n}
+          {#each projectNav.filter((n) => n.show !== false) as n}
             <a href={n.href} use:link class:on={inProject && active(n.href)}><Icon name={n.icon} /> <span class="grow">{n.label}</span></a>
           {/each}
         </nav>
