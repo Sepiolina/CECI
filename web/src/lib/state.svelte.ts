@@ -1,4 +1,4 @@
-import { api, setApiProject, setCsrf, type Env, type LicenseResponse, type LicenseStatus, type Me, type Project } from './api';
+import { api, setApiProject, setCsrf, type Env, type Feature, type FeatureName, type FeaturesResponse, type LicenseResponse, type LicenseStatus, type Me, type Project } from './api';
 import { setRouteProject } from './router.svelte';
 
 // ---- session ----
@@ -20,6 +20,18 @@ export async function loadMe() {
 }
 
 export const can = (perm: string) => !!session.me?.can[perm];
+
+// ---- optional features (Settings → Features) ----
+export const features = $state<{ map: Partial<Record<FeatureName, Feature>>; config: FeaturesResponse['config'] }>({ map: {}, config: undefined });
+
+export async function loadFeatures() {
+  const r = await api.get<FeaturesResponse>('/v1/features');
+  features.map = r.features;
+  features.config = r.config;
+}
+
+/** Whether a feature is on. The server decides; this only hides what it would refuse. */
+export const featureOn = (name: FeatureName) => features.map[name]?.on !== false;
 
 // ---- license (for the banner and Settings → License) ----
 export const license = $state<{ status: LicenseStatus | null; message: string }>({ status: null, message: '' });

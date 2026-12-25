@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { api, type Passkey } from '../api';
   import { addPasskey, passkeyProblem } from '../passkey';
-  import { ask, session, toast, toastError } from '../state.svelte';
+  import { ask, featureOn, session, toast, toastError } from '../state.svelte';
   import { ago } from '../util';
   import Icon from './Icon.svelte';
 
@@ -56,7 +56,8 @@
   }
 </script>
 
-<div class="col" style="gap:10px">
+{#if featureOn('passkeys') || list?.length}
+<div class="card col" style="gap:10px">
   <h2>Passkeys</h2>
   <p class="faint small" style="margin:0">Sign in with your fingerprint, face or PIN instead of a password and code. Works with password managers like Bitwarden, phones, Windows Hello and security keys. Your password keeps working.</p>
   {#each list ?? [] as k (k.id)}
@@ -70,7 +71,9 @@
       <button class="btn sm icon danger" onclick={() => remove(k)} aria-label="Remove {k.name}" title="Remove"><Icon name="trash" size={13} /></button>
     </div>
   {/each}
-  {#if problem}
+  {#if !featureOn('passkeys')}
+    <p class="small" style="margin:0">Passkey sign-in is turned off on this CECI. These cannot sign in until an owner turns it on again.</p>
+  {:else if problem}
     <p class="small" style="margin:0">{problem}</p>
   {:else if adding}
     <form class="col" style="gap:8px" onsubmit={add}>
@@ -85,3 +88,4 @@
     <button class="btn" class:primary={!list.length} onclick={() => (adding = true)}><Icon name="plus" /> Add a passkey</button>
   {/if}
 </div>
+{/if}

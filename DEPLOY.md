@@ -210,7 +210,28 @@ add it again.
 1. Open `https://192.168.1.20:8080` (or your name for it) and sign in as `admin` with the password from step 3.
 2. In **Settings → Account**, change the password and turn on two-factor sign-in. Save the recovery codes.
    If you use a name, you can add passkeys there too.
-3. Click **New project**, then **Connect an app**. CECI shows what to copy into your app.
+3. In **Settings → Features**, turn off what you don't need (see below).
+4. Click **New project**, then **Connect an app**. CECI shows what to copy into your app.
+
+### Choose your features
+
+Everything is on at first. Turning something off hides it and makes the server refuse it. Nothing is deleted, and you
+can turn it on again at any time.
+
+| Feature | Turn it off if |
+|---|---|
+| Passkey sign-in | people open CECI at an IP address, where browsers don't allow passkeys |
+| Backup downloads | the data must not leave the server |
+| Public certificates (ACME) | the server has no internet access or no public domain name |
+| Code signing | you don't sign software with CECI |
+| Fleet | you add your servers one at a time |
+
+To stop the web app from changing a switch, set it in `/etc/ceci/ceci.yaml` and restart CECI:
+
+```yaml
+features:
+  backup_downloads: false
+```
 
 ## 6. Set up backups
 
@@ -422,7 +443,8 @@ sudo journalctl -u ceci -n 50
 | Lost the admin password | `sudo -u ceci ceci admin reset-password admin` |
 | Lost the phone with the two-factor codes | `sudo -u ceci ceci admin reset-totp admin` |
 | Lost a device with a passkey | Sign in with the password and remove it in **Settings → Account**, or remove all of them: `sudo -u ceci ceci admin reset-passkeys admin` |
-| No *Sign in with a passkey* button | It shows once someone has added a passkey, and only at a name over HTTPS (step 4), not at an IP address. |
+| No *Sign in with a passkey* button | It shows once someone has added a passkey, and only at a name over HTTPS (step 4), not at an IP address. Passkeys may also be off in **Settings → Features**. |
+| Something "is turned off on this CECI" | An owner turned it off in **Settings → Features**, or it is set under `features` in `ceci.yaml`. |
 | CECI doesn't start after a settings change | `doctor` names the mistake. It is often a missing space in `ceci.yaml`. |
 | The browser can't connect at all | Check `listen` in step 4, then the firewall. |
 | The browser warns about the certificate | Check that the address you typed is in `hosts`, then trust the certificate (step 4). |

@@ -58,6 +58,7 @@ type Server struct {
 	oidc           oidcClient
 	oidcHTTPClient *http.Client // tests: reach a fake provider
 	passkeys       passkeyFlows
+	features       featureSet
 }
 
 type Deps struct {
@@ -91,6 +92,9 @@ func New(d Deps) (*Server, error) {
 	s.release = attest.New(d.Store, d.Keyring, d.Audit)
 	s.release.SetTrustSink(s)
 	s.release.UseEd25519Only(s.cfg.PKI.ReleaseKeys == "ed25519")
+	if err := s.loadFeatures(context.Background()); err != nil {
+		return nil, err
+	}
 	s.refs = newRefIndex()
 	if err := s.buildRefIndex(context.Background()); err != nil {
 		return nil, fmt.Errorf("index config references: %w", err)
@@ -228,8 +232,8 @@ func (s *Server) Handler() http.Handler {
 		r.Get("/auth/methods", s.handleAuthMethods)
 		r.Get("/auth/oidc/start", s.handleOIDCStart)
 		r.Get("/auth/oidc/callback", s.handleOIDCCallback)
-		r.Post("/auth/passkey/login/start", s.handlePasskeyLoginStart)
-		r.Post("/auth/passkey/login/finish", s.handlePasskeyLoginFinish)
+		r.With(s.ifFeature("passkeys")).Post("/auth/passkey/login/start", s.handlePasskeyLoginStart)
+		r.With(s.ifFeature("passkeys")).Post("/auth/passkey/login/finish", s.handlePasskeyLoginFinish)
 		r.Post("/enroll", s.handleEnroll)
 		r.Get("/download/{token}", s.handleDownload)
 		r.Group(func(r chi.Router) {
@@ -242,8 +246,8 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/auth/totp/disable", s.handleTOTPDisable)
 			r.Post("/auth/totp/recovery-codes", s.handleTOTPRecovery)
 			r.Get("/auth/passkeys", s.handleListPasskeys)
-			r.Post("/auth/passkeys/start", s.handlePasskeyAddStart)
-			r.Post("/auth/passkeys/finish", s.handlePasskeyAddFinish)
+			r.With(s.ifFeature("passkeys")).Post("/auth/passkeys/start", s.handlePasskeyAddStart)
+			r.With(s.ifFeature("passkeys")).Post("/auth/passkeys/finish", s.handlePasskeyAddFinish)
 			r.Patch("/auth/passkeys/{id}", s.handleRenamePasskey)
 			r.Delete("/auth/passkeys/{id}", s.handleDeletePasskey)
 			r.Post("/auth/password", s.handleChangePassword)
@@ -330,7 +334,9 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/backups/password", s.handleNewBackupPassword)
 			r.Put("/backups/password", s.handleSetBackupPassword)
 			r.Delete("/backups/password", s.handleClearBackupPassword)
-			r.Post("/backups/{name}/download", s.handleDownloadBackup)
+			r.With(s.ifFeature("backup_downloads")).Post("/backups/{name}/download", s.handleDownloadBackup)
+			r.Get("/features", s.handleListFeatures)
+			r.Put("/features/{name}", s.handleSetFeature)
 			r.Get("/license", s.handleGetLicense)
 			r.Put("/license", s.handlePutLicense)
 			r.Delete("/license", s.handleDeleteLicense)

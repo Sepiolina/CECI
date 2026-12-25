@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, ApiError, q, type CertProfile, type FleetToken, type FleetTokenCreated, type Host, type HostPage, type HostStatus } from '../lib/api';
-  import { ask, currentProject, toast, toastError } from '../lib/state.svelte';
+  import { ask, currentProject, featureOn, toast, toastError } from '../lib/state.svelte';
   import { ago, copy, stamp } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
+  import FeatureOff from '../lib/components/FeatureOff.svelte';
 
   // Fleet for the current project (RFC-005 section 9): bootstrap tokens
   // (admins), and the host inventory with search, filters, paging and
@@ -164,6 +165,7 @@
 
 <div class="page">
   <div class="row" style="margin-bottom:6px"><h1>Fleet</h1></div>
+  <FeatureOff name="fleet">Fleet enrollment is turned off: no new machines can join. The ones below keep working, and you can still revoke them.</FeatureOff>
   <p class="faint small">
     Machines enrolled with a fleet token in <b>{project?.title ?? ''}</b>. Each host has its own short-lived certificate,
     renewed by <span class="mono">ceci agent</span>, which also reports in once per check.
@@ -172,7 +174,7 @@
   {#if admin}
     <div class="row" style="margin:12px 0 8px">
       <h2>Fleet tokens</h2>
-      <button class="btn sm right" onclick={() => (showNew = !showNew)}><Icon name="plus" size={13} /> New token</button>
+      <button class="btn sm right" disabled={!featureOn('fleet')} onclick={() => (showNew = !showNew)}><Icon name="plus" size={13} /> New token</button>
     </div>
 
     {#if created}

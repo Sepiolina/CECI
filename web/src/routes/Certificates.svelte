@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { api, enc, nextCursor, type Cert, type PKIInfo, type PrincipalInfo, type EnrollToken, type AcmeOrder } from '../lib/api';
   import { link, navigate, query, route, setQuery } from '../lib/router.svelte';
-  import { can, toast, toastError } from '../lib/state.svelte';
+  import { can, featureOn, toast, toastError } from '../lib/state.svelte';
   import { copy } from '../lib/util';
   import { colonHex, date, expiresIn, names, profileLabel, statusClass, statusLabel, used } from '../lib/certs';
   import Icon from '../lib/components/Icon.svelte';
@@ -70,7 +70,7 @@
     if (q.get('issue') !== null) open('issue', { service: q.get('issue') || undefined, profile: q.get('issue') ? 'client' : undefined });
     else if (q.get('enroll') !== null) open('enroll', { service: q.get('enroll') || undefined });
     else if (q.get('import') !== null) open('import');
-    else if (q.get('order') !== null) open('order');
+    else if (q.get('order') !== null && featureOn('acme')) open('order');
   });
 
   function open(m: typeof modal, p: typeof preset = {}) {
@@ -160,7 +160,7 @@
     {#if admin}
       <div class="right row">
         <button class="btn" onclick={() => open('import')}><Icon name="upload" /> Import</button>
-        <button class="btn" onclick={() => open('order')}><Icon name="link" /> Order public</button>
+        {#if featureOn('acme')}<button class="btn" onclick={() => open('order')}><Icon name="link" /> Order public</button>{/if}
         <button class="btn" onclick={() => open('enroll')}><Icon name="terminal" /> Enroll a service</button>
         <button class="btn primary" onclick={() => open('issue')}><Icon name="plus" /> Issue certificate</button>
       </div>

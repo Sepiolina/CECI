@@ -75,6 +75,9 @@ func New(st *store.Store, cfg config.BackupConfig, al *audit.Logger, log *slog.L
 	return m, nil
 }
 
+// Scheduled reports whether backups are made by themselves.
+func (m *Manager) Scheduled() bool { return m.sched != nil }
+
 // Run makes scheduled backups until ctx ends.
 func (m *Manager) Run(ctx context.Context) {
 	if m.sched == nil {

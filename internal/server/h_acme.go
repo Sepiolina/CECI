@@ -19,18 +19,19 @@ import (
 // the same permission as issuing from the internal CA.
 
 func (s *Server) acmeRoutes(r chi.Router) {
+	on := r.With(s.ifFeature("acme")) // the rest keeps existing certificates working
 	r.Get("/acme/directory", s.handleACMEDirectory)
 	r.Get("/acme/accounts", s.handleListACMEAccounts)
-	r.Post("/acme/accounts", s.handleCreateACMEAccount)
+	on.Post("/acme/accounts", s.handleCreateACMEAccount)
 	r.Delete("/acme/accounts/{name}", s.handleDeleteACMEAccount)
 	r.Get("/acme/solvers", s.handleListACMESolvers)
-	r.Post("/acme/solvers", s.handleSaveACMESolver)
+	on.Post("/acme/solvers", s.handleSaveACMESolver)
 	r.Put("/acme/solvers/{name}", s.handleSaveACMESolver)
 	r.Delete("/acme/solvers/{name}", s.handleDeleteACMESolver)
 	r.Post("/acme/solvers/{name}/test", s.handleTestACMESolver)
-	r.Post("/certs/acme", s.handleOrderACME)
+	on.Post("/certs/acme", s.handleOrderACME)
 	r.Get("/certs/{cert}/acme", s.handleCertACMEOrders)
-	r.Post("/certs/{cert}/convert-acme", s.handleConvertACME)
+	on.Post("/certs/{cert}/convert-acme", s.handleConvertACME)
 	r.Delete("/acme/orders/{id}", s.handleCancelACMEOrder)
 	r.Get("/acme/orders", s.handleListOpenACMEOrders)
 	r.Get("/acme/orders/{id}", s.handleGetACMEOrder)

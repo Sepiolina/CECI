@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, enc } from '../lib/api';
-  import { ask, toast, toastError } from '../lib/state.svelte';
+  import { ask, featureOn, toast, toastError } from '../lib/state.svelte';
   import { ago, bytes, copy, download } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
   import Modal from '../lib/components/Modal.svelte';
@@ -182,7 +182,7 @@
       <tbody>
         {#each files as f (f.name)}
           <tr><td class="mono">{f.name}{#if f.protected}&nbsp; <span class="badge ok">password</span>{/if}</td><td>{bytes(f.bytes)}</td><td class="faint" title={new Date(f.created_at).toLocaleString()}>{ago(f.created_at)}</td>
-            <td style="text-align:right"><button class="btn sm" onclick={() => pick(f)} aria-label="Download {f.name}"><Icon name="download" size={13} /> Download</button></td></tr>
+            <td style="text-align:right">{#if featureOn('backup_downloads')}<button class="btn sm" onclick={() => pick(f)} aria-label="Download {f.name}"><Icon name="download" size={13} /> Download</button>{/if}</td></tr>
         {:else}
           <tr><td colspan="4" class="faint">No backups in this folder yet.</td></tr>
         {/each}

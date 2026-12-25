@@ -448,6 +448,10 @@ PUT    /v1/license                          # the signed file (raw or multipart 
 DELETE /v1/license?reason=…                 # back to UNLICENSED, the file stays in the history (owner)
 GET    /v1/license/history                  # (audit)
 
+# Optional features
+GET    /v1/features                         # which are on (any signed-in principal)
+PUT    /v1/features/{name}                  # {on} (owner); 409 when ceci.yaml sets it
+
 # Audit & ops
 GET    /v1/audit                            # ?actor=&resource=&request_id=&since=
 GET    /v1/audit/verify
@@ -627,7 +631,7 @@ Pages:
 - **Certificates**: inventory with expiry bands, import, issue, download bundle, bindings, revoke.
 - **Services**: service principals, enrollment tokens, issued certs, connection snippets.
 - **Audit**: filterable log, chain-verify button.
-- **Settings**: environments and network policies, auth (local/OIDC), notifications, backups, CA.
+- **Settings**: optional features (on or off), environments and network policies, auth (local/OIDC), notifications, backups, CA.
 
 Prod is always tinted (red top border) so you know which environment you are editing.
 
@@ -727,6 +731,9 @@ notify:
 backup:
   schedule: "0 3 * * *"
   keep: 14
+
+features:                        # optional parts, all on by default; one named here cannot be changed in the web app
+  # passkeys, backup_downloads, acme, code_signing, fleet: true | false
 
 license:
   trust_bundle: ""               # vendor keys for license files; only read by builds without built-in keys

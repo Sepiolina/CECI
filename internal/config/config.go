@@ -4,10 +4,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -96,6 +98,19 @@ type Config struct {
 	License        LicenseConfig `yaml:"license"`
 	ACME           ACMEConfig    `yaml:"acme"`
 	LogLevel       string        `yaml:"log_level"`
+	// Features fixes optional features on or off (see Features below). One
+	// that is not named here is on, and an owner can turn it off in the web app.
+	Features map[string]bool `yaml:"features"`
+}
+
+// Features are the optional parts of CECI that can be turned off, with what
+// people call them.
+var Features = map[string]string{
+	"passkeys":         "Passkey sign-in",
+	"backup_downloads": "Downloading backups",
+	"acme":             "Ordering public certificates (ACME)",
+	"code_signing":     "Code signing",
+	"fleet":            "Fleet enrollment",
 }
 
 // ACMEConfig is about ordering public certificates (RFC-007).
@@ -323,6 +338,9 @@ func Load(path string) (*Config, string, error) {
 		}
 	}
 	applyEnv(cfg)
+	if err := applyFeatureEnv(cfg); err != nil {
+		return nil, "", err
+	}
 	if cfg.MasterKey == "" {
 		cfg.MasterKey = "file:" + filepath.Join(cfg.DataDir, "master.key")
 	}
@@ -390,7 +408,33 @@ func applyEnv(c *Config) {
 	}
 }
 
+// applyFeatureEnv reads CECI_FEATURES_PASSKEYS=false and the like. A value it
+// cannot read is an error: ignoring it would leave the feature on.
+func applyFeatureEnv(c *Config) error {
+	for name := range Features {
+		key := "CECI_FEATURES_" + strings.ToUpper(name)
+		v := os.Getenv(key)
+		if v == "" {
+			continue
+		}
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("%s must be true or false", key)
+		}
+		if c.Features == nil {
+			c.Features = map[string]bool{}
+		}
+		c.Features[name] = on
+	}
+	return nil
+}
+
 func (c *Config) Validate() error {
+	for name := range c.Features {
+		if _, ok := Features[name]; !ok {
+			return fmt.Errorf("features: there is no feature %q; use %s", name, strings.Join(slices.Sorted(maps.Keys(Features)), ", "))
+		}
+	}
 	if c.ACME.HTTPListen != "" {
 		if _, _, err := net.SplitHostPort(c.ACME.HTTPListen); err != nil {
 			return fmt.Errorf("acme.http_listen must be host:port (for example :80): %v", err)
@@ -604,6 +648,13 @@ backup:
   dir: ""                       # default <data_dir>/backups; another disk or a synced folder is safer
   keep: 14                      # newest copies to keep (0 = all)
   # Backups are encrypted with the master key: keep a copy of master.key somewhere else too.
+
+features:                       # optional parts: all on unless turned off, here or in Settings -> Features
+  # passkeys: false             # one named here is fixed: the web app can no longer change it
+  # backup_downloads: false
+  # acme: false
+  # code_signing: false
+  # fleet: false
 
 license:
   # trust_bundle: /etc/ceci/vendor-keys.json   # vendor keys for license files; only used by builds without built-in keys

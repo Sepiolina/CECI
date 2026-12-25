@@ -18,7 +18,7 @@ import (
 // Explicit projects only (/v1/projects/{p}/...): no legacy alias.
 func (s *Server) fleetRoutes(r chi.Router) {
 	r.Get("/fleet-tokens", s.handleListFleetTokens)
-	r.Post("/fleet-tokens", s.handleCreateFleetToken)
+	r.With(s.ifFeature("fleet")).Post("/fleet-tokens", s.handleCreateFleetToken)
 	r.Post("/fleet-tokens/{id}/revoke", s.handleRevokeFleetToken)
 	r.Post("/hosts/revoke", s.handleRevokeHosts)
 	r.Delete("/hosts/{id}", s.handleDeleteHost)
@@ -143,6 +143,9 @@ func (s *Server) handleFleetEnroll(w http.ResponseWriter, r *http.Request, in fl
 			problem(w, 429, auth.ErrRateLimited.Error())
 			return
 		}
+	}
+	if !s.needFeature(w, r, "fleet") {
+		return
 	}
 	res, err := s.hosts.Enroll(r.Context(), s.ev(r, "", "", ""), in)
 	if err != nil {
