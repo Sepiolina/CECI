@@ -366,9 +366,20 @@ It tests, builds the plug-and-play `CECI-{windows,linux}-{amd64,arm64}.zip` with
 
 - `ceci_<version>_<os>_<arch>.tar.gz` (`.zip` on Windows) for Linux, macOS and Windows, amd64 and arm64,
   each with `ceci`, `cecipack`, the README and the deploy files;
-- `SHA256SUMS`;
+- `SHA256SUMS`, for the archives and the zips;
 - the image **`ghcr.io/sepiolina/ceci`** for linux/amd64 and linux/arm64, tagged `<version>`,
   `<major>.<minor>` and `latest` (pre-releases like `v1.3.0-rc1` only get their own tag).
+
+The workflow then signs the files and the image. To check that a download was built by this repository's
+release workflow and not changed since, use the [GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify CECI-linux-amd64.zip -R Sepiolina/CECI
+gh attestation verify oci://ghcr.io/sepiolina/ceci:1.2.0 -R Sepiolina/CECI
+```
+
+Releases up to `v0.1.0-rc1` are not signed. This signature is about where a file was built. It does not stop
+Windows from warning about an unknown publisher, which needs a paid code signing certificate.
 
 Try a release locally without publishing: `make snapshot` (needs GoReleaser; skips the image).
 The first published image is private on ghcr.io: make it public under the package's settings if you

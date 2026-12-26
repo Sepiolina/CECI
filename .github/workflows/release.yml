@@ -10,6 +10,8 @@ on:
 permissions:
   contents: write   # the GitHub release
   packages: write   # the image on ghcr.io
+  id-token: write      # proves to the signing service that this workflow runs
+  attestations: write  # stores the signatures with the repository
 
 jobs:
   release:
@@ -95,3 +97,17 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ github.token }}
+
+      # Signs what was published: a statement that this workflow built these
+      # exact files from this commit. There is no key to keep or lose: GitHub
+      # vouches for the workflow, and the signature is also written to
+      # Sigstore's public log. Check one with `gh attestation verify`.
+      - name: Sign the files
+        uses: actions/attest@v4
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - name: Sign the image
+        uses: actions/attest@v4
+        with:
+          subject-checksums: dist/digests.txt

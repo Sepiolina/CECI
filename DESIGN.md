@@ -786,7 +786,7 @@ Services under pm2 use CECI like this:
 
 **Windows service** (`ceci service`, `golang.org/x/sys/windows/svc`): `install` registers `ceci.exe serve --config <abs> --env-file <abs>` (automatic, delayed start, restart on failure 3× after 5 s) and updates an existing registration. Under the service manager `serve` changes to the config's folder (relative `data_dir` keeps working), redirects stdout/stderr to `ceci.log` (rotated at 10 MB) and reports *running* only after the ports are bound. `--env-file` loads `.env` without overriding variables that are already set. Default account is LocalSystem; `--account` picks another. The cecipack runner `service` adds `install-service.bat` (asks for elevation, installs, starts, shows the first-start password) and `remove-service.bat`.
 
-**Security checks** (`.github/workflows/security.yml`): `govulncheck` and `npm audit` on every pull request, on `main` and once a week. Actions, tools and base images are pinned to exact versions or digests.
+**Security checks** (`.github/workflows/security.yml`): `govulncheck` and `npm audit` on every pull request, on `main` and once a week. Actions, tools and base images are pinned to exact versions or digests. A release signs its files and its image with GitHub artifact attestations (keyless, in Sigstore's public log); `gh attestation verify` checks them.
 
 **CI** (`.github/workflows/ci.yml`): Ubuntu and Windows run web build, `go vet`, `go test`, `cecipack build --test` (live), and on Windows a real service install → start → `/readyz` → doctor → stop → remove. The `deploy` job installs a Linux release that the Windows runner made as a systemd service, signs in and updates it. `release.yml` publishes zips and `cecipack` binaries for `v*` tags.
 
@@ -845,7 +845,7 @@ deploy/  docs/  Makefile  .goreleaser.yaml
 | Audit | Signed daily anchors, `traceparent`, `ceci audit export` (§7) |
 | Web app | Live audit rows and renewals, a diff on edit conflicts (§11) |
 | CLI | `ceci kv`, `ceci config`, `ceci cert`, `ceci admin create-user`, profile file (§12) |
-| Distribution | cosign signature, `.deb`/`.rpm`, an installer that downloads releases, reload on SIGHUP (§14) |
+| Distribution | `.deb`/`.rpm`, an installer that downloads releases, reload on SIGHUP (§14) |
 | Guides | Backups with Litestream |
 
 ---

@@ -41,3 +41,7 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: web
         run: npm audit --audit-level=moderate
+
+      # Never runs: the log of this job shows which commit v4 stands for.
+      - uses: actions/attest@v4
+        if: ${{ false }}
