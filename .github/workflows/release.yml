@@ -103,11 +103,11 @@ jobs:
       # vouches for the workflow, and the signature is also written to
       # Sigstore's public log. Check one with `gh attestation verify`.
       - name: Sign the files
-        uses: actions/attest@v4
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
         with:
           subject-checksums: dist/SHA256SUMS
 
       - name: Sign the image
-        uses: actions/attest@v4
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
         with:
           subject-checksums: dist/digests.txt
