@@ -3,12 +3,15 @@ package server
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
+	"ceci/internal/audit"
 	"ceci/internal/auth"
 	"ceci/internal/config"
 	"ceci/internal/pki"
@@ -39,14 +42,31 @@ type principalInput struct {
 	ResetTOTP bool `json:"reset_totp"`
 }
 
-// canGrant prevents privilege escalation: only owners may grant the owner role.
-func canGrant(p *auth.Principal, bindings []auth.Binding) error {
-	for _, b := range bindings {
-		if b.Role == "owner" && !p.IsOwner() {
-			return errStatus(403, "only an owner can grant the owner role")
+// canGrant prevents privilege escalation: nobody gives a role on more than
+// they have themselves (through the token they use, if any).
+func canGrant(r *http.Request, q store.Querier, bindings []auth.Binding) error {
+	b, err := principal(r).Beyond(r.Context(), q, bindings)
+	switch {
+	case err != nil:
+		return err
+	case b == nil:
+		return nil
+	case b.Role == "owner":
+		return errStatus(403, "only an owner can grant the owner role")
+	}
+	return errStatus(403, "you cannot grant %s on %s: it is more than your own access", b.Role, b.Scope)
+}
+
+// newBindings returns those of next that are not in cur: a binding that
+// stays is not granted again.
+func newBindings(cur, next []auth.Binding) []auth.Binding {
+	var out []auth.Binding
+	for _, b := range next {
+		if !slices.Contains(cur, b) {
+			out = append(out, b)
 		}
 	}
-	return nil
+	return out
 }
 
 // ownerTarget refuses a non-owner who wants to change an owner, whether the
@@ -63,26 +83,47 @@ func ownerTarget(r *http.Request, q store.Querier, me *auth.Principal, id int64,
 	return nil
 }
 
-// mayGetCredentials refuses a non-owner who wants a token, a certificate or a
-// key that acts as an owner (named by id, or by service name): that would make
-// them one. It answers the request itself when it returns false.
+// mayGetCredentials refuses a caller who wants a token, a certificate or a key
+// that acts as somebody (named by id, or by service name) with more access than
+// they have: that would give it to them. It answers the request itself when it
+// returns false.
 func (s *Server) mayGetCredentials(w http.ResponseWriter, r *http.Request, id int64, service string) bool {
-	if principal(r).IsOwner() || id == 0 && service == "" {
+	if id == 0 && service == "" {
 		return true
 	}
-	owner, err := auth.HoldsOwner(r.Context(), s.st.R, id, service)
+	bindings, err := auth.BindingsOf(r.Context(), s.st.R, id, service)
 	if err != nil {
 		s.fail(w, r, err)
 		return false
 	}
-	if !owner {
+	return s.mayActWith(w, r, id, service, bindings)
+}
+
+// mayActWith is mayGetCredentials for credentials that carry bindings.
+func (s *Server) mayActWith(w http.ResponseWriter, r *http.Request, id int64, service string, bindings []auth.Binding) bool {
+	b, err := principal(r).Beyond(r.Context(), s.st.R, bindings)
+	if err != nil {
+		s.fail(w, r, err)
+		return false
+	}
+	if b == nil {
 		return true
 	}
 	resource := "principal/" + service
 	if service == "" {
 		resource = "principal/" + strconv.FormatInt(id, 10)
 	}
-	return s.ownerOnly(w, r, resource, "only an owner can get credentials that act as an owner")
+	action, reason, msg := "authz.credentials", fmt.Sprintf("it has %s on %s, more than the caller", b.Role, b.Scope),
+		fmt.Sprintf("you cannot get credentials with more access than your own: this one has %s on %s", b.Role, b.Scope)
+	if b.Role == "owner" {
+		action, reason, msg = "authz.owner", "owner only", "only an owner can get credentials that act as an owner"
+	}
+	s.metrics.deny("permission")
+	e := s.ev(r, action, resource, "")
+	e.Outcome, e.Reason = audit.OutcomeDeny, reason
+	s.audit.Log(r.Context(), e)
+	problem(w, 403, msg)
+	return false
 }
 
 func (s *Server) handleCreatePrincipal(w http.ResponseWriter, r *http.Request) {
@@ -109,7 +150,7 @@ func (s *Server) handleCreatePrincipal(w http.ResponseWriter, r *http.Request) {
 	if in.Bindings != nil {
 		bindings = *in.Bindings
 	}
-	if err := canGrant(principal(r), bindings); err != nil {
+	if err := canGrant(r, s.st.R, bindings); err != nil {
 		s.fail(w, r, err)
 		return
 	}
@@ -195,7 +236,7 @@ func (s *Server) handleUpdatePrincipal(w http.ResponseWriter, r *http.Request) {
 			changes["disabled"] = *in.Disabled
 		}
 		if in.Bindings != nil {
-			if err := canGrant(me, *in.Bindings); err != nil {
+			if err := canGrant(r, tx, newBindings(cur.Bindings, *in.Bindings)); err != nil {
 				return err
 			}
 			if err := auth.SetBindings(r.Context(), tx, id, *in.Bindings); err != nil {
@@ -206,6 +247,12 @@ func (s *Server) handleUpdatePrincipal(w http.ResponseWriter, r *http.Request) {
 		if in.Password != "" {
 			if cur.Kind != "user" {
 				return errStatus(400, "services do not have passwords")
+			}
+			// Whoever sets the password can sign in as them.
+			if b, err := me.Beyond(r.Context(), tx, append(slices.Clone(cur.Bindings), cur.GroupBindings...)); err != nil {
+				return err
+			} else if b != nil {
+				return errStatus(403, "you cannot set the password of someone with more access than your own (%s on %s)", b.Role, b.Scope)
 			}
 			if err := auth.SetPassword(r.Context(), tx, id, cur.Name, in.Password); err != nil {
 				return errStatus(400, "%s", err.Error())

@@ -2,6 +2,7 @@
 package auth
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -228,6 +229,57 @@ func (p *Principal) IsOwner() bool {
 		}
 	}
 	return false
+}
+
+// Covers reports whether p holds every one of perms everywhere scope reaches,
+// within its token scopes: only then may p give them to somebody else. One
+// binding (and one token scope) must cover the whole scope for each perm.
+func (p *Principal) Covers(perms []Perm, scope string) bool {
+	if p == nil {
+		return false
+	}
+	for _, perm := range perms {
+		held := slices.ContainsFunc(p.Bindings, func(b Binding) bool {
+			return slices.Contains(p.RolePerms(b.Role), perm) && globCovers(b.Scope, scope)
+		})
+		allowed := len(p.TokenScopes) == 0 || slices.ContainsFunc(p.TokenScopes, func(s Scope) bool {
+			return s.Perm == perm && globCovers(s.Glob, scope)
+		})
+		if !held || !allowed {
+			return false
+		}
+	}
+	return true
+}
+
+// globCovers reports whether outer matches every path that inner matches.
+// When it cannot tell, it says no.
+func globCovers(outer, inner string) bool {
+	split := func(g string) []string {
+		if g == "*" || g == "**" { // alone, both mean everything (see Match)
+			return []string{"**"}
+		}
+		return strings.Split(g, "/")
+	}
+	o, in := split(outer), split(inner)
+	// covers[j]: the part of outer looked at so far covers in[:j].
+	covers := make([]bool, len(in)+1)
+	covers[0] = true
+	for _, seg := range o {
+		next := make([]bool, len(in)+1)
+		if seg == "**" {
+			next[0] = covers[0]
+		}
+		for j, x := range in {
+			if seg == "**" {
+				next[j+1] = covers[j+1] || next[j]
+			} else {
+				next[j+1] = covers[j] && x != "**" && (seg == "*" || seg == x)
+			}
+		}
+		covers = next
+	}
+	return covers[len(in)]
 }
 
 // ScopesAllow reports whether the token scopes (if any) permit perm on

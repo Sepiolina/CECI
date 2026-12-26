@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -90,6 +91,25 @@ func TestMasterKeySpec(t *testing.T) {
 		cfg.MasterKey = spec
 		if err := cfg.Validate(); (err == nil) != ok {
 			t.Errorf("%q: %v", spec, err)
+		}
+	}
+}
+
+func TestLoadRefusesUnknownKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ceci.yaml")
+	for text, want := range map[string]string{
+		"":                               "",
+		"# only a comment\n":             "",
+		"listen: 127.0.0.1:9000\n":       "",
+		"trusted_proxy: [10.0.0.1/32]\n": "trusted_proxy",
+		"auth:\n  totpp: required\n":     "totpp",
+	} {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := Load(path)
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%q: %v", text, err)
 		}
 	}
 }

@@ -1,9 +1,10 @@
 # Used by GoReleaser (dockers_v2): packs the already-built binary for each
 # platform. To build from source instead, use deploy/Dockerfile.
-FROM busybox:1.37 AS dirs
+# Only makes the empty /data folder. Images are pinned as in deploy/Dockerfile.
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS dirs
 RUN mkdir -p /data
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 ARG TARGETPLATFORM
 COPY $TARGETPLATFORM/ceci /ceci
 COPY --from=dirs --chown=nonroot:nonroot /data /data

@@ -408,7 +408,9 @@ func (s *Server) clientIP(r *http.Request, secure *bool) string {
 	if r.Header.Get("X-Forwarded-Proto") == "https" {
 		*secure = true
 	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+	// Some proxies add a line of their own below the one the client sent: all
+	// lines are one list, and the last entries are the ones a proxy wrote.
+	if xff := strings.Join(r.Header.Values("X-Forwarded-For"), ","); xff != "" {
 		// Walk right to left, skipping trusted proxies.
 		parts := strings.Split(xff, ",")
 		for i := len(parts) - 1; i >= 0; i-- {

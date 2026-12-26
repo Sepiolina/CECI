@@ -54,6 +54,9 @@ archives:
 checksum:
   name_template: SHA256SUMS
   algorithm: sha256
+  # The release workflow signs every file listed here, so list the zips too.
+  extra_files:
+    - glob: ./out/CECI-*.zip
 
 dockers_v2:
   - id: ceci
@@ -84,6 +87,7 @@ release:
   extra_files:
     - glob: ./out/CECI-*.zip
   footer: |
+    **Check a download:** `gh attestation verify <file> -R Sepiolina/CECI` shows that this repository's release workflow built it.
     **Plug and play:** download `CECI-<os>-<arch>.zip`, unzip, run `start` (or install the service). See START-HERE.txt inside.
     **Docker:** `docker run -d -p 8080:8080 -p 8443:8443 -v ceci-data:/data ghcr.io/sepiolina/ceci:{{ .Version }}`
 

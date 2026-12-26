@@ -119,7 +119,7 @@
               <Icon name={e.actor_kind === 'service' ? 'bot' : e.actor_kind === 'system' ? 'cog' : 'user'} size={13} />
               {e.actor_name || '—'} <span class="faint small">{e.auth_method}</span>
             </td>
-            <td class="nowrap"><code>{e.action}</code>{#if e.count > 1} <span class="badge info" title="sampled reads">×{e.count}</span>{/if}{#if e.class === 'read'} <span class="badge">read</span>{/if}</td>
+            <td class="nowrap"><code>{e.action}</code>{#if e.count > 1} <span class="badge info" title={e.outcome === 'deny' ? 'repeated refusals' : 'sampled reads'}>×{e.count}</span>{/if}{#if e.class === 'read'} <span class="badge">read</span>{/if}</td>
             <td class="mono small ellipsis" style="max-width:320px">{e.resource}</td>
             <td>{#if e.env}<EnvTag name={e.env} />{/if}</td>
             <td><span class="badge {outcomeClass(e.outcome)}">{e.outcome}</span></td>

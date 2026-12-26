@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -51,6 +52,18 @@ func (s *Server) handleCreateFleetToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !s.requireLicense(w, r, "feature:fleet") {
+		return
+	}
+	// Hosts act as the service, so the caller needs its access in the project.
+	// Its bindings elsewhere (features, trust) are checked by CreateToken.
+	bindings, err := auth.BindingsOf(r.Context(), s.st.R, 0, in.Service)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	base := projectResource(pj)
+	bindings = slices.DeleteFunc(bindings, func(b auth.Binding) bool { return b.Scope != base && !strings.HasPrefix(b.Scope, base+"/") })
+	if !s.mayActWith(w, r, 0, in.Service, bindings) {
 		return
 	}
 	tok, t, err := s.hosts.CreateToken(r.Context(), s.ev(r, "", "", ""), pj, in)

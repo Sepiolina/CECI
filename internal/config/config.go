@@ -2,8 +2,10 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/netip"
@@ -333,7 +335,11 @@ func Load(path string) (*Config, string, error) {
 		if err != nil {
 			return nil, "", err
 		}
-		if err := yaml.Unmarshal(b, cfg); err != nil {
+		// A mistyped key is an error: ignored, it would silently leave a
+		// security setting off. An empty file is fine.
+		dec := yaml.NewDecoder(bytes.NewReader(b))
+		dec.KnownFields(true)
+		if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 			return nil, "", fmt.Errorf("parse %s: %w", path, err)
 		}
 	}

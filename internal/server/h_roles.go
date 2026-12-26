@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -206,6 +207,9 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
+		if err := s.mayWidenRole(r, tx, name, cur.Perms, next.Perms); err != nil {
+			return err
+		}
 		next.UpdatedBy, next.UpdatedAt = principal(r).Name, store.Now()
 		if err := auth.UpdateRole(r.Context(), tx, next); err != nil {
 			return err
@@ -229,6 +233,36 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, roleView{CustomRole: *out})
+}
+
+// mayWidenRole refuses to add perms to a role that somebody holds where the
+// caller does not have them: it would grant them, like a new binding.
+func (s *Server) mayWidenRole(r *http.Request, tx *store.Tx, role string, cur, next []auth.Perm) error {
+	added := slices.DeleteFunc(slices.Clone(next), func(p auth.Perm) bool { return slices.Contains(cur, p) })
+	if len(added) == 0 {
+		return nil
+	}
+	bound, err := auth.BindingsOfRole(r.Context(), tx, role)
+	if err != nil {
+		return err
+	}
+	scopes := []string{}
+	for _, b := range bound {
+		scopes = append(scopes, b.Scope)
+	}
+	for _, list := range s.cfg.Auth.OIDC.GroupBindings {
+		for _, b := range list {
+			if b.Role == role {
+				scopes = append(scopes, auth.NormalizeScope(cmp.Or(b.Scope, "*")))
+			}
+		}
+	}
+	for _, scope := range scopes {
+		if !principal(r).Covers(added, scope) {
+			return errStatus(403, "you cannot add these perms to %s: it is bound on %s, where you do not have them yourself", role, scope)
+		}
+	}
+	return nil
 }
 
 // refuseFleetAdmin keeps fleet services contained (RFC-005 section 9.6): a

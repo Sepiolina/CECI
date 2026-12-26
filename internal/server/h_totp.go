@@ -123,25 +123,32 @@ func (s *Server) checkPassword(ctx context.Context, p *auth.Principal, pw string
 // when it is wrong. Wrong ones count like failed sign-ins, so a stolen session
 // cannot be used to guess it.
 func (s *Server) confirmPassword(w http.ResponseWriter, r *http.Request, p *auth.Principal, password string) bool {
-	ip := info(r).IP
-	if !s.auth.LoginAllowed(p.Name, ip) {
-		problem(w, 429, auth.ErrRateLimited.Error())
+	g := s.newGuess(w, r, p)
+	if g == nil {
 		return false
 	}
 	if !s.checkPassword(r.Context(), p, password) {
-		s.auth.LoginFailed(p.Name, ip)
 		problem(w, 403, "wrong password")
 		return false
 	}
+	g.Good()
 	return true
 }
 
-// countWrongCode counts err like a failed sign-in when it was a wrong code.
-func (s *Server) countWrongCode(r *http.Request, p *auth.Principal, err error) {
-	var he *httpError
-	if errors.As(err, &he) && he.status == 403 {
-		s.auth.LoginFailed(p.Name, info(r).IP)
+// newGuess starts a try at p's password or code. It answers the request
+// itself and returns nil when there were too many.
+func (s *Server) newGuess(w http.ResponseWriter, r *http.Request, p *auth.Principal) *auth.Guess {
+	g := s.auth.NewGuess(r.Context(), p.Name, info(r).IP)
+	if g == nil {
+		problem(w, 429, auth.ErrRateLimited.Error())
 	}
+	return g
+}
+
+// wrongCode reports whether err says that the code was wrong.
+func wrongCode(err error) bool {
+	var he *httpError
+	return errors.As(err, &he) && he.status == 403
 }
 
 func (s *Server) handleTOTPStatus(w http.ResponseWriter, r *http.Request) {
@@ -265,6 +272,10 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 	if !s.confirmPassword(w, r, p, in.Password) {
 		return
 	}
+	g := s.newGuess(w, r, p)
+	if g == nil {
+		return
+	}
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
 		t, err := s.loadTOTP(r.Context(), tx, p.ID)
 		if err != nil {
@@ -281,8 +292,10 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		}
 		return s.audit.LogTx(r.Context(), tx, s.ev(r, "auth.totp.disable", "principal/"+p.Name, ""))
 	})
+	if !wrongCode(err) {
+		g.Good()
+	}
 	if err != nil {
-		s.countWrongCode(r, p, err)
 		s.fail(w, r, err)
 		return
 	}
@@ -302,8 +315,8 @@ func (s *Server) handleTOTPRecovery(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if !s.auth.LoginAllowed(p.Name, info(r).IP) {
-		problem(w, 429, auth.ErrRateLimited.Error())
+	g := s.newGuess(w, r, p)
+	if g == nil {
 		return
 	}
 	var codes []string
@@ -330,8 +343,10 @@ func (s *Server) handleTOTPRecovery(w http.ResponseWriter, r *http.Request) {
 		}
 		return s.audit.LogTx(r.Context(), tx, s.ev(r, "auth.totp.recovery_codes", "principal/"+p.Name, ""))
 	})
+	if !wrongCode(err) {
+		g.Good()
+	}
 	if err != nil {
-		s.countWrongCode(r, p, err)
 		s.fail(w, r, err)
 		return
 	}
@@ -350,13 +365,12 @@ func (s *Server) loginSecondStep(w http.ResponseWriter, r *http.Request, p *auth
 	if t == nil || !t.enabled {
 		return true, s.cfg.Auth.TOTP == "required"
 	}
-	ip := info(r).IP
 	if strings.TrimSpace(code) == "" {
 		totpProblem(w, "enter the code from your authenticator app")
 		return false, false
 	}
-	if !s.auth.LoginAllowed(p.Name, ip) {
-		problem(w, 429, auth.ErrRateLimited.Error())
+	g := s.newGuess(w, r, p)
+	if g == nil {
 		return false, false
 	}
 	var how string
@@ -368,7 +382,6 @@ func (s *Server) loginSecondStep(w http.ResponseWriter, r *http.Request, p *auth
 		return nil
 	})
 	if err != nil {
-		s.auth.LoginFailed(p.Name, ip)
 		s.metrics.deny("login")
 		e := s.ev(r, "auth.login", "principal/"+p.Name, "")
 		e.ActorName, e.AuthMethod, e.Outcome, e.Reason = p.Name, "password+totp", audit.OutcomeDeny, "wrong two-factor code"
@@ -376,6 +389,7 @@ func (s *Server) loginSecondStep(w http.ResponseWriter, r *http.Request, p *auth
 		totpProblem(w, "wrong code: use the newest code from your app, or a recovery code")
 		return false, false
 	}
+	g.Good()
 	if how == "recovery" {
 		e := s.ev(r, "auth.totp.recovery_used", "principal/"+p.Name, "")
 		e.ActorID, e.ActorName = p.ID, p.Name

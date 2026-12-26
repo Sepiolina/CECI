@@ -135,8 +135,15 @@ func (s *Server) fourEyes(w http.ResponseWriter, r *http.Request, action string)
 	}
 	pj, envName, name := project(r), chi.URLParam(r, "env"), chi.URLParam(r, "name")
 	env, err := getEnv(r.Context(), s.st.R, pj, envName)
-	if err != nil || !env.FourEyes {
+	var he *httpError
+	if errors.As(err, &he) && he.status == 404 {
 		return false // a missing environment is reported by the handler
+	} else if err != nil {
+		s.fail(w, r, err)
+		return true
+	}
+	if !env.FourEyes {
+		return false
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 	if err != nil {
@@ -163,7 +170,6 @@ func (s *Server) fourEyes(w http.ResponseWriter, r *http.Request, action string)
 		return true
 	}
 	cur, err := getConfig(r.Context(), s.st.R, pj, envName, name)
-	var he *httpError
 	if errors.As(err, &he) && he.status == 404 {
 		cur, err = nil, nil
 	}
@@ -292,7 +298,8 @@ func (s *Server) loadChange(w http.ResponseWriter, r *http.Request) (*ChangeRequ
 		s.fail(w, r, err)
 		return nil, false
 	}
-	return c, true
+	// The request shows and changes the environment's data.
+	return c, s.fromAllowed(w, r, c.Project, c.Env)
 }
 
 // handleListChanges lists the project's change requests the caller can see.
@@ -309,6 +316,11 @@ func (s *Server) handleListChanges(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
+	pols, err := s.netPolicies(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	me := principal(r)
 	out := []map[string]any{}
 	for rows.Next() {
@@ -317,7 +329,7 @@ func (s *Server) handleListChanges(w http.ResponseWriter, r *http.Request) {
 			s.fail(w, r, err)
 			return
 		}
-		if !me.Can(auth.PermRead, configResource(c.Project, c.Env, c.Config)) {
+		if !me.Can(auth.PermRead, configResource(c.Project, c.Env, c.Config)) || !envReachable(r, pols, c.Project, c.Env) {
 			continue
 		}
 		out = append(out, map[string]any{"change_request": c, "can_decide": s.canDecide(me, c) == ""})
@@ -434,13 +446,6 @@ func (s *Server) handleApproveChange(w http.ResponseWriter, r *http.Request) {
 		s.audit.Log(r.Context(), e)
 		problem(w, 403, "cannot approve: "+why)
 		return
-	}
-	// The approver must be somewhere the environment may be used from.
-	if env, err := getEnv(r.Context(), s.st.R, c.Project, c.Env); err == nil {
-		if why := env.NetworkPolicy.check(r); why != "" {
-			problem(w, 403, "cannot approve from here: "+why)
-			return
-		}
 	}
 	fail := func(why string) {
 		_ = s.decide(w, r, c, "failed", why, nil)

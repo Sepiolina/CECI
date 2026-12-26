@@ -136,7 +136,7 @@ users, services and the audit log are shared by all projects.
 - **Templates and references**: `${kv:<collection>/<key>}` (same project and environment), opt-in per file and resolved at fetch time with the reader's permissions (RFC-005 section 10.1, M5). Cross-environment and `${cert:…}` references remain later work.
 - **Output formats**: `GET .../config/api.env?format=dotenv|json|yaml|export` so the same data can feed `source <(curl …)` or a JSON loader.
 - **Protected environments** (prod): edits need a `reason` field and can optionally require a second approver (four-eyes). Both are recorded in the audit log.
-- **Four-eyes** ✅ (`environments.four_eyes`): config put, delete and rollback are stored as a `change_requests` row (the original request, envelope-encrypted; a key-name summary in clear) and answered with 202. Approval needs a different person (`kind = user`) with write on the config, from an address the environment allows. The request is then replayed through the normal handler as its author (so permissions and validation run again), with `base_version` forced to the version it was made on; if the config moved on, the request is marked `failed`. The applied change's audit event carries `approved_by`. Enabling needs two people who can write; disabling needs a reason. Requests expire after 7 days. KV writes are not held.
+- **Four-eyes** ✅ (`environments.four_eyes`): config put, delete and rollback are stored as a `change_requests` row (the original request, envelope-encrypted; a key-name summary in clear) and answered with 202. Approval needs a different person (`kind = user`) with write on the config, from an address the environment allows (seeing or rejecting a request needs that too). The request is then replayed through the normal handler as its author (so permissions and validation run again), with `base_version` forced to the version it was made on; if the config moved on, the request is marked `failed`. The applied change's audit event carries `approved_by`. Enabling needs two people who can write; disabling needs a reason. Requests expire after 7 days. KV writes are not held.
 
 ### 5.2 IP choose / lock per environment
 
@@ -153,7 +153,7 @@ ui_allow_cidrs: [192.168.1.0/24]              # not built: who may open prod in 
 
 - **Lock**: the request is rejected (403, audited as `ip_denied`) if the client IP is not allowed for the target environment.
 - **Auto-map**: `GET /v1/config/api.env` (no env in the path) resolves the environment from the caller IP. A service then needs no `ENV=prod` variable; where it runs decides its environment. An explicit env in the path always wins and is still checked against `allow_cidrs`.
-- **Real client IP**: `X-Forwarded-For` / `X-Real-IP` are honoured **only** from `trusted_proxies` CIDRs in CECI's own config. Otherwise the socket peer address is used.
+- **Real client IP**: `X-Forwarded-For` / `X-Real-IP` are honoured **only** from `trusted_proxies` CIDRs in CECI's own config. All `X-Forwarded-For` lines count as one list, read from the end, so it does not matter whether a proxy extends the client's line or adds its own. Otherwise the socket peer address is used.
 - **Global listener control**: `listen: 127.0.0.1:8443` vs `0.0.0.0:8443`, plus a separate optional admin listener bound to a management interface *(not built)*.
 - Optional **CEL rule** for advanced cases *(not built)*: `ip in cidr("10.0.0.0/8") && principal.kind == "service"`.
 - An IP is a weak identity. The UI shows a hint suggesting `require_mtls` together with any IP lock on prod.
@@ -276,7 +276,7 @@ Built-in roles, plus custom roles (M5, RFC-005 10.2):
 | Role | Permissions |
 |---|---|
 | `owner` | everything, including CA and auth settings. An owner's token with scopes does owner-only actions only where its scopes give `admin` |
-| `admin` | manage envs, collections, certs, principals; not the root CA, and no tokens, certificates or keys that act as an owner |
+| `admin` | manage envs, collections, certs, principals; not the root CA, and only as far as their own access (see below) |
 | `editor` | read/write configs and KV |
 | `viewer` | read; secrets stay masked |
 | `service` | read configs; KV per binding; fetch own certs |
@@ -284,6 +284,8 @@ Built-in roles, plus custom roles (M5, RFC-005 10.2):
 | `signer` | code signing only (`sign` on `proj/<p>/signing`): signer certificates, digest signatures, artifact receipts, and approving or rejecting others' four-eyes requests (users only); no revoke or policy (M5, RFC-005 7) |
 
 **Custom roles** are named sets of the seven perms (`read reveal write admin audit use sign`), managed in Settings → Services & tokens → Roles or `/v1/roles` by admins of `principals`. Built-in names cannot be reused or changed. A role that grants `admin` or `sign` can only be created, changed or deleted by an owner. A role that is still bound cannot be deleted. Changes apply from the next request.
+
+**Nobody gives more than they have.** Granting a role, adding perms to a role in use, setting someone's password, and getting a token, certificate, download link or enrollment token that acts as a principal all need the caller to hold every perm involved on the whole scope, within the scopes of the token they use. Only an owner grants `owner`. So an admin of `cert/**` can issue client certificates only for services with no access beyond `cert/**`, and an admin of `principals` needs access to a project to give others access to it. A fleet token needs the service's access inside the project.
 
 A **RoleBinding** is `(principal|group, role, scope)` where scope is a resource-path glob: `*`, `env/test/**`, `env/prod/kv/sessions`.
 
@@ -345,6 +347,7 @@ Available CEL variables: `principal{id, kind, groups, role, attrs}`, `row{key, o
   | Writes (create/update/delete), auth events, denials, settings changes, cert issue/revoke/download, secret reveals in the UI | **always** logged, one row each |
   | Service reads (config fetch, KV get/list, cert bundle fetch) | **sampled**: the first read per *(principal, resource)* in each window (default 10 min) is logged, with a `count` of the reads that followed it. You still see who read what and roughly how often, without one row per request. |
   | Denied reads | always logged (these matter) |
+  | Refusals of callers who are not signed in (wrong password or token, metrics) | the first 20 per action and address (IPv6: per /64) in 10 minutes, then one row with a `count` of the rest. From 200 addresses on, new ones are counted together. |
   The sampling window and mode can be changed globally or per collection/config: `reads: sampled \| all \| none`.
 - **Two hash chains**, one per class (`event` and `read`), so each class can be pruned on its own retention
   without breaking the other chain.
@@ -469,7 +472,7 @@ GET    /healthz  /readyz  /metrics
 - **Encrypted**: config versions marked secret (default: all config content), KV values in `encrypted` collections, private keys (CA and leaf), OIDC client secret, webhook secrets.
 - **Not encrypted** (needed for queries): KV keys, labels, expiry, cert metadata.
 - **Changing the master key** ✅: `ceci kek rotate`, with CECI stopped, makes a new key and re-wraps every DEK in one transaction; the records themselves are untouched. It needs the database to itself (a running CECI makes it refuse), refuses if any record does not open or if it finds encrypted data it does not know, and reads every DEK back with the new key before it commits. It then compacts the file, so no DEK wrapped by the old key stays in free pages or the WAL, and adds a `system.master_key.rotate` audit event. A `file:` key is replaced where it is, and the old one is kept as `master.key.old-<id>`; `env:`, `cred:` and `dpapi:` keys need `--out FILE`, and the operator then switches (or seals) the new key. The new key is on disk before the database needs it and the key file is replaced last, so an interrupted run is finished by running the command again. Backups made before the change stay under the old key: `ceci restore --backup-key SPEC` opens one with it and moves the copy to the current key. A new key does not undo a leak: whoever has the old key and an old copy of the database can still read that copy.
-- **Hardening**: TLS 1.2+ (1.3 preferred), HSTS, CSRF tokens on UI forms, `SameSite=Strict` cookies, strict CSP (no inline scripts), a limit on failed sign-ins, wrong passwords or codes in the account settings, and fleet enrollments (10 in 15 minutes), and on passkey sign-ins started per address. General per-IP and per-principal rate limits are *not built*.
+- **Hardening**: TLS 1.2+ (1.3 preferred), HSTS, CSRF tokens on UI forms, `SameSite=Strict` cookies, strict CSP (no inline scripts), a limit on failed sign-ins, wrong passwords or codes in the account settings, and fleet enrollments (10 in 15 minutes), and on passkey sign-ins started per address. A try counts from the moment it starts, so parallel tries do not get around the limit, and only as many passwords as there are CPU cores (at least 2) are checked at once. The limit per user does not apply to addresses that user signed in from before (30 days, or an open session), so guessing from elsewhere does not lock them out there. Stored security settings that cannot be read (network policy, row-level policy, token scopes) refuse access, and an unknown key in `ceci.yaml` is an error. General per-IP and per-principal rate limits are *not built*.
 - **Backups** ✅: `VACUUM INTO` a `.partial` file, `PRAGMA integrity_check` plus a master-key-check row, then rename; on `backup.schedule` (cron) into `backup.dir`, keeping `backup.keep`. The result is stored in `settings` (`backup.last`) and shown in Settings → Backups, `/v1/stats`, `/metrics` and `ceci doctor` (stale = no good copy for twice the schedule's gap). `ceci restore` refuses while CECI listens, verifies the file and that the current master key opens it, keeps the current database, then swaps. `POST /v1/backups/{name}/download` (owners only, audited as `system.backup.download`) sends a copy encrypted with a password from the request body (age format, scrypt), which `ceci restore` asks for. The password is not stored. `PUT /v1/backups/password` (owners only, `system.backup.password`) turns on a password for the copies in `backup.dir`: an age post-quantum hybrid key that `POST /v1/backups/password` generates. Only its public half is kept (`settings`, `backup.password`), so scheduled backups can be encrypted unattended and the server cannot open them. The unencrypted copy is made beside the database, never in `backup.dir`. Backups stay encrypted with the same KEK, so **back up the KEK separately**.
 
 ### 9.1 Post-quantum baseline
@@ -783,6 +786,8 @@ Services under pm2 use CECI like this:
 
 **Windows service** (`ceci service`, `golang.org/x/sys/windows/svc`): `install` registers `ceci.exe serve --config <abs> --env-file <abs>` (automatic, delayed start, restart on failure 3× after 5 s) and updates an existing registration. Under the service manager `serve` changes to the config's folder (relative `data_dir` keeps working), redirects stdout/stderr to `ceci.log` (rotated at 10 MB) and reports *running* only after the ports are bound. `--env-file` loads `.env` without overriding variables that are already set. Default account is LocalSystem; `--account` picks another. The cecipack runner `service` adds `install-service.bat` (asks for elevation, installs, starts, shows the first-start password) and `remove-service.bat`.
 
+**Security checks** (`.github/workflows/security.yml`): `govulncheck` and `npm audit` on every pull request, on `main` and once a week. Actions, tools and base images are pinned to exact versions or digests. A release signs its files and its image with GitHub artifact attestations (keyless, in Sigstore's public log); `gh attestation verify` checks them.
+
 **CI** (`.github/workflows/ci.yml`): Ubuntu and Windows run web build, `go vet`, `go test`, `cecipack build --test` (live), and on Windows a real service install → start → `/readyz` → doctor → stop → remove. The `deploy` job installs a Linux release that the Windows runner made as a systemd service, signs in and updates it. `release.yml` publishes zips and `cecipack` binaries for `v*` tags.
 
 **Graceful lifecycle**: SIGTERM → stop accepting → drain (10 s) → WAL checkpoint → exit. Reloading settings on SIGHUP is *not built*.
@@ -840,7 +845,7 @@ deploy/  docs/  Makefile  .goreleaser.yaml
 | Audit | Signed daily anchors, `traceparent`, `ceci audit export` (§7) |
 | Web app | Live audit rows and renewals, a diff on edit conflicts (§11) |
 | CLI | `ceci kv`, `ceci config`, `ceci cert`, `ceci admin create-user`, profile file (§12) |
-| Distribution | cosign signature, `.deb`/`.rpm`, an installer that downloads releases, reload on SIGHUP (§14) |
+| Distribution | `.deb`/`.rpm`, an installer that downloads releases, reload on SIGHUP (§14) |
 | Guides | Backups with Litestream |
 
 ---
