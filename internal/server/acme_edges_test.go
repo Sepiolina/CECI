@@ -159,7 +159,8 @@ func TestACMEConvert(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the binding was not updated")
+			_, _, b := c.do("GET", "/v1/certs/shop/bindings", nil, nil)
+			t.Fatalf("the binding was not updated: %s", b)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

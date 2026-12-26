@@ -409,7 +409,7 @@ func writeFiles(bc BindingConfig, files []outFile, force bool) (bool, error) {
 		}
 	}
 	for i, p := range todo {
-		if err := os.Rename(p.tmp, p.dst); err != nil {
+		if err := replaceFile(p.tmp, p.dst); err != nil {
 			for _, q := range todo[i:] {
 				os.Remove(q.tmp)
 			}
@@ -417,6 +417,17 @@ func writeFiles(bc BindingConfig, files []outFile, force bool) (bool, error) {
 		}
 	}
 	return len(todo) > 0, nil
+}
+
+// replaceFile renames tmp over dst. Windows refuses that while a program has
+// dst open, for example to read its certificate, so it is tried for a while.
+func replaceFile(tmp, dst string) error {
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(25 * time.Millisecond) {
+		err := os.Rename(tmp, dst)
+		if err == nil || runtime.GOOS != "windows" || time.Now().After(deadline) {
+			return err
+		}
+	}
 }
 
 // writeTemp fills and closes tmp. Any error, a full disk for example, must stop
