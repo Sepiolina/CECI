@@ -4,7 +4,7 @@
   import { createEditor, createMerge, type EditorHandle } from '../lib/cm';
   import { link, navigate, query } from '../lib/router.svelte';
   import { ask, can, envByName, loadEnvs, reasonFor, toast, toastError, ui } from '../lib/state.svelte';
-  import { ago, bytes, copy, download, formats, shortcut, stamp } from '../lib/util';
+  import { ago, bytes, copy, download, formats, keyLabel, shortcut, stamp } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
   import Switch from '../lib/components/Switch.svelte';
   import EnvTag from '../lib/components/EnvTag.svelte';
@@ -308,9 +308,9 @@
       {/if}
       {#if writable && diffVersion === null && preview === null}
         <div class="savebar">
-          <input class="input grow" placeholder="Describe the change (optional)" bind:value={message}
+          <input class="input grow" placeholder="Describe the change (optional)" aria-label="Describe the change" bind:value={message}
             onkeydown={(e) => e.key === 'Enter' && save()} />
-          <span class="faint small nowrap"><kbd>⌘S</kbd></span>
+          <span class="faint small nowrap"><kbd>{keyLabel('S')}</kbd></span>
           <button class="btn primary" onclick={save} disabled={saving || (!dirty && !isNew)}>
             {saving ? 'Saving…' : isNew ? 'Create' : 'Save'}
           </button>

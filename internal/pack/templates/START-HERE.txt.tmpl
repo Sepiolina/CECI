@@ -57,4 +57,6 @@ Good to know
 - Other computers reach CECI on port {{.Port}}{{if .MTLSURL}} (and {{.MTLSPort}} for apps){{end}}: allow these ports in the firewall.
 {{- end}}
 - Settings are in ceci.yaml; quick overrides go in .env.
+- Updating: a new version unpacked over this folder keeps your data but replaces ceci.yaml and
+  .env. Copy them first if you changed them.
 - Check that the files arrived intact: SHA256SUMS lists every file.

@@ -272,8 +272,12 @@ func (l *Logger) anchor(ctx context.Context, q store.Querier, class string) (str
 
 // Log appends an event in its own transaction. Errors are logged, not returned,
 // because the caller's action has already happened.
+//
+// It is written even when ctx is cancelled: a caller who hangs up right after
+// a refused request must not get out of the log that way.
 func (l *Logger) Log(ctx context.Context, e Event) {
-	err := l.st.Tx(context.WithoutCancel(ctx), func(tx *store.Tx) error { return l.LogTx(ctx, tx, e) })
+	ctx = context.WithoutCancel(ctx)
+	err := l.st.Tx(ctx, func(tx *store.Tx) error { return l.LogTx(ctx, tx, e) })
 	if err != nil {
 		l.log.Error("audit write failed", "err", err, "action", e.Action)
 	}
@@ -508,7 +512,11 @@ func (l *Logger) verifyClass(ctx context.Context, class string) (ChainResult, er
 	return cr, rows.Err()
 }
 
-// Query filters for listing.
+// likeEscape makes %, _ and \ in a LIKE pattern mean themselves.
+var likeEscape = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// Query filters for listing. Events are stored with Env "project/env"; an Env
+// without a project matches that environment in every project.
 type Query struct {
 	Class, Action, Resource, Env, Outcome, RequestID, Actor string
 	Since, Until                                            int64
@@ -524,13 +532,16 @@ func (l *Logger) List(ctx context.Context, q Query) ([]Event, error) {
 		add("class = ?", q.Class)
 	}
 	if q.Action != "" {
-		add("action LIKE ?", q.Action+"%")
+		add(`action LIKE ? ESCAPE '\'`, likeEscape.Replace(q.Action)+"%")
 	}
 	if q.Resource != "" {
-		add("resource LIKE ?", q.Resource+"%")
+		add(`resource LIKE ? ESCAPE '\'`, likeEscape.Replace(q.Resource)+"%")
 	}
-	if q.Env != "" {
+	if strings.Contains(q.Env, "/") {
 		add("env = ?", q.Env)
+	} else if q.Env != "" { // the environment of this name in any project
+		where = append(where, `(env = ? OR env LIKE ? ESCAPE '\')`)
+		args = append(args, q.Env, "%/"+likeEscape.Replace(q.Env))
 	}
 	if q.Outcome != "" {
 		add("outcome = ?", q.Outcome)

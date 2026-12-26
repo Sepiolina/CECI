@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestRefusesNewerDatabase(t *testing.T) {
@@ -35,4 +36,29 @@ func TestRefusesNewerDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	s2.Close()
+}
+
+// A bug that panics inside a transaction fails one request, not every later
+// write: there is only one write connection.
+func TestPanicEndsTransaction(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "ceci.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	func() {
+		defer func() { _ = recover() }()
+		_ = s.Tx(ctx, func(tx *Tx) error {
+			_ = SetSetting(ctx, tx, "x", "1")
+			panic("bug")
+		})
+	}()
+	if err := s.Tx(ctx, func(tx *Tx) error { return SetSetting(ctx, tx, "y", "1") }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetSetting(ctx, s.R, "x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("the panicked transaction was kept: %v", err)
+	}
 }

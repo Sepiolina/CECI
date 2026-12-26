@@ -1,5 +1,9 @@
+<script module lang="ts">
+  const stack: string[] = []; // open dialogs, the top one last
+</script>
+
 <script lang="ts">
-  import type { Snippet } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
   import Icon from './Icon.svelte';
 
   let {
@@ -10,16 +14,50 @@
     footer,
   }: { title: string; onclose: () => void; width?: number; children: Snippet; footer?: Snippet } = $props();
 
+  let el: HTMLDivElement;
+  let downOutside = false;
+  const id = $props.id();
+
+  const focusable = () =>
+    [...el.querySelectorAll<HTMLElement>('a[href], button, input, select, textarea, summary, [tabindex="0"]')].filter(
+      (x) => !(x as HTMLButtonElement).disabled && x.getClientRects().length > 0,
+    );
+
+  // Only the top dialog reacts to keys: one can open over another.
+  onMount(() => {
+    const before = document.activeElement as HTMLElement | null;
+    stack.push(id);
+    if (!el.contains(document.activeElement)) {
+      const first = el.querySelector<HTMLElement>('.body :is(input:not([type=checkbox], [type=radio], [type=file], [type=hidden], [readonly], :disabled), select:not(:disabled), textarea:not([readonly], :disabled))');
+      (first ?? el).focus({ preventScroll: true });
+    }
+    return () => {
+      stack.splice(stack.indexOf(id), 1);
+      if (before?.isConnected) before.focus({ preventScroll: true });
+    };
+  });
+
   function onkey(e: KeyboardEvent) {
-    if (e.key === 'Escape') onclose();
+    if (stack.at(-1) !== id) return;
+    if (e.key === 'Escape') {
+      onclose();
+    } else if (e.key === 'Tab') {
+      const all = focusable();
+      const at = all.indexOf(document.activeElement as HTMLElement);
+      if (e.shiftKey ? at <= 0 : at === all.length - 1) {
+        e.preventDefault();
+        (e.shiftKey ? all.at(-1) : all[0])?.focus();
+      }
+    }
   }
 </script>
 
 <svelte:window onkeydown={onkey} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="backdrop" onclick={(e) => e.target === e.currentTarget && onclose()}>
-  <div class="modal" style="width:min({width}px, 94vw)" role="dialog" aria-modal="true" aria-label={title}>
+<!-- A click counts only if it also began outside: selecting text in a field can end out here. -->
+<div class="backdrop" onpointerdown={(e) => (downOutside = e.target === e.currentTarget)} onclick={(e) => downOutside && e.target === e.currentTarget && onclose()}>
+  <div class="modal" bind:this={el} tabindex="-1" style="width:min({width}px, 94vw)" role="dialog" aria-modal="true" aria-label={title}>
     <div class="head">
       <h2>{title}</h2>
       <button class="btn ghost icon sm right" onclick={onclose} aria-label="Close"><Icon name="x" /></button>
@@ -37,10 +75,11 @@
   }
   .modal {
     background: var(--bg-2); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow);
-    max-height: 80vh; display: flex; flex-direction: column;
+    max-height: 80vh; outline: none; display: flex; flex-direction: column;
   }
   .head { display: flex; align-items: center; padding: 14px 16px 0; }
   .head h2 { margin: 0; }
   .body { padding: 14px 16px; overflow: auto; }
-  .foot { padding: 12px 16px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: 8px; }
+  .foot { padding: 12px 16px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+  @media (max-width: 820px) { .backdrop { padding-top: 4vh; } .modal { max-height: 90dvh; } }
 </style>

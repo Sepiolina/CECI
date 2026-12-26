@@ -137,6 +137,9 @@ func (s *Server) handleIssueCert(w http.ResponseWriter, r *http.Request) {
 	if !s.authorize(w, r, auth.PermAdmin, certRes(in.Name), "") {
 		return
 	}
+	if !s.mayGetCredentials(w, r, 0, in.Service) {
+		return
+	}
 	c, err := s.certs.Issue(r.Context(), s.ev(r, "", "", ""), in)
 	if err != nil {
 		s.fail(w, r, err)
@@ -215,6 +218,9 @@ func (s *Server) handleRenewCert(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.orderReply(w, r, o, 200)
+		return
+	}
+	if !s.mayGetCredentials(w, r, 0, c.Service) { // the answer can hold a link to the new key
 		return
 	}
 	out, err := s.certs.Renew(r.Context(), s.ev(r, "", "", ""), c.Name)
@@ -303,6 +309,9 @@ func (s *Server) handleCertBundle(w http.ResponseWriter, r *http.Request) {
 		problem(w, 403, "CA private keys are never exported")
 		return
 	}
+	if !ownsCert(p, c) && !s.mayGetCredentials(w, r, 0, c.Service) {
+		return
+	}
 	format := r.URL.Query().Get("format")
 	ev := s.ev(r, "cert.bundle", c.Resource(), "")
 	ev.Detail = mergeDetail(ev.Detail, map[string]any{"serial": c.Serial, "format": format})
@@ -353,6 +362,9 @@ func (s *Server) handleDownloadLink(w http.ResponseWriter, r *http.Request) {
 	}
 	if c.Source == "ca" {
 		problem(w, 403, "CA private keys are never exported")
+		return
+	}
+	if !s.mayGetCredentials(w, r, 0, c.Service) {
 		return
 	}
 	link, err := s.newLink(r, c.Name)
@@ -479,6 +491,9 @@ func (s *Server) handleCreateEnrollToken(w http.ResponseWriter, r *http.Request)
 	if !s.authorize(w, r, auth.PermAdmin, certRes(name), "") {
 		return
 	}
+	if !s.mayGetCredentials(w, r, 0, in.Service) {
+		return
+	}
 	tok, t, err := s.certs.CreateEnrollToken(r.Context(), s.ev(r, "", "", ""), in)
 	if err != nil {
 		s.fail(w, r, err)
@@ -565,8 +580,7 @@ func (s *Server) handlePKIInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRotateIntermediate(w http.ResponseWriter, r *http.Request) {
-	if !principal(r).IsOwner() {
-		problem(w, 403, "only an owner can rotate the intermediate CA")
+	if !s.ownerOnly(w, r, "pki", "only an owner can rotate the intermediate CA") {
 		return
 	}
 	in, err := s.certs.RotateIntermediate(r.Context(), s.ev(r, "", "", ""))

@@ -35,11 +35,13 @@ const (
 	passkeyTimeout  = 5 * time.Minute
 	maxPasskeys     = 20 // per user
 	maxPasskeyFlows = 10000
+	maxFlowsPerIP   = 200 // so one address cannot use them all up
 )
 
 // passkeyFlow is one browser ceremony in progress, between start and finish.
 type passkeyFlow struct {
 	origin  string
+	ip      string
 	session webauthn.SessionData
 	expires time.Time
 	// Adding a passkey only: the signed-in session that started it, and the name.
@@ -97,13 +99,19 @@ func passkeyRP(origin string) (*webauthn.WebAuthn, string, error) {
 
 func (s *Server) startPasskeyFlow(w http.ResponseWriter, r *http.Request, f passkeyFlow) error {
 	id := crypto.RandomToken(24)
-	f.expires = time.Now().Add(passkeyTimeout)
+	f.expires, f.ip = time.Now().Add(passkeyTimeout), info(r).IP
+	same := 0
 	s.passkeys.mu.Lock()
 	defer s.passkeys.mu.Unlock()
 	for k, v := range s.passkeys.m { // drop abandoned ones
 		if time.Now().After(v.expires) {
 			delete(s.passkeys.m, k)
+		} else if v.ip == f.ip {
+			same++
 		}
+	}
+	if same >= maxFlowsPerIP {
+		return errStatus(429, "too many passkey sign-ins started from your address, try again in a few minutes")
 	}
 	if len(s.passkeys.m) >= maxPasskeyFlows {
 		return errStatus(503, "too many sign-ins in progress, try again in a few minutes")
@@ -447,14 +455,7 @@ func (s *Server) handlePasskeyAddStart(w http.ResponseWriter, r *http.Request) {
 // confirmUser checks the password again, and a second-step code when the user
 // has two-factor sign-in on. It answers the request itself when that fails.
 func (s *Server) confirmUser(w http.ResponseWriter, r *http.Request, p *auth.Principal, password, code string) bool {
-	ip := info(r).IP
-	if !s.auth.LoginAllowed(p.Name, ip) {
-		problem(w, 429, auth.ErrRateLimited.Error())
-		return false
-	}
-	if !s.checkPassword(r.Context(), p, password) {
-		s.auth.LoginFailed(p.Name, ip)
-		problem(w, 403, "wrong password")
+	if !s.confirmPassword(w, r, p, password) {
 		return false
 	}
 	t, err := s.loadTOTP(r.Context(), s.st.R, p.ID)
@@ -478,7 +479,7 @@ func (s *Server) confirmUser(w http.ResponseWriter, r *http.Request, p *auth.Pri
 	if err != nil {
 		var he *httpError
 		if errors.As(err, &he) {
-			s.auth.LoginFailed(p.Name, ip)
+			s.auth.LoginFailed(p.Name, info(r).IP)
 		}
 		s.fail(w, r, err)
 		return false

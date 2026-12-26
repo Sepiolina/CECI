@@ -136,7 +136,10 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "only signed-in users can change their password")
 		return
 	}
-	if _, err := s.auth.Login(r.Context(), p.Name, body.Current, info(r).IP); err != nil {
+	if _, err := s.auth.Login(r.Context(), p.Name, body.Current, info(r).IP); errors.Is(err, auth.ErrRateLimited) {
+		problem(w, 429, err.Error())
+		return
+	} else if err != nil {
 		problem(w, 400, "current password is incorrect")
 		return
 	}

@@ -269,7 +269,7 @@ func (s *Server) handleListACMESolvers(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if !principal(r).IsOwner() {
+	if p := principal(r); !p.IsOwner() || !p.ScopesAllow(auth.PermAdmin, "acme") {
 		short := make([]map[string]any, 0, len(list))
 		for _, x := range list {
 			short = append(short, map[string]any{"name": x.Name, "kind": x.Kind, "domains": x.Domains})

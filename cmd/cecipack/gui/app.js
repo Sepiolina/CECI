@@ -150,7 +150,7 @@ async function watch() {
   }
 }
 $('stop').addEventListener('click', () => { $('stop').disabled = true; api('POST', 'cancel').catch(() => {}); });
-$('again').addEventListener('click', () => (c ? ready() : screen('where')));
+$('again').addEventListener('click', () => (c ? ready() : load()));
 $('copy-why').addEventListener('click', () => copy($('copy-why'), $('why').textContent));
 
 // ---- 5: done ----

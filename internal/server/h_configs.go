@@ -2,7 +2,11 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -400,12 +404,12 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if interpChanged && cur.Interpolate && in.Content == nil && cur.HeadVersion > 0 {
+		if (interpChanged && cur.Interpolate || format != cur.Format) && in.Content == nil && cur.HeadVersion > 0 {
 			head, _, err := s.loadVersion(r.Context(), tx, cur.ID, cur.HeadVersion)
 			if err != nil {
 				return err
 			}
-			if err := checkConfigContent(format, head, true); err != nil {
+			if err := checkConfigContent(format, head, cur.Interpolate); err != nil {
 				return err
 			}
 		}
@@ -679,7 +683,7 @@ type compareEnv struct {
 }
 
 // handleCompare builds the key matrix for one config name across environments.
-// Secret values are masked; their short hash still shows whether they differ.
+// Secret values are masked; a short mark still shows whether they differ.
 func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 	pj := project(r)
 	q := r.URL.Query()
@@ -740,6 +744,16 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 			keys[k] = true
 		}
 	}
+	// The marks only compare values within this answer. They are keyed with a
+	// random key that is then forgotten: a plain hash of a weak secret could be
+	// guessed by someone who may not reveal it.
+	markKey := make([]byte, 32)
+	_, _ = rand.Read(markKey)
+	mark := func(v string) string {
+		m := hmac.New(sha256.New, markKey)
+		m.Write([]byte(v))
+		return hex.EncodeToString(m.Sum(nil))[:8]
+	}
 	rows := []compareRow{}
 	for k := range keys {
 		row := compareRow{Key: k, Secret: secret[k], Values: map[string]compareCell{}, Status: "same"}
@@ -751,7 +765,7 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 			v, ok := flat[ce.Env][k]
 			cell := compareCell{Present: ok}
 			if ok {
-				cell.Hash = crypto.SHA256Hex([]byte(v))[:8]
+				cell.Hash = mark(v)
 				if !row.Secret {
 					cell.Value = v
 				}

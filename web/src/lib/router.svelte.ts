@@ -4,12 +4,21 @@
 // may use the short form (/configs/dev/api.env); it gets the current
 // project's prefix. route.path is the path without the prefix.
 
-const projectPages = ['/overview', '/configs', '/compare', '/collections', '/signing'];
+const projectPages = ['/overview', '/configs', '/compare', '/collections', '/approvals', '/signing', '/fleet'];
+
+/** A hand-typed or cut-off URL can hold a broken % sequence; show it as it is. */
+function decode(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
 
 function split(pathname: string): { project: string; path: string } {
   const m = pathname.match(/^\/p\/([^/]+)(\/.*)?$/);
   if (!m) return { project: '', path: pathname };
-  return { project: decodeURIComponent(m[1]), path: m[2] && m[2] !== '/' ? m[2] : '/overview' };
+  return { project: decode(m[1]), path: m[2] && m[2] !== '/' ? m[2] : '/overview' };
 }
 
 const first = split(location.pathname);
@@ -68,11 +77,11 @@ export function match(pattern: string, path: string): Record<string, string> | n
   const out: Record<string, string> = {};
   for (let i = 0; i < p.length; i++) {
     if (p[i].endsWith('?')) {
-      if (s[i] !== undefined) out[p[i].slice(1, -1)] = decodeURIComponent(s[i]);
+      if (s[i] !== undefined) out[p[i].slice(1, -1)] = decode(s[i]);
       continue;
     }
     if (s[i] === undefined) return null;
-    if (p[i].startsWith(':')) out[p[i].slice(1)] = decodeURIComponent(s[i]);
+    if (p[i].startsWith(':')) out[p[i].slice(1)] = decode(s[i]);
     else if (p[i] !== s[i]) return null;
   }
   return s.length <= p.length ? out : null;
@@ -82,7 +91,7 @@ export function match(pattern: string, path: string): Record<string, string> | n
 export function link(node: HTMLAnchorElement) {
   const onClick = (e: MouseEvent) => {
     const h = node.getAttribute('href');
-    if (!h || !h.startsWith('/') || node.target) return;
+    if (!h || !h.startsWith('/') || node.target || e.button === 2) return; // a right click opens the menu
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
       // Modified/middle clicks open a new tab: give it the full project URL.
       if (isProjectPath(h) && !e.defaultPrevented) {

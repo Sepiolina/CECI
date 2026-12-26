@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { api, q, type AuditEvent } from '../lib/api';
   import { link, query, setQuery } from '../lib/router.svelte';
-  import { can, envs, toast, toastError } from '../lib/state.svelte';
+  import { can, projects, toast, toastError } from '../lib/state.svelte';
   import { ago, stamp } from '../lib/util';
   import Icon from '../lib/components/Icon.svelte';
   import Switch from '../lib/components/Switch.svelte';
@@ -24,10 +24,13 @@
   let verify = $state<{ ok: boolean; chains: Record<string, { ok: boolean; rows: number; broken_at?: number; error?: string }> } | null>(null);
   let live = $state(true);
 
+  let asked = 0;
   async function load(append = false) {
+    const mine = ++asked;
     try {
       const before = append && items.length ? items[items.length - 1].id : undefined;
       const r = await api.get<{ items: AuditEvent[] }>('/v1/audit' + q({ ...f, before, limit: 100 }));
+      if (mine !== asked) return; // the filters changed meanwhile
       items = append ? [...items, ...r.items] : r.items;
       more = r.items.length === 100;
     } catch (e) {
@@ -36,8 +39,12 @@
   }
 
   $effect(() => {
-    setQuery({ ...f });
-    load();
+    const now = { ...f };
+    const t = setTimeout(() => {
+      setQuery(now);
+      load();
+    }, 150); // one request per word typed, not per letter
+    return () => clearTimeout(t);
   });
 
   onMount(() => {
@@ -63,7 +70,7 @@
   <div class="page-head">
     <h1>Audit log</h1>
     <span class="sub">Append-only and hash-chained. Writes, sign-ins, denials and reveals are always kept; service reads are sampled.</span>
-    <div class="right row">
+    <div class="right row wrap">
       <label class="check"><Switch size="sm" label="Live updates" checked={live} onchange={(on) => (live = on)} /> Live</label>
       <button class="btn" onclick={runVerify}><Icon name="shield" /> Verify chain</button>
       {#if can('admin')}<a class="btn" href="/settings/audit" use:link><Icon name="cog" /> Retention</a>{/if}
@@ -76,28 +83,32 @@
       {#each Object.entries(verify.chains) as [cls, c]}
         <span><b>{cls}</b> chain: {c.ok ? `${c.rows.toLocaleString()} rows intact` : `broken at #${c.broken_at} — ${c.error}`}</span>
       {/each}
-      <button class="btn ghost icon sm right" onclick={() => (verify = null)}><Icon name="x" size={14} /></button>
+      <button class="btn ghost icon sm right" aria-label="Close" onclick={() => (verify = null)}><Icon name="x" size={14} /></button>
     </div>
   {/if}
 
   <div class="filters row wrap">
-    <select class="input" bind:value={f.class}>
+    <select class="input" aria-label="Class" bind:value={f.class}>
       <option value="">All classes</option><option value="event">Events</option><option value="read">Reads (sampled)</option>
     </select>
-    <select class="input" bind:value={f.outcome}>
+    <select class="input" aria-label="Outcome" bind:value={f.outcome}>
       <option value="">Any outcome</option><option value="allow">allow</option><option value="deny">deny</option><option value="error">error</option>
     </select>
-    <select class="input" bind:value={f.env}>
-      <option value="">Any env</option>{#each envs.list as e}<option>{e.name}</option>{/each}
+    <select class="input" aria-label="Environment" bind:value={f.env}>
+      <option value="">Any env</option>
+      {#each projects.list as p}
+        <optgroup label={p.title}>{#each p.envs as e}<option value="{p.name}/{e.name}">{p.name}/{e.name}</option>{/each}</optgroup>
+      {/each}
     </select>
-    <input class="input" placeholder="Action prefix (kv., config.)" bind:value={f.action} style="width:180px" />
-    <input class="input" placeholder="Actor" bind:value={f.actor} style="width:130px" />
-    <input class="input" placeholder="Resource prefix" bind:value={f.resource} style="width:200px" />
-    <input class="input mono" placeholder="Request ID" bind:value={f.request_id} style="width:160px" />
+    <input class="input" placeholder="Action prefix (kv., config.)" aria-label="Action prefix" bind:value={f.action} style="width:180px" />
+    <input class="input" placeholder="Actor" aria-label="Actor" bind:value={f.actor} style="width:130px" />
+    <input class="input" placeholder="Resource prefix" aria-label="Resource prefix" bind:value={f.resource} style="width:200px" />
+    <input class="input mono" placeholder="Request ID" aria-label="Request ID" bind:value={f.request_id} style="width:160px" />
     {#if filtered}<button class="btn ghost" onclick={reset}><Icon name="x" size={14} /> Clear</button>{/if}
   </div>
 
-  <div class="card flush" style="overflow:auto">
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <div class="card flush" style="overflow:auto" role="region" aria-label="Events" tabindex="0">
     <table class="t">
       <thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Resource</th><th>Env</th><th>Outcome</th><th>IP</th><th></th></tr></thead>
       <tbody>

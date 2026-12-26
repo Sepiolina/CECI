@@ -259,7 +259,7 @@
       <span class="badge {c.source === 'issued' ? 'accent' : 'info'}">{c.source === 'ca' ? 'CA' : c.source === 'acme' ? 'ACME' : c.params.enrolled ? 'enrolled' : c.source}</span>
       <span class="badge">{profileLabel[c.profile] ?? c.profile}</span>
       {#if admin && !isCA}
-        <div class="right row">
+        <div class="right row wrap">
           {#if c.has_key}<button class="btn" onclick={getBundle}><Icon name="download" /> Bundle</button>{/if}
           {#if featureOn('acme') && c.source === 'imported' && c.info.dns.length && !c.info.ips.length}<button class="btn" onclick={() => (converting = true)}><Icon name="refresh" /> Convert to ACME</button>{/if}
           {#if c.source === 'imported'}<button class="btn" onclick={() => (replacing = true)}><Icon name="upload" /> Replace</button>{/if}
@@ -277,7 +277,7 @@
     <div class="grid2">
       <div class="col" style="gap:16px">
         <div class="card validity">
-          <div class="row">
+          <div class="row wrap">
             <div class="col" style="gap:2px">
               <span class="faint small">{c.status === 'revoked' ? 'Was valid until' : c.not_after > Date.now() ? 'Expires' : 'Expired'}</span>
               <span class="big {statusClass[c.status]}">{c.not_after > Date.now() ? (leftDays >= 1 ? `${leftDays} day${leftDays === 1 ? '' : 's'}` : expiresIn(c.not_after).replace('in ', '')) : expiresIn(c.not_after)}</span>
@@ -345,7 +345,8 @@
               </div>
               {#if current}
                 <div class="row" style="align-items:flex-start">
-                  <pre class="code-block grow snip">{current.code}</pre>
+                  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+                  <pre class="code-block grow snip" tabindex="0">{current.code}</pre>
                   <button class="btn icon" title="Copy" onclick={async () => toast((await copy(current!.code)) ? 'Copied' : 'Copy failed', 'info')}><Icon name="copy" /></button>
                 </div>
               {/if}
@@ -526,5 +527,5 @@
   .problem { overflow-wrap: anywhere; }
   .snip, .pem { margin: 0; font-size: 12px; white-space: pre; overflow: auto; max-height: 320px; }
   .danger-ghost { color: var(--err); }
-  @media (max-width: 1100px) { .grid2 { grid-template-columns: 1fr; } }
+  @media (max-width: 1100px) { .grid2 { grid-template-columns: minmax(0, 1fr); } }
 </style>

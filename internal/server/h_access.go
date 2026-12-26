@@ -49,6 +49,42 @@ func canGrant(p *auth.Principal, bindings []auth.Binding) error {
 	return nil
 }
 
+// ownerTarget refuses a non-owner who wants to change an owner, whether the
+// role was given by hand or comes from a group.
+func ownerTarget(r *http.Request, q store.Querier, me *auth.Principal, id int64, msg string) error {
+	if me.IsOwner() {
+		return nil
+	}
+	if owner, err := auth.HoldsOwner(r.Context(), q, id, ""); err != nil {
+		return err
+	} else if owner {
+		return errStatus(403, "%s", msg)
+	}
+	return nil
+}
+
+// mayGetCredentials refuses a non-owner who wants a token, a certificate or a
+// key that acts as an owner (named by id, or by service name): that would make
+// them one. It answers the request itself when it returns false.
+func (s *Server) mayGetCredentials(w http.ResponseWriter, r *http.Request, id int64, service string) bool {
+	if principal(r).IsOwner() || id == 0 && service == "" {
+		return true
+	}
+	owner, err := auth.HoldsOwner(r.Context(), s.st.R, id, service)
+	if err != nil {
+		s.fail(w, r, err)
+		return false
+	}
+	if !owner {
+		return true
+	}
+	resource := "principal/" + service
+	if service == "" {
+		resource = "principal/" + strconv.FormatInt(id, 10)
+	}
+	return s.ownerOnly(w, r, resource, "only an owner can get credentials that act as an owner")
+}
+
 func (s *Server) handleCreatePrincipal(w http.ResponseWriter, r *http.Request) {
 	if !s.authorize(w, r, auth.PermAdmin, "principals", "") {
 		return
@@ -132,10 +168,8 @@ func (s *Server) handleUpdatePrincipal(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		changes := map[string]any{}
-		for _, b := range cur.Bindings {
-			if b.Role == "owner" && !me.IsOwner() {
-				return errStatus(403, "only an owner can change another owner")
-			}
+		if err := ownerTarget(r, tx, me, id, "only an owner can change another owner"); err != nil {
+			return err
 		}
 		if in.DisplayName != nil {
 			if _, err := tx.ExecContext(r.Context(), "UPDATE principals SET display_name = ? WHERE id = ?", *in.DisplayName, id); err != nil {
@@ -224,10 +258,8 @@ func (s *Server) handleDeletePrincipal(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		for _, b := range cur.Bindings {
-			if b.Role == "owner" && !me.IsOwner() {
-				return errStatus(403, "only an owner can delete another owner")
-			}
+		if err := ownerTarget(r, tx, me, id, "only an owner can delete another owner"); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(r.Context(), "DELETE FROM principals WHERE id = ?", id); err != nil {
 			return err
@@ -285,6 +317,9 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.Method == "token" && len(p.TokenScopes) > 0 {
 		problem(w, 403, "scoped tokens cannot create tokens")
+		return
+	}
+	if in.PrincipalID != p.ID && !s.mayGetCredentials(w, r, in.PrincipalID, "") {
 		return
 	}
 	ttl, err := config.ParseDuration(in.TTL)

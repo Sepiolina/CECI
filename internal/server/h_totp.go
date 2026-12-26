@@ -119,6 +119,31 @@ func (s *Server) checkPassword(ctx context.Context, p *auth.Principal, pw string
 	return err == nil && ok
 }
 
+// confirmPassword asks for the password again and answers the request itself
+// when it is wrong. Wrong ones count like failed sign-ins, so a stolen session
+// cannot be used to guess it.
+func (s *Server) confirmPassword(w http.ResponseWriter, r *http.Request, p *auth.Principal, password string) bool {
+	ip := info(r).IP
+	if !s.auth.LoginAllowed(p.Name, ip) {
+		problem(w, 429, auth.ErrRateLimited.Error())
+		return false
+	}
+	if !s.checkPassword(r.Context(), p, password) {
+		s.auth.LoginFailed(p.Name, ip)
+		problem(w, 403, "wrong password")
+		return false
+	}
+	return true
+}
+
+// countWrongCode counts err like a failed sign-in when it was a wrong code.
+func (s *Server) countWrongCode(r *http.Request, p *auth.Principal, err error) {
+	var he *httpError
+	if errors.As(err, &he) && he.status == 403 {
+		s.auth.LoginFailed(p.Name, info(r).IP)
+	}
+}
+
 func (s *Server) handleTOTPStatus(w http.ResponseWriter, r *http.Request) {
 	p := principal(r)
 	t, err := s.loadTOTP(r.Context(), s.st.R, p.ID)
@@ -146,9 +171,7 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if !s.checkPassword(r.Context(), p, in.Password) {
-		s.auth.LoginFailed(p.Name, info(r).IP)
-		problem(w, 403, "wrong password")
+	if !s.confirmPassword(w, r, p, in.Password) {
 		return
 	}
 	if t, _ := s.loadTOTP(r.Context(), s.st.R, p.ID); t != nil && t.enabled {
@@ -239,9 +262,7 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "two-factor sign-in is required on this CECI (auth.totp: required)")
 		return
 	}
-	if !s.checkPassword(r.Context(), p, in.Password) {
-		s.auth.LoginFailed(p.Name, info(r).IP)
-		problem(w, 403, "wrong password")
+	if !s.confirmPassword(w, r, p, in.Password) {
 		return
 	}
 	err := s.st.Tx(r.Context(), func(tx *store.Tx) error {
@@ -261,6 +282,7 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		return s.audit.LogTx(r.Context(), tx, s.ev(r, "auth.totp.disable", "principal/"+p.Name, ""))
 	})
 	if err != nil {
+		s.countWrongCode(r, p, err)
 		s.fail(w, r, err)
 		return
 	}
@@ -278,6 +300,10 @@ func (s *Server) handleTOTPRecovery(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decode(r, &in); err != nil {
 		s.fail(w, r, err)
+		return
+	}
+	if !s.auth.LoginAllowed(p.Name, info(r).IP) {
+		problem(w, 429, auth.ErrRateLimited.Error())
 		return
 	}
 	var codes []string
@@ -305,6 +331,7 @@ func (s *Server) handleTOTPRecovery(w http.ResponseWriter, r *http.Request) {
 		return s.audit.LogTx(r.Context(), tx, s.ev(r, "auth.totp.recovery_codes", "principal/"+p.Name, ""))
 	})
 	if err != nil {
+		s.countWrongCode(r, p, err)
 		s.fail(w, r, err)
 		return
 	}

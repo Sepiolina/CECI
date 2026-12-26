@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import qrcode from 'qrcode-generator';
   import { api } from '../api';
-  import { toast, toastError } from '../state.svelte';
+  import { ask, toast, toastError } from '../state.svelte';
   import { copy } from '../util';
 
   let { ondone }: { ondone?: () => void } = $props();
@@ -53,7 +53,12 @@
   }); };
 
   const newCodes = () => run(async () => {
-    const c = prompt('A code from your authenticator app');
+    const c = await ask({
+      title: 'New recovery codes',
+      message: 'The old recovery codes stop working.',
+      confirm: 'Make new codes',
+      input: { label: 'A code from your authenticator app', placeholder: '123456', required: true },
+    });
     if (!c) return;
     codes = (await api.post<{ recovery_codes: string[] }>('/v1/auth/totp/recovery-codes', { code: c })).recovery_codes;
     step = 'codes';
@@ -77,7 +82,7 @@
     <img src={setup.qr} alt="QR code for the authenticator app" width="200" height="200" style="image-rendering:pixelated;background:#fff;padding:6px;border-radius:8px" />
     <p class="faint small">Cannot scan? Enter this key by hand: <code>{setup.secret}</code></p>
     <form class="row" onsubmit={enable}>
-      <input class="input mono" style="width:120px" bind:value={code} inputmode="numeric" autocomplete="one-time-code" placeholder="123456" required />
+      <input class="input mono" style="width:120px" bind:value={code} inputmode="numeric" autocomplete="one-time-code" placeholder="123456" aria-label="Code from the app" required />
       <button class="btn primary" disabled={busy}>Turn on</button>
       <button type="button" class="btn ghost" onclick={() => { step = 'idle'; setup = null; }}>Cancel</button>
     </form>
@@ -85,8 +90,8 @@
     <p><span class="badge ok">on</span> Signing in needs a code from your app. {status.recovery_left} recovery code{status.recovery_left === 1 ? '' : 's'} left.</p>
     {#if step === 'disable'}
       <form class="col" style="gap:8px" onsubmit={disable}>
-        <input class="input" type="password" bind:value={password} placeholder="Password" autocomplete="current-password" required />
-        <input class="input mono" bind:value={code} placeholder="Code from the app" autocomplete="one-time-code" required />
+        <input class="input" type="password" bind:value={password} placeholder="Password" aria-label="Password" autocomplete="current-password" required />
+        <input class="input mono" bind:value={code} placeholder="Code from the app" aria-label="Code from the app" autocomplete="one-time-code" required />
         <div class="row"><button class="btn danger" disabled={busy}>Turn off</button><button type="button" class="btn ghost" onclick={() => (step = 'idle')}>Cancel</button></div>
       </form>
     {:else}
@@ -97,7 +102,7 @@
     {/if}
   {:else if step === 'password'}
     <form class="col" style="gap:8px" onsubmit={start}>
-      <input class="input" type="password" bind:value={password} placeholder="Your password" autocomplete="current-password" required />
+      <input class="input" type="password" bind:value={password} placeholder="Your password" aria-label="Your password" autocomplete="current-password" required />
       <div class="row"><button class="btn primary" disabled={busy}>Continue</button><button type="button" class="btn ghost" onclick={() => (step = 'idle')}>Cancel</button></div>
     </form>
   {:else}

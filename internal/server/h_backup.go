@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -43,7 +44,10 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request) {
 		problem(w, 404, "backups are not available in this mode")
 		return
 	}
-	f, err := s.backups.RunNow(r.Context(), s.ev(r, "", "", ""))
+	// A large database takes longer than the server's write timeout, and the
+	// backup is worth finishing when the browser tab is closed meanwhile.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+	f, err := s.backups.RunNow(context.WithoutCancel(r.Context()), s.ev(r, "", "", ""))
 	if err != nil {
 		problem(w, 500, "backup failed: "+err.Error())
 		return

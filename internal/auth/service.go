@@ -228,17 +228,27 @@ func loadBindings(ctx context.Context, q store.Querier, id int64, source string)
 	return out, rows.Err()
 }
 
+const failureWindow = 15 * time.Minute
+
+// limitKey keeps a key short: anyone may send any user name.
+func limitKey(key string) string { return truncate(key, 128) }
+
 func (s *Service) checkRate(key string) bool {
+	key = limitKey(key)
 	s.fmu.Lock()
 	defer s.fmu.Unlock()
-	cut := time.Now().Add(-15 * time.Minute)
+	cut := time.Now().Add(-failureWindow)
 	keep := s.failures[key][:0]
 	for _, t := range s.failures[key] {
 		if t.After(cut) {
 			keep = append(keep, t)
 		}
 	}
-	s.failures[key] = keep
+	if len(keep) == 0 {
+		delete(s.failures, key)
+	} else {
+		s.failures[key] = keep
+	}
 	return len(keep) < 10
 }
 
@@ -250,6 +260,7 @@ func (s *Service) Allowed(key string) bool { return s.checkRate(key) }
 func (s *Service) Failed(key string) { s.fail(key) }
 
 func (s *Service) fail(key string) {
+	key = limitKey(key)
 	s.fmu.Lock()
 	s.failures[key] = append(s.failures[key], time.Now())
 	s.fmu.Unlock()
@@ -504,6 +515,16 @@ func ListPrincipals(ctx context.Context, q store.Querier) ([]PrincipalInfo, erro
 	return out, nil
 }
 
+// HoldsOwner reports whether the principal with this id or name has the owner
+// role, given by hand or by a group. Only an owner may get credentials that
+// act as such a principal.
+func HoldsOwner(ctx context.Context, q store.Querier, id int64, name string) (bool, error) {
+	var yes bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM role_bindings b JOIN principals p ON p.id = b.principal_id
+		WHERE b.role = 'owner' AND (p.id = ? OR p.name = ?))`, id, name).Scan(&yes)
+	return yes, err
+}
+
 // CountOwners returns how many enabled principals hold the global owner role.
 func CountOwners(ctx context.Context, q store.Querier) (int, error) {
 	var n int
@@ -512,7 +533,15 @@ func CountOwners(ctx context.Context, q store.Querier) (int, error) {
 	return n, err
 }
 
-// CleanupSessions removes expired sessions.
+// CleanupSessions removes expired sessions and forgets old failed sign-ins.
 func (s *Service) CleanupSessions(ctx context.Context) {
+	cut := time.Now().Add(-failureWindow)
+	s.fmu.Lock()
+	for k, ts := range s.failures {
+		if len(ts) == 0 || ts[len(ts)-1].Before(cut) {
+			delete(s.failures, k)
+		}
+	}
+	s.fmu.Unlock()
 	_, _ = s.st.W.ExecContext(ctx, "DELETE FROM sessions WHERE expires_at < ?", store.Now())
 }

@@ -158,7 +158,7 @@
     <h1>Certificates</h1>
     <span class="sub">Issue, import and track certificates; give services an identity for mTLS.</span>
     {#if admin}
-      <div class="right row">
+      <div class="right row wrap">
         <button class="btn" onclick={() => open('import')}><Icon name="upload" /> Import</button>
         {#if featureOn('acme')}<button class="btn" onclick={() => open('order')}><Icon name="link" /> Order public</button>{/if}
         <button class="btn" onclick={() => open('enroll')}><Icon name="terminal" /> Enroll a service</button>
@@ -233,7 +233,7 @@
     {/each}
     <div class="row searchbox right">
       <Icon name="search" size={14} />
-      <input placeholder="Name, service, DNS…" bind:value={search} />
+      <input placeholder="Name, service, DNS…" aria-label="Search certificates" bind:value={search} />
     </div>
   </div>
 
@@ -315,8 +315,9 @@
   .wide { max-width: 1400px; }
   .ca { display: flex; flex-direction: column; gap: 10px; }
   .ca-icon { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; color: var(--ok); background: color-mix(in srgb, var(--ok) 13%, transparent); }
-  .ca-facts { gap: 18px; font-size: 13px; padding-left: 44px; }
-  .fact { display: inline-flex; align-items: center; gap: 8px; }
+  .ca-facts { gap: 8px 18px; font-size: 13px; padding-left: 44px; }
+  .fact { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
+  @media (max-width: 820px) { .ca-facts { padding-left: 0; } .ca > .row:first-child { flex-wrap: wrap; } .ca > .row:first-child > .grow { flex-basis: 60%; } }
   .linkish { background: none; border: 0; color: var(--text-2); cursor: pointer; display: inline-flex; gap: 4px; align-items: center; font-size: 12px; padding: 0; }
   .linkish:hover { color: var(--text); }
   .ca-more { padding: 10px 0 0 44px; border-top: 1px solid var(--line); }
