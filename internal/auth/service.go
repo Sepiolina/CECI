@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,10 +31,11 @@ type Service struct {
 
 	fmu      sync.Mutex
 	failures map[string][]time.Time
+	known    map[userAddress]time.Time // last sign-in
 }
 
 func NewService(st *store.Store, sessionTTL time.Duration) *Service {
-	return &Service{st: st, sessionTTL: sessionTTL, failures: map[string][]time.Time{}}
+	return &Service{st: st, sessionTTL: sessionTTL, failures: map[string][]time.Time{}, known: map[userAddress]time.Time{}}
 }
 
 func ValidName(n string) bool { return nameRe.MatchString(n) }
@@ -234,9 +236,13 @@ const failureWindow = 15 * time.Minute
 func limitKey(key string) string { return truncate(key, 128) }
 
 func (s *Service) checkRate(key string) bool {
-	key = limitKey(key)
 	s.fmu.Lock()
 	defer s.fmu.Unlock()
+	return s.underLimit(limitKey(key))
+}
+
+// underLimit is checkRate for a shortened key, with fmu held.
+func (s *Service) underLimit(key string) bool {
 	cut := time.Now().Add(-failureWindow)
 	keep := s.failures[key][:0]
 	for _, t := range s.failures[key] {
@@ -266,9 +272,75 @@ func (s *Service) fail(key string) {
 	s.fmu.Unlock()
 }
 
+// Guess is one try at a password or a code. It counts as failed from the
+// start, so tries made at the same time cannot get around the limit.
+type Guess struct {
+	s    *Service
+	keys []string
+	at   time.Time
+}
+
+// Good takes the try back: it was right, or was never checked.
+func (g *Guess) Good() {
+	g.s.fmu.Lock()
+	defer g.s.fmu.Unlock()
+	for _, k := range g.keys {
+		ts := g.s.failures[k]
+		if i := slices.IndexFunc(ts, g.at.Equal); i >= 0 {
+			g.s.failures[k] = slices.Delete(ts, i, i+1)
+		}
+		if len(g.s.failures[k]) == 0 {
+			delete(g.s.failures, k)
+		}
+	}
+}
+
+// NewGuess starts a try for the user name from ip, or returns nil when there
+// were too many: 10 in 15 minutes from an address, or for a user. The second
+// limit does not hold for an address the user signed in from before, so
+// others cannot lock them out there by guessing.
+func (s *Service) NewGuess(ctx context.Context, name, ip string) *Guess {
+	g := &Guess{s: s, keys: []string{limitKey("ip:" + ip), limitKey("user:" + name)}, at: time.Now()}
+	known := false
+	if !s.checkRate(g.keys[1]) {
+		if known = s.knownAddress(ctx, name, ip); !known {
+			return nil
+		}
+	}
+	s.fmu.Lock()
+	defer s.fmu.Unlock()
+	if !s.underLimit(g.keys[0]) || (!known && !s.underLimit(g.keys[1])) {
+		return nil
+	}
+	for _, k := range g.keys {
+		s.failures[k] = append(s.failures[k], g.at)
+	}
+	return g
+}
+
+// knownFor is how long an address stays known after a sign-in.
+const knownFor = 30 * 24 * time.Hour
+
+// knownAddress reports whether the user signed in from ip before: a session
+// that did not end, or a sign-in since CECI started.
+func (s *Service) knownAddress(ctx context.Context, name, ip string) bool {
+	s.fmu.Lock()
+	at, ok := s.known[userAddress{name, ip}]
+	s.fmu.Unlock()
+	if ok && time.Since(at) < knownFor {
+		return true
+	}
+	err := s.st.R.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sessions s JOIN principals p ON p.id = s.principal_id
+		WHERE p.name = ? AND s.ip = ? AND s.expires_at > ?)`, name, ip, store.Now()).Scan(&ok)
+	return err == nil && ok
+}
+
+type userAddress struct{ name, ip string }
+
 // Login checks a username/password. ip is used for rate limiting.
 func (s *Service) Login(ctx context.Context, name, pw, ip string) (*Principal, error) {
-	if !s.checkRate("ip:"+ip) || !s.checkRate("user:"+name) {
+	g := s.NewGuess(ctx, name, ip)
+	if g == nil {
 		return nil, ErrRateLimited
 	}
 	var id int64
@@ -278,19 +350,17 @@ func (s *Service) Login(ctx context.Context, name, pw, ip string) (*Principal, e
 		WHERE c.kind = 'password' AND c.lookup = ? AND p.disabled = 0 AND p.kind = 'user'`, name).Scan(&id, &hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		crypto.DummyVerify(pw)
-		s.fail("ip:" + ip)
-		s.fail("user:" + name)
 		return nil, ErrInvalidCredentials
 	}
 	if err != nil {
+		g.Good()
 		return nil, err
 	}
 	ok, err := crypto.VerifyPassword(hash, pw)
 	if err != nil || !ok {
-		s.fail("ip:" + ip)
-		s.fail("user:" + name)
 		return nil, ErrInvalidCredentials
 	}
+	g.Good()
 	return s.loadPrincipal(ctx, s.st.R, id)
 }
 
@@ -306,6 +376,9 @@ func (s *Service) CreateSession(ctx context.Context, tx *store.Tx, p *Principal,
 		return "", err
 	}
 	p.Method, p.CSRF, p.SessionHash = "session", csrf, crypto.SHA256Hex([]byte(raw))
+	s.fmu.Lock()
+	s.known[userAddress{p.Name, ip}] = time.Now()
+	s.fmu.Unlock()
 	return raw, nil
 }
 
@@ -342,17 +415,6 @@ func (s *Service) SessionPrincipal(ctx context.Context, raw string) (*Principal,
 func (s *Service) LimitSession(ctx context.Context, q store.Querier, hash string, limited bool) error {
 	_, err := q.ExecContext(ctx, "UPDATE sessions SET limited = ? WHERE id_hash = ?", limited, hash)
 	return err
-}
-
-// LoginFailed counts a failed second step like a wrong password.
-func (s *Service) LoginFailed(name, ip string) {
-	s.fail("ip:" + ip)
-	s.fail("user:" + name)
-}
-
-// LoginAllowed reports whether name/ip are under the failure limit.
-func (s *Service) LoginAllowed(name, ip string) bool {
-	return s.checkRate("ip:"+ip) && s.checkRate("user:"+name)
 }
 
 func (s *Service) DeleteSession(ctx context.Context, tx *store.Tx, hash string) error {
@@ -428,12 +490,17 @@ func (s *Service) TokenPrincipal(ctx context.Context, tok string) (*Principal, e
 	if err != nil {
 		return nil, err
 	}
+	// No scopes means no limit, so scopes that cannot be read refuse the token.
 	var scopes []string
-	_ = json.Unmarshal([]byte(scopesJSON), &scopes)
+	if err := json.Unmarshal([]byte(scopesJSON), &scopes); err != nil {
+		return nil, fmt.Errorf("token %s: its scopes cannot be read: %w", id, err)
+	}
 	for _, sc := range scopes {
-		if parsed, ok := ParseScope(sc); ok {
-			p.TokenScopes = append(p.TokenScopes, parsed)
+		parsed, ok := ParseScope(sc)
+		if !ok {
+			return nil, fmt.Errorf("token %s: invalid scope %q", id, sc)
 		}
+		p.TokenScopes = append(p.TokenScopes, parsed)
 	}
 	p.Method, p.TokenID = "token", id
 	// last_used_at is best effort and coarse (once a minute) to avoid a write per request.
@@ -466,7 +533,9 @@ func ListTokens(ctx context.Context, q store.Querier, principalID int64) ([]Toke
 		if err := rows.Scan(&t.ID, &t.PrincipalID, &t.PrincipalName, &t.Name, &sj, &exp, &used, &t.CreatedAt); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(sj), &t.Scopes)
+		if json.Unmarshal([]byte(sj), &t.Scopes) != nil {
+			t.Scopes = []string{"unreadable: this token is refused"}
+		}
 		if exp.Valid {
 			t.ExpiresAt = &exp.Int64
 		}
@@ -525,6 +594,46 @@ func HoldsOwner(ctx context.Context, q store.Querier, id int64, name string) (bo
 	return yes, err
 }
 
+// Beyond returns the first of bindings that gives more than p has itself, or
+// nil: nobody hands out access they do not have. The owner role takes an owner.
+func (p *Principal) Beyond(ctx context.Context, q store.Querier, bindings []Binding) (*Binding, error) {
+	names := make([]string, 0, len(bindings))
+	for _, b := range bindings {
+		names = append(names, b.Role)
+	}
+	custom, err := LoadRolePerms(ctx, q, names)
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range bindings {
+		perms, builtin := Roles[b.Role]
+		if !builtin {
+			perms = custom[b.Role]
+		}
+		if b.Scope = NormalizeScope(b.Scope); b.Scope == "" {
+			b.Scope = "*"
+		}
+		if (b.Role == "owner" && !p.IsOwner()) || !p.Covers(perms, b.Scope) {
+			return &b, nil
+		}
+	}
+	return nil, nil
+}
+
+// BindingsOf returns all role bindings of the principal with this id, or
+// with this name when id is 0. An unknown principal has none.
+func BindingsOf(ctx context.Context, q store.Querier, id int64, name string) ([]Binding, error) {
+	if id == 0 {
+		err := q.QueryRowContext(ctx, "SELECT id FROM principals WHERE name = ?", name).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	return loadBindings(ctx, q, id, "")
+}
+
 // CountOwners returns how many enabled principals hold the global owner role.
 func CountOwners(ctx context.Context, q store.Querier) (int, error) {
 	var n int
@@ -540,6 +649,11 @@ func (s *Service) CleanupSessions(ctx context.Context) {
 	for k, ts := range s.failures {
 		if len(ts) == 0 || ts[len(ts)-1].Before(cut) {
 			delete(s.failures, k)
+		}
+	}
+	for k, at := range s.known {
+		if time.Since(at) > knownFor {
+			delete(s.known, k)
 		}
 	}
 	s.fmu.Unlock()

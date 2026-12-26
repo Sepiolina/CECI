@@ -1,0 +1,43 @@
+name: Security
+
+# Known vulnerabilities in the Go and npm packages CECI uses. Also weekly,
+# because new ones are found while the code stays the same.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 5 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    name: known vulnerabilities
+    runs-on: ubuntu-latest
+    steps:
+      # Plain git, because of the SHA-256 object IDs: see ci.yml.
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}"
+          git config "http.${{ github.server_url }}/.extraheader" \
+            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git fetch -q --depth=1 --no-tags origin "+${{ github.ref }}:refs/remotes/origin/ci"
+          git checkout -q --detach refs/remotes/origin/ci
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5
+        with:
+          go-version-file: go.mod
+
+      # Fails only for vulnerable code that CECI really calls.
+      - name: Go packages
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      - name: npm packages
+        if: ${{ !cancelled() }}
+        working-directory: web
+        run: npm audit --audit-level=moderate

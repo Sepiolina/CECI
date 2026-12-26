@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -114,9 +116,13 @@ func (p *NetPolicy) check(r *http.Request) string {
 	return ""
 }
 
+// parseNetPolicy reads a stored policy. One that cannot be read refuses every
+// address until an admin saves a new one.
 func parseNetPolicy(raw string) *NetPolicy {
 	p := &NetPolicy{}
-	_ = json.Unmarshal([]byte(raw), p)
+	if raw != "" && json.Unmarshal([]byte(raw), p) != nil {
+		p = &NetPolicy{DenyCIDRs: []string{"0.0.0.0/0", "::/0"}}
+	}
 	if p.AllowCIDRs == nil {
 		p.AllowCIDRs = []string{}
 	}
@@ -158,22 +164,35 @@ func envReachable(r *http.Request, pols map[string]*NetPolicy, pj, env string) b
 // not guarded, so an admin cannot lock themselves out of fixing a policy.
 func (s *Server) netGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		pj, env := project(r), chi.URLParam(r, "env")
-		var raw string
-		err := s.st.R.QueryRowContext(r.Context(), `SELECT e.network_policy FROM environments e JOIN projects p ON p.id = e.project_id
-			WHERE p.name = ? AND e.name = ?`, pj, env).Scan(&raw)
-		if err == nil {
-			if why := parseNetPolicy(raw).check(r); why != "" {
-				s.metrics.deny("ip")
-				e := s.ev(r, "ip_denied", envResource(pj, env), env)
-				e.Outcome, e.Reason = audit.OutcomeDeny, why
-				s.audit.Log(r.Context(), e)
-				problem(w, 403, fmt.Sprintf("environment %s cannot be used from here: %s", env, why))
-				return
-			}
-		} // a missing environment is reported by the handler
-		next.ServeHTTP(w, r)
+		if s.fromAllowed(w, r, project(r), chi.URLParam(r, "env")) {
+			next.ServeHTTP(w, r)
+		}
 	})
+}
+
+// fromAllowed checks the network policy of pj/env. It answers the request
+// itself when it returns false.
+func (s *Server) fromAllowed(w http.ResponseWriter, r *http.Request, pj, env string) bool {
+	var raw string
+	err := s.st.R.QueryRowContext(r.Context(), `SELECT e.network_policy FROM environments e JOIN projects p ON p.id = e.project_id
+		WHERE p.name = ? AND e.name = ?`, pj, env).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true // a missing environment is reported by the handler
+	}
+	if err != nil {
+		s.fail(w, r, err)
+		return false
+	}
+	why := parseNetPolicy(raw).check(r)
+	if why == "" {
+		return true
+	}
+	s.metrics.deny("ip")
+	e := s.ev(r, "ip_denied", envResource(pj, env), env)
+	e.Outcome, e.Reason = audit.OutcomeDeny, why
+	s.audit.Log(r.Context(), e)
+	problem(w, 403, fmt.Sprintf("environment %s cannot be used from here: %s", env, why))
+	return false
 }
 
 // autoEnv picks the environment for routes that leave it out of the path,

@@ -253,7 +253,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if me.Can(auth.PermAudit, "audit") {
 		global["events_24h"] = "SELECT COUNT(*) FROM audit WHERE class = 'event' AND ts > ?1 - 86400000"
 		global["reads_24h"] = "SELECT COALESCE(SUM(count), 0) FROM audit WHERE class = 'read' AND ts > ?1 - 86400000"
-		global["denied_24h"] = "SELECT COUNT(*) FROM audit WHERE outcome = 'deny' AND ts > ?1 - 86400000"
+		global["denied_24h"] = "SELECT COALESCE(SUM(count), 0) FROM audit WHERE outcome = 'deny' AND ts > ?1 - 86400000"
 	}
 	if me.Can(auth.PermRead, "cert/*") {
 		global["certs"] = "SELECT COUNT(*) FROM certificates WHERE source != 'ca'"

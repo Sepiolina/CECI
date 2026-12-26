@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -141,10 +142,11 @@ type Logger struct {
 
 	smu     sync.Mutex
 	samples map[string]*sample
+	denied  map[string]*denials
 }
 
 func New(ctx context.Context, st *store.Store, cfg config.AuditConfig, stream io.Writer, log *slog.Logger) (*Logger, error) {
-	l := &Logger{st: st, stream: stream, log: log, samples: map[string]*sample{}}
+	l := &Logger{st: st, stream: stream, log: log, samples: map[string]*sample{}, denied: map[string]*denials{}}
 	l.settings = Settings{
 		Reads:            cfg.Reads,
 		ReadSampleWindow: config.FormatDuration(cfg.ReadSampleWindow.D()),
@@ -275,11 +277,86 @@ func (l *Logger) anchor(ctx context.Context, q store.Querier, class string) (str
 //
 // It is written even when ctx is cancelled: a caller who hangs up right after
 // a refused request must not get out of the log that way.
+//
+// Refusals of callers who are not signed in are limited (see admitDenial):
+// anyone can cause them.
 func (l *Logger) Log(ctx context.Context, e Event) {
+	if e.Outcome == OutcomeDeny && e.ActorID == 0 && !l.admitDenial(e) {
+		return
+	}
+	l.write(ctx, e)
+}
+
+func (l *Logger) write(ctx context.Context, e Event) {
 	ctx = context.WithoutCancel(ctx)
 	err := l.st.Tx(ctx, func(tx *store.Tx) error { return l.LogTx(ctx, tx, e) })
 	if err != nil {
 		l.log.Error("audit write failed", "err", err, "action", e.Action)
+	}
+}
+
+const (
+	denialWindow  = 10 * time.Minute
+	denialsLogged = 20  // rows per action and address in each window
+	denialKeys    = 200 // more addresses than this share one key per action
+)
+
+// denials counts the refusals of one action and address in a window.
+type denials struct {
+	first time.Time
+	n     int
+	base  Event
+}
+
+// admitDenial reports whether a refusal of an unknown caller gets a row of its
+// own. The first ones from an address do; the rest of the window is counted
+// and becomes one row when it ends, so nobody can fill the log from outside.
+func (l *Logger) admitDenial(e Event) bool {
+	key := e.Action + "|" + network(e.IP)
+	now := time.Now()
+	l.smu.Lock()
+	defer l.smu.Unlock()
+	if _, ok := l.denied[key]; !ok && len(l.denied) >= denialKeys {
+		key = e.Action + "|"
+		e.IP, e.UserAgent, e.ActorName, e.Resource, e.Reason = "", "", "", "", "many addresses"
+	}
+	d := l.denied[key]
+	if d == nil {
+		d = &denials{first: now, base: e}
+		l.denied[key] = d
+	}
+	d.n++
+	return d.n <= denialsLogged
+}
+
+// network is ip, or its /64 for IPv6: one machine has all of those.
+func network(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil || a.Unmap().Is4() {
+		return ip
+	}
+	p, _ := a.WithZone("").Prefix(64)
+	return p.String()
+}
+
+// flushDenials writes the counts of the windows that ended (or of all).
+func (l *Logger) flushDenials(ctx context.Context, force bool) {
+	var done []*denials
+	l.smu.Lock()
+	for k, d := range l.denied {
+		if force || time.Since(d.first) >= denialWindow {
+			delete(l.denied, k)
+			if d.n > denialsLogged {
+				done = append(done, d)
+			}
+		}
+	}
+	l.smu.Unlock()
+	for _, d := range done {
+		e := d.base
+		e.TS, e.RequestID, e.Count = 0, "", d.n-denialsLogged
+		e.Detail = map[string]any{"repeated": true, "window": config.FormatDuration(denialWindow), "since": d.first.UnixMilli()}
+		l.write(ctx, e)
 	}
 }
 
@@ -327,9 +404,11 @@ func (l *Logger) logSummary(ctx context.Context, s *sample, window time.Duration
 	l.Log(ctx, e)
 }
 
-// FlushSamples writes summary rows for sampling windows that have closed
+// FlushSamples writes summary rows for sampling windows, and for the windows
+// of repeated refusals, that have closed
 // (or all of them if force is true, e.g. on shutdown).
 func (l *Logger) FlushSamples(ctx context.Context, force bool) {
+	l.flushDenials(ctx, force)
 	window, _ := config.ParseDuration(l.Settings().ReadSampleWindow)
 	now := time.Now()
 	var done []*sample

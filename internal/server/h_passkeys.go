@@ -466,6 +466,10 @@ func (s *Server) confirmUser(w http.ResponseWriter, r *http.Request, p *auth.Pri
 	if t == nil || !t.enabled {
 		return true
 	}
+	g := s.newGuess(w, r, p)
+	if g == nil {
+		return false
+	}
 	err = s.st.Tx(r.Context(), func(tx *store.Tx) error {
 		how, good := s.checkSecondFactor(r.Context(), tx, p.ID, code)
 		if !good {
@@ -476,11 +480,10 @@ func (s *Server) confirmUser(w http.ResponseWriter, r *http.Request, p *auth.Pri
 		}
 		return nil
 	})
+	if !wrongCode(err) {
+		g.Good()
+	}
 	if err != nil {
-		var he *httpError
-		if errors.As(err, &he) {
-			s.auth.LoginFailed(p.Name, info(r).IP)
-		}
 		s.fail(w, r, err)
 		return false
 	}

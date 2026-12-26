@@ -71,7 +71,11 @@ func scanColl(sc interface{ Scan(...any) error }) (*Collection, error) {
 	}
 	if rls != "" {
 		p := &policy.RLS{}
-		if json.Unmarshal([]byte(rls), p) == nil && !p.Empty() {
+		if json.Unmarshal([]byte(rls), p) != nil {
+			// A policy that cannot be read refuses everything until a new one is saved.
+			p = &policy.RLS{Read: "false", Create: "false", Write: "false", Delete: "false"}
+		}
+		if !p.Empty() {
 			c.RLS = p
 		}
 	}

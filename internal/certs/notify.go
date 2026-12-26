@@ -167,7 +167,7 @@ func (m *Manager) send(ctx context.Context, w config.Webhook, n Notice) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.URL, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return errors.New("the webhook's address is not valid")
 	}
 	req.Header.Set("Content-Type", ctype)
 	req.Header.Set("User-Agent", "ceci")
@@ -184,6 +184,11 @@ func (m *Manager) send(ctx context.Context, w config.Webhook, n Notice) error {
 	}
 	resp, err := m.http.Do(req)
 	if err != nil {
+		// url.Error quotes the address, which often holds the webhook's secret.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
 		return err
 	}
 	resp.Body.Close()
